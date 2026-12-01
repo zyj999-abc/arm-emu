@@ -4,7 +4,7 @@ CC      ?= clang
 CFLAGS  ?= -std=c11 -O1 -g -Wall -Wextra
 LDFLAGS ?=
 
-CORE    := core/arm64.c core/machine.c
+CORE    := core/arm64.c core/machine.c core/boot.c
 HDRS    := core/arm64.h core/arm64_internal.h core/machine.h
 TESTBIN := build/test_core
 LIB     := build/libarmemu.so

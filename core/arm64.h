@@ -77,6 +77,8 @@ int     armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_in
 uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
                            const uint8_t *dtb, size_t dtb_size);
 
+void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
+
 /* ---- 错误码 ---- */
 enum {
     ARMEMU_OK = 0,

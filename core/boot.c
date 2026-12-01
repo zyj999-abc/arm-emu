@@ -8,6 +8,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "arm64.h"
@@ -64,4 +65,29 @@ uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     e->daif = 0xF;
     e->nzcv = 0;
     return info.entry;
+}
+
+/* ---- 指令级 trace（诊断用）：每 every 步经输出回调打印 PC ---- */
+static struct {
+    emu64 *e;
+    unsigned every;
+    uint64_t n;
+    armemu_output_fn cb;
+    void *ud;
+} g_trace;
+
+static void boot_trace_hook(void *user) {
+    if (++g_trace.n % g_trace.every == 0 && g_trace.cb) {
+        char buf[64];
+        int n = snprintf(buf, sizeof buf, "[trace %llu] pc=0x%llx\n",
+                         (unsigned long long)g_trace.n, (unsigned long long)g_trace.e->pc);
+        if (n > 0) g_trace.cb(buf, g_trace.ud);
+    }
+}
+
+void armemu_trace_every(emu64 *e, unsigned every) {
+    g_trace.e = e;
+    g_trace.every = every ? every : 1;
+    g_trace.n = 0;
+    emu64_set_step_hook(e, boot_trace_hook, e);
 }

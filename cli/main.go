@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"unsafe"
 )
 
 type result struct {
@@ -50,7 +51,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `用法:
   armemu run <binary> [--base 0x1000] [--mem 1048576] [--max 1000000] [--regs]
     binary  原始机器码文件（如 tools/programs/*.asm 经 asm.py 汇编产物）
-  --regs   额外打印所有寄存器`)
+  --regs   额外打印所有寄存器
+  armemu boot <Image> [--dtb build/board.dtb] [--max 200000000] [--trace 10000]
+    Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）`)
 	os.Exit(2)
 }
 
@@ -63,8 +66,93 @@ func parseU64(s string) uint64 {
 	return v
 }
 
+// bootCmd — L3.2：装载真实 arm64 Linux Image + DTB 并启动
+func bootCmd(args []string) {
+	path := args[0]
+	dtbPath, maxInsns := "", uint64(200_000_000)
+	traceEvery := uint64(0)
+	memsize := uint64(256 << 20)
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--dtb":
+			i++
+			dtbPath = args[i]
+		case "--max":
+			i++
+			maxInsns = parseU64(args[i])
+		case "--mem":
+			i++
+			memsize = parseU64(args[i])
+		case "--trace":
+			i++
+			traceEvery = parseU64(args[i])
+		default:
+			usage()
+		}
+	}
+	img, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		os.Exit(1)
+	}
+	var dtb []byte
+	if dtbPath != "" {
+		if dtb, err = os.ReadFile(dtbPath); err != nil {
+			fmt.Fprintln(os.Stderr, "读取 DTB 失败:", err)
+			os.Exit(1)
+		}
+	}
+
+	e := C.emu64_new(C.size_t(memsize))
+	if e == nil {
+		fmt.Fprintln(os.Stderr, "内存分配失败")
+		os.Exit(1)
+	}
+	m := C.armemu_machine_default(e)
+	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+
+	cimg := C.CBytes(img)
+	defer C.free(cimg)
+	var cdtb uintptr
+	if len(dtb) > 0 {
+		cdtb = uintptr(C.CBytes(dtb))
+		defer C.free(unsafe.Pointer(cdtb))
+	}
+
+	C.armemu_reset_capture()
+	C.armemu_setup_capture(e)
+	entry := C.armemu_boot_setup(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
+		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)))
+	if entry == 0 {
+		fmt.Fprintln(os.Stderr, "Image 头校验失败或内存不足")
+		os.Exit(1)
+	}
+	fmt.Printf("boot: image=%d bytes dtb=%d bytes entry=0x%x el2\n", len(img), len(dtb), uint64(entry))
+	if traceEvery > 0 {
+		C.armemu_trace_every(e, C.uint(traceEvery))
+	}
+	rc := C.emu64_run(e, entry, C.uint64_t(maxInsns))
+	res := result{
+		RC:   int(rc),
+		PC:   uint64(C.emu64_pc(e)),
+		NZCV: uint32(C.emu64_nzcv(e)),
+		Out:  C.GoString(C.armemu_get_capture()),
+		Err:  int(C.emu64_last_error(e)),
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	fmt.Print(res.Out)
+	if len(res.Out) > 0 && res.Out[len(res.Out)-1] != '\n' {
+		fmt.Println()
+	}
+}
+
 func main() {
 	args := os.Args[1:]
+	if len(args) >= 2 && args[0] == "boot" {
+		bootCmd(args[1:])
+		return
+	}
 	if len(args) < 2 || args[0] != "run" {
 		usage()
 	}
