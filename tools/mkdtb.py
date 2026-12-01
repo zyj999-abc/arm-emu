@@ -62,6 +62,19 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
                + u32(mem_size >> 32) + u32(mem_size & 0xFFFFFFFF))
     st += u32(FDT_END_NODE)
 
+    # /cpus（r17：消除内核启动早期 "missing boot CPU MPIDR" 噪声——
+    # 内核 smp_prepare_boot_cpu / cpuinfo 路径会读 DTB 的 cpu 节点拓扑）
+    st += node_open(b"cpus\0")
+    st += prop("#address-cells", u32(1))
+    st += prop("#size-cells", u32(0))
+    st += node_open(b"cpu@0\0")
+    st += prop("device_type", b"cpu\0")
+    st += prop("compatible", b"arm,cortex-a72\0")
+    st += prop("reg", u32(0))          # MPIDR Aff0=0（单核，boot cpuid 0）
+    st += prop("enable-method", b"spin-table\0")
+    st += u32(FDT_END_NODE)
+    st += u32(FDT_END_NODE)
+
     # /chosen
     st += node_open(b"chosen\0")
     st += prop("bootargs", bootargs.encode() + b"\0")

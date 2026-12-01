@@ -110,7 +110,7 @@ int main(void) {
     uint8_t *img = malloc(sz); if (fread(img, 1, sz, f) <= 0) return 1; fclose(f);
     f = fopen("build/board.dtb", "rb"); fseek(f, 0, SEEK_END); long dsz = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *dtb = malloc(dsz); if (fread(dtb, 1, dsz, f) <= 0) return 1; fclose(f);
-    emu64 *e = emu64_new(0x60000000);
+    emu64 *e = emu64_new(0x44000000);
     emu64_on_output(e, NULL, NULL);
     uint64_t entry;
     if (armemu_boot_setup(e, img, sz, dtb, dsz, &entry) != 0) { printf("setup fail\n"); return 1; }

@@ -916,6 +916,113 @@ static void test_add_reg_wrap(void) {
     emu64_free(e);
 }
 
+/* ---------- LSE 原子族：CAS/CASP/LDXP/STXP（r17） ----------
+ * 根因背景：内核 deactivate_slab（SLUB kmem_cache_init 路径）在
+ * cmpxchg_double_slab 中使用 caspal/ldxp/stlxp，此前被独占块当单字
+ * LDXR/STXR 静默错执行 → 比较恒失败 → 内核空转（rc=1 时间片耗尽）。
+ * 编码取自真实内核 Image（capstone 对拍）：casa=0x88E37F22、
+ * caspal=0x4860FC82、ldxp=0xC87F0041、stlxp=0xC8218C48。 */
+#define LSE_ADDR 0x8000u
+static void test_lse_atomic(void) {
+    printf("== test_lse_atomic\n");
+    emu64 *e;
+    prog p;
+    uint8_t *m;
+    uint64_t *q;
+
+    /* CASA 成功：mem=0，比较 w3=0 → 换成 1，旧值回 w3（qspinlock 快路径） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0;
+    p = (prog){0};
+    emit(&p, 0x88E37F22u);                  /* casa w3, w2, [x25] */
+    emit_exit(&p);
+    emu64_set_reg(e, 25, LSE_ADDR);
+    emu64_set_reg(e, 3, 0);                 /* 比较值/旧值出 */
+    emu64_set_reg(e, 2, 1);                 /* 新值 */
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 1, "casa 成功：mem 0→1");
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 0, "casa 成功：旧值 0 写回 w3");
+    emu64_free(e);
+
+    /* CASA 失败：mem=5，比较 0 → 不写，旧值 5 回 w3 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 5;
+    p = (prog){0};
+    emit(&p, 0x88E37F22u);                  /* casa w3, w2, [x25] */
+    emit_exit(&p);
+    emu64_set_reg(e, 25, LSE_ADDR);
+    emu64_set_reg(e, 3, 0);
+    emu64_set_reg(e, 2, 1);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 5, "casa 失败：mem 不变");
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 5, "casa 失败：现值写回 w3");
+    emu64_free(e);
+
+    /* CASPAL 成功：双字比较交换（内核 cmpxchg_double_slab 形态；CASP 对寄存器
+     * 须偶对齐，用 x16/x17 对避免与 x0 被 exit 序列覆写冲突） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0x11; q[1] = 0x22;
+    p = (prog){0};
+    emit(&p, 0x4870FC82u);                  /* caspal x16, x17, x2, x3, [x4] */
+    emit_exit(&p);
+    emu64_set_reg(e, 4, LSE_ADDR);
+    emu64_set_reg(e, 16, 0x11);             /* 期望对（比较/旧值出） */
+    emu64_set_reg(e, 17, 0x22);
+    emu64_set_reg(e, 2, 0x33);              /* 新值对 */
+    emu64_set_reg(e, 3, 0x44);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x33 && q[1] == 0x44, "caspal 成功：新对写入");
+    CHECK(emu64_reg(e, 16) == 0x11 && emu64_reg(e, 17) == 0x22,
+          "caspal 成功：旧对写回 x16/x17");
+    emu64_free(e);
+
+    /* CASPAL 失败：期望对不匹配 → 内存与输出均为旧值 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0x11; q[1] = 0x22;
+    p = (prog){0};
+    emit(&p, 0x4870FC82u);
+    emit_exit(&p);
+    emu64_set_reg(e, 4, LSE_ADDR);
+    emu64_set_reg(e, 16, 0x11);
+    emu64_set_reg(e, 17, 0x23);             /* 低半不匹配 */
+    emu64_set_reg(e, 2, 0x33);
+    emu64_set_reg(e, 3, 0x44);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x11 && q[1] == 0x22, "caspal 失败：mem 不变");
+    CHECK(emu64_reg(e, 16) == 0x11 && emu64_reg(e, 17) == 0x22,
+          "caspal 失败：现值写回 x16/x17");
+    emu64_free(e);
+
+    /* LDXP：双目标独占加载（x1/x20，避开 x0 被 exit 序列覆写） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0xAABBCCDDEEFF0011ull; q[1] = 0x123456789ABCDEF0ull;
+    p = (prog){0};
+    emit(&p, 0xC87F5041u);                  /* ldxp x1, x20, [x2] */
+    emit_exit(&p);
+    emu64_set_reg(e, 2, LSE_ADDR);
+    emu64_set_reg(e, 1, 0xdead);
+    emu64_set_reg(e, 20, 0xbeef);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0xAABBCCDDEEFF0011ull, "ldxp x1=[addr]");
+    CHECK(emu64_reg(e, 20) == 0x123456789ABCDEF0ull, "ldxp x20=[addr+8]");
+    emu64_free(e);
+
+    /* STLXP：双源独占对存储，状态恒 0（单核） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0; q[1] = 0;
+    p = (prog){0};
+    emit(&p, 0xC8218C48u);                  /* stlxp w1, x8, x3, [x2] */
+    emit_exit(&p);
+    emu64_set_reg(e, 2, LSE_ADDR);
+    emu64_set_reg(e, 8, 0x1111);
+    emu64_set_reg(e, 3, 0x2222);
+    emu64_set_reg(e, 1, 0xFFFF);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x1111 && q[1] == 0x2222, "stlxp：对存储");
+    CHECK((emu64_reg(e, 1) & 0xFFFFFFFF) == 0, "stlxp：状态=0");
+    emu64_free(e);
+}
+
 /* ---------- __bug_table：BUG/WARN 分流（r16） ---------- */
 static void test_bug_table(void) {
     printf("== test_bug_table\n");
@@ -1075,6 +1182,7 @@ int main(void) {
     test_l32b_boot_insns();
     test_illegal();
     test_bug_table();
+    test_lse_atomic();
     test_cache_sysregs();
     test_exception();
     printf("----\nfailures = %d\n", failures);

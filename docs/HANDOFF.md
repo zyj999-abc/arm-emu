@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r16：__bug_table BUG/WARN 分流 + cache/ID 系统寄存器族闭环，内核越过 __cpuinfo_store_cpu 推进到内存初始化完成）
+> 最近更新：2026-12-02（B 账号 r17：LSE 原子族 CAS/CASP/LDXP/STXP 闭环，内核越过 SLUB 空转推进到 ftrace 初始化；新卡点=ftrace 文本补丁写入未生效 → ftrace_bug）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,14 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r17）· **🖥️ LSE 原子族闭环（CAS/CASP/LDXP/STXP）：内核越过 SLUB deactivate_slab 空转点，推进到 ftrace 初始化（新卡点=ftrace 文本补丁写入未生效 → ftrace_bug）**。
+  ① 预算与可选任务：CLI boot `--max` 本就可配（默认 2 亿，r16 恰好耗尽）；实测 100 亿条（约 20 分钟）rc=1 err=0，pc=0xffff80000836beec 与 r16 只差 4 字节 → 证实是**空转**而非预算不足。mkdtb.py 补 `/cpus` 节点（消除 missing boot CPU MPIDR 噪声，fdt_check 双向 PASS）；tools/diag_kpti.c memsz 回改 0x44000000（DTB 已对齐，安全）。
+  ② 定位链（全程实测）：diag 探针 tools/diag_spin17.c（PC 直方图 + 原子循环观测）显示 stxr 恒成功（fail=0）但 `ldaxr@bef4` 执行 4893 万次不收敛 → System.map+addr2line 判定空转点=deactivate_slab（mm/slub.c:2489/2494/2508）→ 反汇编出 `caspal`（0x4860FC82）/`ldxp`（0xC87F0041）/`stlxp`（0xC8218C48）/`casa`（0x88E37F22）——LSE 原子族全部未实现，且因 (insn>>24)&0x3F==0x08 同域，被旧独占块**当单字 LDXR/STXR 静默错执行**（单核不报错，故 err=0），cmpxchg_double_slab 比较恒失败 → deactivate_slab/kmem_cache_init 永久自旋。
+  ③ 修复（core/arm64.c 独占块按 bit21/bit23 分流）：①CASP（bit23=0、bit21=1、bits15:10 固定 0x3F）：比较交换对，Rt(bits4:0)=比较/旧值对首寄存器（须偶对齐），Rs(bits20:16)=新值对首寄存器，元素宽度由 bit30 决定（0x48=64 位对/0x28=32 位对）；②LDXP/STXP/STLXP（bit23=0、bit21=1、bits15:10≠0x3F）：双目标独占对加载/存储，**Rt2=bits15:10（capstone 对拍实证，非 ARM ARM 直觉位段）**，Rs=状态位恒 0（单核）；③CAS/CASA/CASAL（bit23=1、bit21=1）：Rcmp=bits20:16（比较/旧值出）、Rnew=bits4:0（新值）。教训：位段以 capstone 对拍为准，ARM ARM 手推两次踩坑（CASP 元素宽度位、LDXP Rt2 位）；单测目标寄存器避开 x0（emit_exit 的 movz x0,#0x18 覆写，r12 同款教训）。
+  ④ 双向单测（test_core.c test_lse_atomic）：casa 成/败、caspal 成/败（0x4870FC82：比较对 x16/x17 须偶对齐）、ldxp（0xC87F5041 → x1/x20）、stlxp（0xC8218C48）+ 状态位。修前 5 处红、修后全绿，make check 全绿（单元 failures=0 / 差分 9/9 / 编码对拍 / fdt_check 双向 / memguard 7/7）。
+  ⑤ 实测（boot-r17b.log，--max 30 亿）：内核越过 deactivate_slab/kmem_cache_init，串口新增 **SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1** 与 ftrace: allocating 44174 entries；随后 `ftrace failed to modify [<ffff800008010004>] bcm2835_handle_irq+0x4/0x50 (actual: 1f:20:03:d5 = NOP 未变)` → `kernel BUG() at pc=0xffff800008cbc5a4` = **ftrace_bug（kernel/trace/ftrace.c:2146）**，err=1 停机。
+  ⑥ **下轮起点**：ftrace 文本补丁写入未生效。机制=内核 `aarch64_insn_patch_text` → `__aarch64_insn_write` 经 **patch_map 的 FIX_TEXT_POKE0 fixmap 窗口**写内核文本，回读经同窗口不变 → 疑 mmu_walk 对 fixmap 窗口（VA 0xfffffbff… 区间）翻译失败后回落旧恒等规则写飞（0x7FFFFFFF 掩码）。下轮：① 新 diag 探针挂 mem_write hook 盯 FIX_TEXT_POKE0 窗口的写入与回读（对照 Image 偏移 0x10004 处 4 字节）；② 核对 set_fixmap 后内核页表是否包含该 PTE（mmu_walk 手动遍历）；③ 若 mmu_walk 缺 fixmap 段语义则补，按「探针→语义缺口→双向单测→boot 回归」闭环；④ ftrace 通过后目标 initramfs unpack / Run /init（L3 收尾）。
+  证据：build/boot-r17.log（10 亿空转）、build/diag-r17.log（探针直方图）、build/boot-r17b.log（SLUB+ftrace 卡点）、tools/diag_spin17.c、tests/test_core.c（test_lse_atomic）、core/arm64.c（独占块分流）。
 - 2026-12-02 · B 账号（r16）· **🖥️ __bug_table BUG/WARN 分流落地 + cache/ID 系统寄存器族闭环：内核越过 __cpuinfo_store_cpu，推进到内存初始化完成（Memory: 30216K/65536K available，rc=1 时间片耗尽、err=0 正常运行中）**。
   ① __bug_table 分流：arm64 的 WARN() 同样编译为 `brk #0x800`，语义靠 `__bug_table` 表项 flags bit0（BUGFLAG_WARNING）区分。新增 `armemu_bug_table_scan()`（core/boot.c）：按 bug_entry（12B：bug_addr_disp/file_disp/line/flags，地址为相对表项自身的位移，表尾全零表项结束）结构扫描 Image 内嵌表——判据=连续 ≥32 个合法表项（位移指向镜像内 brk #0x800=0xD4210000、flags≤0xF）且表尾全零；`emu64_set_bug_table()` 注入 emu64（存 Image 文件偏移 + flags）。`step()` 新增 BRK 解码：`brk #0x800` 查表命中 WARN → 打印 `[armemu] kernel WARN ... continuing` 后跳过继续；BUG 或查无表项 → 致命（保持 err=1）。pc 匹配三种形式：文件偏移 / PA(0x40000000+off) / 内核 VA(0xffff800008000000+off)。
   ② cpuinfo 卡点诊断链（addr2line + Image 反汇编逐条收敛）：pc=0xffff800008021c5c 并非 brk，而是 `MRS x3, CLIDR_EL1`（S3_1_C0_C0_1，cache.h:105 read_cpuid_effective_cachetype）未实现。补齐：CLIDR_EL1=0x01000025（L1 分离 I/D + L2 统一 + LoC=1）、CTR_EL0=0x8444C004（A72 实测值，原默认 0）、CSSELR_EL1（可写）→ CCSIDR_EL1 视图随 level 切换（L1D 0x7E01A / L1I 0x7FE12 / L2 0x3FE7A，两级拓扑自洽）、REVIDR_EL1=0（cpuinfo.c:422）、ID_AA64PFR1/ISAR1/ISAR2（425/428 行）。教训：本库 REG 模式约定 Rt=0、op2 在 bits7:5（如 CLIDR=0xD5390020），曾把 op2 误写进 Rt 字段致模式冲突/读回 0。

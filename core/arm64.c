@@ -1022,13 +1022,72 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- 独占加载/存储：LDXR/LDAXR/STXR/STLXR（单核：独占视为立即成功） --- */
+    /* --- 独占加载/存储 + LSE 原子族：LDXR/LDAXR/STXR/STLXR、CAS/CASP、LDXP/STXP ---
+     * r17：casa/caspal/ldxp/stlxp 此前落入本块被当单字 LDXR/STXR 静默错执行
+     * （单核不报错），致内核 cmpxchg_double_slab（deactivate_slab）永不成功空转。
+     * 编码位段（capstone 对拍标定）：
+     *   CAS/CASA/CASAL : sz 001000 1 R 1 Rs Rn Rt（Rt=比较/旧值出，Rs=新值）
+     *   CASP/CASPA/CASPAL: sz 001000 0 R 1 Rs Rn Rt，bits15:10 固定 111111，
+     *                      Rt 为比较对首寄存器（与 Rt+1 成对），Rs 为新值对首寄存器
+     *   LDXP           : sz 001000 0 1 1 11111 Rt2 Rn Rt（Rt/Rt2 双目标，Rt2=bits15:10）
+     *   STXP/STLXP     : sz 001000 0 0 1 Rs Rn Rt2（Rt2=bits14:10，Rs=状态） */
     if (((insn >> 24) & 0x3F) == 0x08) {
         uint32_t size = (insn >> 30) & 3;
         uint32_t L = (insn >> 22) & 1;
+        uint32_t bit23 = (insn >> 23) & 1, bit21 = (insn >> 21) & 1;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
-        int bytes = 1 << size;
         uint64_t addr = base_r(e, rn);
+        if (bit21 && !bit23 && ((insn >> 10) & 0x3F) == 0x3F) {
+            /* CASP：比较交换对（pair cmpxchg）。单核：比较后无条件视为成功。
+             * 元素宽度：bit30=1 → 64 位（0x48 前缀），=0 → 32 位（0x28）。 */
+            int elem = (size & 1) ? 8 : 4;
+            uint32_t rs = fld(insn, 20, 16);
+            uint64_t old0 = 0, old1 = 0, c0 = rd_r(e, fld(insn, 20, 16));
+            uint64_t n0 = rd_r(e, rt), n1 = rd_r(e, rt + 1);
+            if (mem_read(e, addr, elem, &old0) != 0) return -1;
+            if (mem_read(e, addr + elem, elem, &old1) != 0) return -1;
+            if (old0 == c0 && old1 == rd_r(e, fld(insn, 20, 16) + 1)) {
+                if (mem_write(e, addr, elem, n0) != 0) return -1;
+                if (mem_write(e, addr + elem, elem, n1) != 0) return -1;
+            }
+            rd_w(e, fld(insn, 20, 16), old0);
+            rd_w(e, fld(insn, 20, 16) + 1, old1);
+            e->pc = next; return 0;
+        }
+        if (bit21 && !bit23) {
+            /* LDXP（L=1，双目标独占加载）/ STXP/STLXP（L=0，独占对存储，单核恒成功）
+             * 元素宽度：size=3 → 64 位（0xC8），size=2 → 32 位（0x88）。 */
+            int elem = (size & 1) ? 8 : 4;
+            if (L) {
+                uint64_t v0 = 0, v1 = 0;
+                uint32_t rt2 = fld(insn, 14, 10);  /* Rt2=bits15:10（capstone 对拍） */
+                if (mem_read(e, addr, elem, &v0) != 0) return -1;
+                if (mem_read(e, addr + elem, elem, &v1) != 0) return -1;
+                rd_w(e, rt, v0); rd_w(e, rt2, v1);
+            } else {
+                uint32_t rs = fld(insn, 20, 16);
+                uint32_t rt2 = fld(insn, 14, 10);
+                if (mem_write(e, addr, elem, rd_r(e, rt)) != 0) return -1;
+                if (mem_write(e, addr + elem, elem, rd_r(e, rt2)) != 0) return -1;
+                rd_w(e, rs, 0);
+            }
+            e->pc = next; return 0;
+        }
+        if (bit21 && bit23) {
+            /* CAS/CASA/CASAL：单值比较交换。Rcmp=bits20:16（比较/旧值出），
+             * Rnew=bits4:0（新值源）。内核 qspinlock 快路径（casa w3,w2,[x25]）。 */
+            int bytes = 1 << size;
+            uint32_t rcmp = fld(insn, 20, 16), rnew = insn & 31;
+            uint64_t oldv = 0, cmpv = rd_r(e, rcmp);
+            if (mem_read(e, addr, bytes, &oldv) != 0) return -1;
+            if (bytes < 8) { oldv &= (1ull << (8 * bytes)) - 1; cmpv &= (1ull << (8 * bytes)) - 1; }
+            if (oldv == cmpv) {
+                if (mem_write(e, addr, bytes, rd_r(e, rnew)) != 0) return -1;
+            }
+            rd_w(e, rcmp, oldv);
+            e->pc = next; return 0;
+        }
+        int bytes = 1 << size;
         if (L) {
             uint64_t v = 0;
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
