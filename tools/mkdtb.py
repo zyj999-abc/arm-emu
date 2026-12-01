@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""mkdtb.py — 生成 arm-emu 默认机器的最小 FDT/DTB（逐字节按 Devicetree 规范手写，不依赖 dtc）
+
+用法: mkdtb.py [-o out.dtb] [--mem-mb 256] [--bootargs '...']
+"""
+import argparse
+import struct
+
+FDT_MAGIC = 0xD00DFEED
+FDT_BEGIN_NODE, FDT_END_NODE, FDT_PROP, FDT_NOP, FDT_END = 1, 2, 3, 4, 9
+
+strings: dict = {}
+strings_off: dict = {}
+
+_strings_buf = bytearray()
+
+def str_off(s: str) -> int:
+    if s not in strings_off:
+        strings_off[s] = len(_strings_buf)
+        _strings_buf.extend(s.encode() + b"\0")
+    return strings_off[s]
+
+def prop(name: str, value: bytes) -> bytes:
+    return struct.pack(">II", FDT_PROP, len(value)) + name.encode() + b"\0" + value
+
+def pad4(buf: bytes) -> bytes:
+    return buf + b"\0" * ((4 - len(buf) % 4) % 4)
+
+def u32(v): return struct.pack(">I", v)
+def u64(v): return struct.pack(">QQ", 0, v)  # address-cells=2: hi lo（基址 < 4G 时 hi=0）
+
+def build(mem_size: int, bootargs: str) -> bytes:
+    strings.clear(); strings_off.clear(); _strings_buf.clear()
+    st = b""
+
+    # 根节点
+    st += u32(FDT_BEGIN_NODE) + b"\0"
+    st += prop("compatible", b"armemu,virt\0")
+    st += prop("#address-cells", u32(2))
+    st += prop("#size-cells", u32(2))
+    st += prop("interrupt-parent", u32(1))  # phandle 1 = /soc/intc
+
+    # /memory@0
+    st += u32(FDT_BEGIN_NODE) + b"memory@0\0"
+    st += prop("device_type", b"memory\0")
+    st += prop("reg", u32(0) + u32(0) + u32(0) + u32(mem_size))
+    st += u32(FDT_END_NODE)
+
+    # /chosen
+    st += u32(FDT_BEGIN_NODE) + b"chosen\0"
+    st += prop("bootargs", bootargs.encode() + b"\0")
+    st += prop("stdout-path", b"uart0\0")
+    st += u32(FDT_END_NODE)
+
+    # /soc
+    st += u32(FDT_BEGIN_NODE) + b"soc\0"
+    st += prop("compatible", b"simple-bus\0")
+    st += prop("#address-cells", u32(1))
+    st += prop("#size-cells", u32(1))
+    st += prop("ranges", b"")
+
+    # /soc/uart0（PL011）
+    st += u32(FDT_BEGIN_NODE) + b"uart0\0"
+    st += prop("compatible", b"arm,pl011\0arm,primecell\0")
+    st += prop("reg", u32(0x09000000) + u32(0x1000))
+    st += prop("interrupts", u32(0) + u32(1) + u32(4))  # GIC SPI 1 (IRQ 33), level-high
+    st += prop("clock-frequency", u32(24000000))
+    st += prop("status", b"okay\0")
+    st += u32(FDT_END_NODE)
+
+    # /soc/timer（SP804）
+    st += u32(FDT_BEGIN_NODE) + b"timer@0a000000\0"
+    st += prop("compatible", b"arm,sp804\0arm,primecell\0")
+    st += prop("reg", u32(0x0A000000) + u32(0x1000))
+    st += prop("interrupts", u32(0) + u32(4) + u32(4))  # IRQ 36
+    st += prop("clocks", u32(24000000))
+    st += u32(FDT_END_NODE)
+
+    # /soc/intc（GICv2）
+    st += u32(FDT_BEGIN_NODE) + b"intc@08000000\0"
+    st += prop("compatible", b"arm,gic-400\0arm,cortex-a15-gic\0")
+    st += prop("reg", u32(0x08000000) + u32(0x1000) + u32(0x08010000) + u32(0x100))
+    st += prop("interrupt-controller", b"")
+    st += prop("#interrupt-cells", u32(3))
+    st += prop("#address-cells", u32(0))
+    st += u32(FDT_END_NODE)
+
+    st += u32(FDT_END_NODE)   # /soc
+    st += u32(FDT_END_NODE)   # /
+    st += u32(FDT_END)
+    st = pad4(st)
+
+    strb = pad4(bytes(_strings_buf))
+
+    struct_off = 40          # header(20) + rsvmap(16) + pad(4)
+    strings_off_v = struct_off + len(st)
+    total = strings_off_v + len(strb)
+    hdr = (u32(FDT_MAGIC) + u32(total) + u32(struct_off) + u32(strings_off_v) +
+           u32(17) + u32(16) + u32(0))          # version 17, last-comp 16, boot cpuid 0
+    rsv = b"\0" * 16
+    return hdr + rsv + b"\0" * 4 + st + strb
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-o", default="build/board.dtb")
+    ap.add_argument("--mem-mb", type=int, default=256)
+    ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000")
+    a = ap.parse_args()
+    blob = build(a.mem_mb * 1024 * 1024, a.bootargs)
+    with open(a.o, "wb") as f:
+        f.write(blob)
+    print(f"DTB {a.o}: {len(blob)} bytes (mem={a.mem_mb}MB)")
+
+if __name__ == "__main__":
+    main()

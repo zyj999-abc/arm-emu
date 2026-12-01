@@ -1,0 +1,95 @@
+# arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
+
+目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
+显示桌面、装 App、Frida hook，并具备反检测能力。
+**不从零重写已有 OS/框架镜像**（Android、Linux 内核是生态产物），
+但**指令级仿真内核、设备模型、启动协议、工具链全部自研并逐层实测**。
+
+> 本项目遵循「先做出可验证的最小闭环，再逐层上楼梯」的迭代方式，
+> 每一层都在当前环境真实运行、真实对拍，不允许出现「理论上应该能跑」的环节。
+
+## 目前完成：L1 指令级内核 + L2 设备模型 + L3.1 引导协议层（已实测全绿）
+
+| 验证项 | 结果 | 方法 |
+|---|---|---|
+| C 单元测试 | **failures=0** | `make test`（含异常进入/ERET 用例） |
+| 差分执行 | **7/7 PASS** | `make diff`：C 内核+设备 vs Python 独立参考模型（含 branch_ret 回归用例） |
+| 编码一致性 | **41/41 PASS** | `make enc`：asm.py vs clang(--target=aarch64) 官方编码逐条对拍 |
+| Go CLI 端到端 | **PASS** | `./build/armemu run build/t.bin` → `TIMER OK`（经 UART 输出） |
+| L3.1 引导协议层 | **BOOTTEST PASS** | `make boottest`：Image 头解析 + DTB 传递 x0 + EL2→EL1 降落 + UART 横幅；真实 Debian arm64 内核 Image 头解析实测通过 |
+
+L1 指令子集：NOP / MOVZ|MOVK / ADD|SUB（立即数+移位寄存器，含 NZCV）/
+MUL / UDIV|SDIV / AND|ORR|EOR / B|BL|BR|RET / B.cond(15) / CBZ|CBNZ /
+LDR|STR|LDRB|STRB / SVC（semihosting）/ MRS|MSR（20 个系统寄存器 + DAIF）/
+DAIFSet|DAIFClr / ERET。
+
+L2 设备模型（默认地址映射与 QEMU virt 惯例一致）：
+- PL011 UART0 @ 0x0900_0000（轮询收发 + RX 中断，宿主可注入字符）
+- SP804 定时器 @ 0x0A00_0000（LOAD/VALUE/CTRL/INTCLR/RIS/MIS，周期与单次模式）
+- GICv2 @ 0x0800_0000(distributor)/0x0801_0000(CPU interface)
+- 异常模型：EL1 IRQ/FIQ 向量（VBAR+0x280/+0x200）、SPSR/ELR 保存恢复、DAIF 屏蔽
+
+## 快速开始
+
+```bash
+cd arm-emu
+make check                       # 单元 + 差分 + 编码对拍，全绿即通过
+make cli && python3 tools/asm.py tools/programs/fib_selfcheck.asm -o build/fib.bin
+./build/armemu run build/fib.bin --regs     # 查看执行 JSON 与寄存器终态
+```
+
+## 目录结构与语言分工（按功能适配性选型，经 C ABI 互操作）
+
+```
+arm-emu/
+├── core/arm64.c/.h        # [C]   解释执行内核、内存/MMIO 路由、semihosting、异常模型
+├── core/arm64_internal.h  # [C]   内核私有结构（供设备模型共享）
+├── core/machine.c/.h      # [C]   默认机器：PL011 UART / SP804 / GICv2
+├── tests/test_core.c      # [C]   单元测试（clang 直接构建运行）
+├── tools/
+│   ├── asm.py             # [Py]  独立迷你汇编器（标签/伪指令/directive）
+│   ├── refmodel.py        # [Py]  独立参考执行模型（差分测试的对端）
+│   ├── difftest.py        # [Py]  ctypes 桥接 C .so，与 refmodel 逐状态对拍
+│   ├── enc_conformance.py # [Py]  与 clang 官方编码逐条对拍
+│   ├── elfdump.py         # [Py]  极简 ELF64 解析（取机器码/后续加载内核用）
+│   └── programs/*.asm     #      自测程序（fib/fact/mem/branch，运行打印 OK/BAD）
+├── cli/main.go            # [Go]  加载/编排/JSON 输出（cgo 调 C ABI）
+└── docs/ARCHITECTURE.md   #       分层设计、ISA 子集表、验证方法与演进路线
+```
+
+跨语言互操作只有一条通道：**C ABI 共享库**（`libarmemu.so`）。
+Go 经 cgo、Python 经 ctypes 复用同一份内核，保证三种前端行为完全一致
+（差分测试即证明）。
+
+## 向「真机级」演进的阶梯（每层都有验收标准）
+
+| 层 | 内容 | 验收标准 | 状态 |
+|---|---|---|---|
+| **L1** | AArch64 解释内核 + semihosting | 单元/差分/对拍全绿 | ✅ 完成 |
+| **L2** | 设备模型：MMIO、PL011 UART、SP804 定时器、GICv2、异常入口/EL 切换 | 裸机程序经 UART 输出；定时器→GIC→IRQ 向量→IAR/EOIR→ERET 全链路差分通过 | ✅ 完成 |
+| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🔶 L3.1 引导协议层完成（见 docs/PLAN.md），真实内核整机引导待 L3.2 |
+| **L4** | Android 用户空间（AOSP/GSI arm64）跑在自研机器上 | 出现 launcher、可 adb 安装 APK | ⬜ |
+| **L5** | root（Magisk）+ Frida-server + 指纹/反检测加固 | `frida-ps -U` 正常；hook 数据与真机一致；常规检测难以区分 | ⬜ |
+
+L4/L5 的最终验收（装 App、桌面显示、Frida 调试）需要真实 Linux 宿主
+（Docker/binder/GPU 或至少 KVM）配合；模拟器本体的开发与验证可在普通容器内完成。
+
+## 国内镜像源（目标宿主使用）
+
+```bash
+# apt（Ubuntu/Debian）
+printf 'deb https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ noble main restricted universe multiverse\n' | sudo tee /etc/apt/sources.list.d/tuna.list
+# pip
+pip3 config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+# Go
+go env -w GOPROXY=https://goproxy.cn,direct
+# GitHub release（frida-server 等）
+# 优先 https://gh-proxy.com/https://github.com/... 或 gitee 镜像搬运
+```
+
+## 实测环境备注
+
+开发/验证环境：x86_64 容器，clang 18（兼作 aarch64 交叉汇编基准）、Go 1.24、
+Python 3.12；无 gcc、无 KVM、无 Docker、无 GPU。
+因此 L1 全部测试为**宿主机原生执行**（模拟的是 ARM64，跑的是 x86_64）；
+L2 起的外设与启动验证同样可在该环境进行，直至需要图形桌面。

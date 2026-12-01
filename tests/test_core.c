@@ -1,0 +1,329 @@
+/* test_core.c — arm64 内核单元测试（手工编码，编码公式均与 clang aarch64 基准一致） */
+#include "../core/arm64.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { printf("  FAIL: %s  (line %d)\n", msg, __LINE__); failures++; } \
+    else         { printf("  ok:   %s\n", msg); } \
+} while (0)
+
+#define ENTRY 0x1000u
+
+static emu64 *mk(void) {
+    emu64 *e = emu64_new(1u << 20);
+    if (!e) { fprintf(stderr, "emu64_new failed\n"); exit(2); }
+    return e;
+}
+
+typedef struct { uint8_t buf[8192]; size_t n; } prog;
+
+static void emit(prog *p, uint32_t insn) {
+    p->buf[p->n++] = (uint8_t)insn;
+    p->buf[p->n++] = (uint8_t)(insn >> 8);
+    p->buf[p->n++] = (uint8_t)(insn >> 16);
+    p->buf[p->n++] = (uint8_t)(insn >> 24);
+}
+static void emit_exit(prog *p) {           /* SYS_EXIT(0)：停机 */
+    emit(p, 0xD2800300u);                  /* movz x0, #0x18 */
+    emit(p, 0xD4000001u);                  /* svc #0 */
+}
+static uint32_t movz(int sf, int rd, uint32_t imm16, int hw) {
+    return (sf ? 0xD2800000u : 0x52800000u) | (hw << 21) | (imm16 << 5) | rd;
+}
+static uint32_t movk(int sf, int rd, uint32_t imm16, int hw) {
+    return (sf ? 0xF2800000u : 0x72800000u) | (hw << 21) | (imm16 << 5) | rd;
+}
+static uint32_t subs_imm(int sf, int rd, int rn, uint32_t imm) {
+    return (sf ? 0xF1000000u : 0x71000000u) | (imm << 10) | (rn << 5) | rd;
+}
+static uint32_t adds_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xAB000000u : 0x2B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t subs_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xEB000000u : 0x6B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t mul_x(int rd, int rn, int rm) { return 0x9B007C00u | (rm << 16) | (rn << 5) | rd; }
+static uint32_t udiv_x(int rd, int rn, int rm) { return 0x9AC00800u | (rm << 16) | (rn << 5) | rd; }
+static uint32_t bl_off(int off_insns) { return 0x94000000u | (uint32_t)(off_insns & 0x3FFFFFF); }
+static uint32_t b_cond(int cond, int off_insns) {
+    return 0x54000000u | ((uint32_t)(off_insns & 0x7FFFF) << 5) | cond;
+}
+static uint32_t ldr_x(int rt, int rn, uint32_t byte_off) {
+    return 0xF9400000u | ((byte_off / 8) << 10) | (rn << 5) | rt;
+}
+static uint32_t ldr_w(int rt, int rn, uint32_t byte_off) {
+    return 0xB9400000u | ((byte_off / 4) << 10) | (rn << 5) | rt;
+}
+static uint32_t ldrb_w(int rt, int rn, uint32_t byte_off) {
+    return 0x39400000u | (byte_off << 10) | (rn << 5) | rt;
+}
+static uint32_t str_x(int rt, int rn, uint32_t byte_off) {
+    return 0xF9000000u | ((byte_off / 8) << 10) | (rn << 5) | rt;
+}
+static uint32_t str_w(int rt, int rn, uint32_t byte_off) {
+    return 0xB9000000u | ((byte_off / 4) << 10) | (rn << 5) | rt;
+}
+static uint32_t strb_w(int rt, int rn, uint32_t byte_off) {
+    return 0x39000000u | (byte_off << 10) | (rn << 5) | rt;
+}
+static uint32_t and_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0x8A000000u : 0x0A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t orr_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0xAA000000u : 0x2A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t eor_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0xCA000000u : 0x4A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t ret(void)  { return 0xD65F03C0u; }
+
+static void run_prog(emu64 *e, prog *p, int expect_halt) {
+    if (emu64_load(e, p->buf, p->n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 1000000);
+    if (rc == -1) { fprintf(stderr, "run error %d\n", emu64_last_error(e)); exit(2); }
+    if (expect_halt && rc != 0) { fprintf(stderr, "expected halt, got rc=%d\n", rc); exit(2); }
+}
+
+/* ---------- 1. 宽立即数 ---------- */
+static void test_mov_wide(void) {
+    printf("== test_mov_wide\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));      /* x21 = 暂存基址 */
+    emit(&p, movz(1, 0, 0x1234, 0));
+    emit(&p, movk(1, 0, 0xabcd, 1));        /* x0 = 0xABCD1234 */
+    emit(&p, movz(0, 1, 0x8000, 0));
+    emit(&p, movk(0, 1, 0xFFFF, 1));        /* w1 = 0xFFFF8000 -> 零扩展 */
+    emit(&p, str_x(0, 21, 0));              /* 先存回内存再退出，避免退出序列破坏 x0 */
+    emit(&p, str_w(1, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r0, r1;
+    memcpy(&r0, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r1, emu64_mem(e) + 0x8008, 8);
+    CHECK(r0 == 0xABCD1234ull, "movz+movk 64bit");
+    CHECK(r1 == 0xFFFF8000ull, "movz+movk 32bit 零扩展");
+    emu64_free(e);
+}
+
+/* ---------- 2. 标志位 ---------- */
+static void test_flags(void) {
+    printf("== test_flags\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 5, 0));
+    emit(&p, movz(1, 1, 3, 0));
+    emit(&p, adds_reg(1, 2, 0, 1));         /* x2=8, NZCV=0000 */
+    emit(&p, subs_reg(1, 31, 0, 1));        /* cmp 5,3 -> C=1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 8, "adds 结果 5+3");
+    CHECK(emu64_nzcv(e) == 0x2, "cmp 正差 C=1");
+    emu64_free(e);
+    e = mk(); p.n = 0;
+    emit(&p, movz(0, 0, 0xFFFF, 0));        /* w0 = 0xFFFF */
+    emit(&p, movk(0, 0, 0x7FFF, 1));        /* w0 = 0x7FFFFFFF */
+    emit(&p, movz(0, 1, 1, 0));
+    emit(&p, adds_reg(0, 4, 0, 1));         /* w0+1 = 0x80000000：32 位有符号溢出 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_nzcv(e) == 0x9, "32 位加法溢出 N|V");
+    CHECK(emu64_reg(e, 4) == 0x80000000ull, "0x7FFFFFFF+1(32bit) == 0x80000000");
+    emu64_free(e);
+}
+
+/* ---------- 3. 乘除 ---------- */
+static void test_muldiv(void) {
+    printf("== test_muldiv\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 200, 0));
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, mul_x(2, 0, 1));               /* 1400 */
+    emit(&p, udiv_x(3, 2, 1));              /* 200 */
+    emit(&p, udiv_x(4, 2, 31));             /* 除数为 XZR=0 -> 结果 0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 1400, "mul 200*7");
+    CHECK(emu64_reg(e, 3) == 200, "udiv 1400/7");
+    CHECK(emu64_reg(e, 4) == 0, "udiv 除零得 0");
+    emu64_free(e);
+}
+
+/* ---------- 4. 逻辑/移位 ---------- */
+static void test_logic(void) {
+    printf("== test_logic\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0xF0, 0));
+    emit(&p, movz(1, 1, 0x0F, 0));
+    emit(&p, and_reg(1, 2, 0, 1, 0, 0));    /* 0 */
+    emit(&p, orr_reg(1, 3, 0, 1, 0, 0));    /* 0xFF */
+    emit(&p, eor_reg(1, 4, 0, 1, 0, 0));    /* 0xFF */
+    emit(&p, and_reg(1, 5, 0, 1, 0, 4));    /* 0xF0 & (0x0F<<4) = 0xF0 */
+    emit(&p, orr_reg(1, 6, 31, 3, 1, 4));  /* xzr | (x3 LSR 4) = 0x0F */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x0,  "and");
+    CHECK(emu64_reg(e, 3) == 0xFF, "orr");
+    CHECK(emu64_reg(e, 4) == 0xFF, "eor");
+    CHECK(emu64_reg(e, 5) == 0xF0, "and+LSL4");
+    CHECK(emu64_reg(e, 6) == 0x0F, "orr 链 + LSR4");
+    emu64_free(e);
+}
+
+/* ---------- 5. 内存访问 ---------- */
+static void test_memory(void) {
+    printf("== test_memory\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x8000, 0));        /* 基址 0x8000 */
+    emit(&p, movz(1, 1, 0x1234, 0));
+    emit(&p, movk(1, 1, 0xabcd, 1));        /* x1=0xABCD1234 */
+    emit(&p, str_x(1, 0, 8));               /* [0x8008]=x1 */
+    emit(&p, ldr_x(2, 0, 8));               /* x2=[0x8008] */
+    emit(&p, str_w(1, 0, 16));              /* [0x8010]=w1 */
+    emit(&p, ldr_w(3, 0, 16));              /* 零扩展 */
+    emit(&p, strb_w(1, 0, 20));             /* [0x8014]=0x34 */
+    emit(&p, ldrb_w(4, 0, 20));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0xABCD1234ull, "ldr/str 64");
+    CHECK(emu64_reg(e, 3) == 0xABCD1234ull, "ldr/str 32 零扩展");
+    CHECK(emu64_reg(e, 4) == 0x34, "strb/ldrb");
+    emu64_free(e);
+}
+
+/* ---------- 6. 调用/返回 + 条件分支（确定性流程） ----------
+ * 布局：
+ *  0 movz x0,#6
+ *  1 bl   +6        -> 7
+ *  2 cmp  x0,#0xAB  (SUBS xzr)
+ *  3 b.eq +1        -> 5
+ *  4 movz x1,#0xEE  (失败标记)
+ *  5 movz x0,#0x18
+ *  6 svc #0         (退出)
+ *  7 movz x0,#0xAB
+ *  8 orr  x2,xzr,x0 (保存断言值)
+ *  9 ret
+ */
+static void test_call_branch(void) {
+    printf("== test_call_branch\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 6, 0));
+    emit(&p, bl_off(6));
+    emit(&p, subs_imm(1, 31, 0, 0xAB));
+    emit(&p, b_cond(0, 2));                 /* eq -> 跳过 idx4 的失败标记 */
+    emit(&p, movz(1, 1, 0xEE, 0));
+    emit(&p, movz(1, 0, 0x18, 0));
+    emit(&p, 0xD4000001u);
+    emit(&p, movz(1, 0, 0xAB, 0));
+    emit(&p, orr_reg(1, 2, 31, 0, 0, 0));    /* x2 = x0 */
+    emit(&p, ret());
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0xAB, "bl/ret 往返且子程序生效");
+    CHECK(emu64_reg(e, 1) == 0, "b.eq 跳过失败分支");
+    emu64_free(e);
+}
+
+/* ---------- 7. semihosting 输出 ---------- */
+static char g_out[512];
+static void cap(const char *s, void *u) { (void)u; strncat(g_out, s, sizeof(g_out) - strlen(g_out) - 1); }
+
+static void test_semihost(void) {
+    printf("== test_semihost\n");
+    emu64 *e = mk();
+    g_out[0] = 0;
+    emu64_on_output(e, cap, NULL);
+    const char msg[] = "SEMHOST-OK\n";
+    memcpy(emu64_mem(e) + 0x9000, msg, sizeof(msg));
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x04, 0));          /* SYS_WRITE0 */
+    emit(&p, movz(1, 1, 0x9000, 0));
+    emit(&p, 0xD4000001u);                  /* svc #0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(strcmp(g_out, "SEMHOST-OK\n") == 0, "SYS_WRITE0 输出捕获");
+    emu64_free(e);
+}
+
+/* ---------- 8. 系统寄存器 ---------- */
+static void test_sysreg(void) {
+    printf("== test_sysreg\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x678, 0));
+    emit(&p, movk(1, 0, 0x1234, 1));        /* x0 = 0x1234678 */
+    emit(&p, 0xD5181000u);                  /* msr sctlr_el1, x0 */
+    emit(&p, 0xD5381000u | 1u);            /* mrs x1, sctlr_el1 */
+    emit(&p, 0xD5384240u | 2u);            /* mrs x2, currentel */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x12340678ull, "sctlr_el1 读写回环");
+    CHECK(emu64_reg(e, 2) == 4, "currentel == EL1(4)");
+    emu64_free(e);
+}
+
+/* ---------- 9. 非法指令 ---------- */
+static void test_illegal(void) {
+    printf("== test_illegal\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0x00000000u);                  /* UDF #0 */
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "UDF 报非法指令");
+    emu64_free(e);
+}
+
+/* ---------- 10. 异常进入与 ERET（L2） ---------- */
+struct hook_ctx { emu64 *e; int n; };
+static void raise_at_3(void *user) {
+    struct hook_ctx *h = (struct hook_ctx *)user;
+    if (++h->n == 3) emu64_raise_irq(h->e);
+}
+
+static void test_exception(void) {
+    printf("== test_exception\n");
+    emu64 *e = mk();
+    const uint64_t vbar = 0x1200, vec = vbar + 0x280, spin = ENTRY + 2 * 4;
+    uint32_t eret = 0xD69F03E0u;
+    memcpy(emu64_mem(e) + vec, &eret, 4);          /* IRQ 向量：直接 eret */
+    prog p = {0};
+    emit(&p, movz(1, 5, 0x1200, 0));
+    emit(&p, 0xD518C000u | 5u);                    /* msr vbar_el1, x5 */
+    emit(&p, 0x14000000u);                         /* b .（原地自旋） */
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    struct hook_ctx h = { e, 0 };
+    emu64_set_step_hook(e, raise_at_3, &h);
+    emu64_set_pc(e, ENTRY);
+
+    for (int i = 0; i < 20 && emu64_pc(e) != vec; i++) emu64_run(e, emu64_pc(e), 1);
+    CHECK(emu64_pc(e) == vec, "raise_irq 后进入 VBAR+0x280 的 IRQ 向量");
+    CHECK((emu64_daif(e) & 0x2) != 0, "进入后 DAIF.I 置位");
+
+    for (int i = 0; i < 20 && emu64_pc(e) != spin; i++) emu64_run(e, emu64_pc(e), 1);
+    CHECK(emu64_pc(e) == spin, "ERET 正确返回被中断的 PC");
+    CHECK((emu64_daif(e) & 0x2) == 0, "ERET 恢复 DAIF（I 重新开放）");
+    emu64_free(e);
+}
+
+int main(void) {
+    test_mov_wide();
+    test_flags();
+    test_muldiv();
+    test_logic();
+    test_memory();
+    test_call_branch();
+    test_semihost();
+    test_sysreg();
+    test_illegal();
+    test_exception();
+    printf("----\nfailures = %d\n", failures);
+    return failures ? 1 : 0;
+}

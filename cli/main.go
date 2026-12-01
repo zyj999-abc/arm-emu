@@ -1,0 +1,138 @@
+// armemu-cli — arm-emu 的命令行前端（Go 层）
+//
+// 语言分工：CPU 内核是 C（性能关键、可移植 ABI），本文件是 Go 层的
+// 加载/编排/输出；两者通过 cgo 直接链接同一个共享库，零序列化开销。
+package main
+
+/*
+#cgo LDFLAGS: -L${SRCDIR}/../build -larmemu -Wl,-rpath,${SRCDIR}/../build
+#include <stdlib.h>
+#include <string.h>
+#include "../core/arm64.h"
+#include "../core/machine.h"
+
+// —— semihosting 输出捕获 shim（避免从 Go 反向回调 C 的复杂度）——
+static char g_cap[8192];
+static size_t g_len = 0;
+
+static void armemu_cap_cb(const char *s, void *user) {
+    (void)user;
+    size_t n = strlen(s);
+    if (g_len + n >= sizeof(g_cap) - 1) return;
+    memcpy(g_cap + g_len, s, n);
+    g_len += n;
+    g_cap[g_len] = 0;
+}
+
+static void armemu_setup_capture(emu64 *e) { emu64_on_output(e, armemu_cap_cb, NULL); }
+static const char *armemu_get_capture(void) { return g_cap; }
+static void armemu_reset_capture(void) { g_len = 0; g_cap[0] = 0; }
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+type result struct {
+	RC   int              `json:"rc"`
+	PC   uint64           `json:"pc"`
+	NZCV uint32           `json:"nzcv"`
+	Regs map[string]uint64 `json:"regs,omitempty"`
+	Out  string           `json:"out"`
+	Err  int              `json:"err"`
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `用法:
+  armemu run <binary> [--base 0x1000] [--mem 1048576] [--max 1000000] [--regs]
+    binary  原始机器码文件（如 tools/programs/*.asm 经 asm.py 汇编产物）
+  --regs   额外打印所有寄存器`)
+	os.Exit(2)
+}
+
+func parseU64(s string) uint64 {
+	v, err := strconv.ParseUint(s, 0, 64)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "参数解析失败:", s)
+		usage()
+	}
+	return v
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) < 2 || args[0] != "run" {
+		usage()
+	}
+	path := args[1]
+	base, memsize, maxInsns := uint64(0x1000), uint64(1<<20), uint64(1_000_000)
+	showRegs := false
+	for i := 2; i < len(args); i++ {
+		switch args[i] {
+		case "--base":
+			i++
+			base = parseU64(args[i])
+		case "--mem":
+			i++
+			memsize = parseU64(args[i])
+		case "--max":
+			i++
+			maxInsns = parseU64(args[i])
+		case "--regs":
+			showRegs = true
+		default:
+			usage()
+		}
+	}
+
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		os.Exit(1)
+	}
+
+	e := C.emu64_new(C.size_t(memsize))
+	if e == nil {
+		fmt.Fprintln(os.Stderr, "内存分配失败")
+		os.Exit(1)
+	}
+	m := C.armemu_machine_default(e)   // 挂载默认设备模型（UART/定时器/GIC）
+	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+
+	cblob := C.CBytes(blob)
+	defer C.free(cblob)
+	if rc := C.emu64_load(e, (*C.uint8_t)(cblob), C.size_t(len(blob)), C.uint64_t(base)); rc != 0 {
+		fmt.Fprintln(os.Stderr, "加载越界")
+		os.Exit(1)
+	}
+
+	C.armemu_reset_capture()
+	C.armemu_setup_capture(e)
+	rc := C.emu64_run(e, C.uint64_t(base), C.uint64_t(maxInsns))
+
+	res := result{
+		RC:   int(rc),
+		PC:   uint64(C.emu64_pc(e)),
+		NZCV: uint32(C.emu64_nzcv(e)),
+		Out:  C.GoString(C.armemu_get_capture()),
+		Err:  int(C.emu64_last_error(e)),
+	}
+	if showRegs {
+		res.Regs = map[string]uint64{}
+		for i := 0; i < 31; i++ {
+			res.Regs[fmt.Sprintf("x%d", i)] = uint64(C.emu64_reg(e, C.int(i)))
+		}
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	if res.Out != "" {
+		fmt.Print(res.Out)
+		if res.Out[len(res.Out)-1] != '\n' {
+			fmt.Println()
+		}
+	}
+}
