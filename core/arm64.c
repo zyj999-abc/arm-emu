@@ -852,9 +852,9 @@ static int step(emu64 *e) {
             rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
             e->pc = next; return 0;
         }
-        /* MADD/MSUB：res = Ra ± Rn*Rm（MSUB 由 bit30=1 区分） */
+        /* MADD/MSUB：res = Ra ± Rn*Rm（MSUB 由 bit15=1 区分，vmlinux 实测） */
         uint64_t res = rd_r(e, ra);
-        if ((insn >> 30) & 1) res -= rd_r(e, rn) * rd_r(e, rm);
+        if ((insn >> 15) & 1) res -= rd_r(e, rn) * rd_r(e, rm);
         else                  res += rd_r(e, rn) * rd_r(e, rm);
         rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
         e->pc = next; return 0;
