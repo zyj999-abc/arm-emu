@@ -855,7 +855,9 @@ static int step(emu64 *e) {
     /* --- SMADDL / UMADDL（32×32→64 乘加，64 位结果；clang 实测
      *     smaddl x6,w20,w25,x3=0x9B390E86、umaddl x7,w20,w25,x3=0x9BB90E87；
      *     bit23=U（无符号），内核 memblock 区间计算走 smaddl） --- */
-    if ((insn >> 24) == 0x9B && ((insn >> 21) & 7) == 1) {
+    /* SMADDL bits23-21=001、UMADDL=101：公共部分 bits22-21=01，U=bit23
+     * （旧门 (insn>>21)&7==1 只匹配 SMADDL，UMADDL 漏匹配落入 MADD 块外报非法） */
+    if ((insn >> 24) == 0x9B && ((insn >> 21) & 3) == 1) {
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint32_t ra = fld(insn, 14, 10);
         uint64_t a = rd_r(e, rn) & 0xFFFFFFFFu, b = rd_r(e, rm) & 0xFFFFFFFFu;

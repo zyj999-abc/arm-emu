@@ -180,6 +180,57 @@ static void test_muldiv(void) {
     CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 0x1234,
           "msub 32 位乘积高半丢弃（0x10000*0x10000 低 32=0）");
     emu64_free(e);
+
+    /* SMADDL/UMADDL 32×32→64 乘加（内核 memblock 区间计算 smaddl x6,w20,w25,x3
+     * =0x9B390E86 场景；编码=0x9B200000|U<<23|Rm<<16|Ra<<10|Rn<<5|Rd） */
+    e = mk();
+    prog sm1 = {0};
+    emit(&sm1, movz(1, 3, 1000, 0));        /* x3=acc=1000 */
+    emit(&sm1, movz(1, 20, 7, 0));          /* w20=7 */
+    emit(&sm1, movz(1, 25, 3, 0));          /* w25=3 */
+    emit(&sm1, 0x9B390E86u);                /* smaddl x6,w20,w25,x3 → 1000+21=1021 */
+    emit_exit(&sm1);
+    run_prog(e, &sm1, 1);
+    CHECK(emu64_reg(e, 6) == 1021, "smaddl 正积（acc+7*3）");
+    emu64_free(e);
+
+    e = mk();
+    prog sm2 = {0};
+    emit(&sm2, movz(1, 3, 10, 0));          /* x3=acc=10 */
+    emit(&sm2, movz(1, 20, 0xFFFF, 0));
+    emit(&sm2, movk(1, 20, 0xFFFF, 1));     /* w20=-1 */
+    emit(&sm2, movz(1, 25, 1, 0));          /* w25=1 */
+    emit(&sm2, 0x9B390E85u);                /* smaddl x5,w20,w25,x3 → 10+(-1)=9 */
+    emit_exit(&sm2);
+    run_prog(e, &sm2, 1);
+    CHECK(emu64_reg(e, 5) == 9, "smaddl 负积符号扩展（acc+(-1)*1）");
+    emu64_free(e);
+
+    e = mk();
+    prog um1 = {0};
+    emit(&um1, movz(1, 3, 1000, 0));        /* x3=acc=1000 */
+    emit(&um1, movz(1, 20, 0, 0));
+    emit(&um1, movk(1, 20, 0x8000, 1));     /* w20=0x80000000 */
+    emit(&um1, movz(1, 25, 2, 0));          /* w25=2 */
+    emit(&um1, 0x9BB90E87u);                /* umaddl x7,w20,w25,x3 → 0x80000000*2+1000 */
+    emit_exit(&um1);
+    run_prog(e, &um1, 1);
+    CHECK(emu64_reg(e, 7) == 0x100000000ull + 1000,
+          "umaddl 无符号 64 位结果（0x80000000*2 溢出 32 位）");
+    emu64_free(e);
+
+    e = mk();
+    prog um2 = {0};
+    emit(&um2, movz(1, 3, 10, 0));          /* x3=acc=10 */
+    emit(&um2, movz(1, 20, 0xFFFF, 0));
+    emit(&um2, movk(1, 20, 0xFFFF, 1));     /* w20=0xFFFFFFFF（无符号 4294967295） */
+    emit(&um2, movz(1, 25, 1, 0));          /* w25=1 */
+    emit(&um2, 0x9BB90E85u);                /* umaddl x5,w20,w25,x3 → 10+0xFFFFFFFF */
+    emit_exit(&um2);
+    run_prog(e, &um2, 1);
+    CHECK(emu64_reg(e, 5) == 10ull + 0xFFFFFFFFull,
+          "umaddl 与 smaddl 同输入异语义（0xFFFFFFFF 按无符号）");
+    emu64_free(e);
 }
 
 /* ---------- 4. 逻辑/移位 ---------- */
