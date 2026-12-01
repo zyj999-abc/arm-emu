@@ -153,6 +153,12 @@ static void hook(void *user) {
                 break;
             }
     }
+    /* pointer() 跳表分发链（vsprintf %p）：adr/ldrh/add-ext/br 实证 */
+    if (e->pc == 0xffff800008cb2a2cull || e->pc == 0xffff800008cb2a30ull ||
+        e->pc == 0xffff800008cb2a34ull || e->pc == 0xffff800008cb2a38ull)
+        fprintf(stderr, "[jmptbl] pc=%llx x5=%llx x6=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 5),
+                (unsigned long long)emu64_reg(e, 6));
     rb_pc[rb_n] = e->pc;
     rb_x30[rb_n] = emu64_reg(e, 30);
     /* 观测取指翻译：turn_mmu_on 区间内，手动遍历比对（只能看是否走 ttbr0/ttbr1 一致） */

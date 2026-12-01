@@ -544,6 +544,46 @@ static void test_add_reg_wrap(void) {
     run_prog(e, &d, 1);
     CHECK(emu64_reg(e, 28) == 0x2222ull,
           "csel taken=false 应选 Rm（内核 pgd_addr_end 场景）");
+    /* 扩展寄存器 ADD/SUB（bit21=1）：内核 vsprintf pointer() 跳表分发链
+     * （曾因把 option<<3|imm3 当移位量致 br x6 野跳转，r9 修复）。
+     * 编码 clang/vmlinux 实测：add x6,x5,w6,sxth#2 = 0x8B26A8A6 */
+    prog j = {0};
+    e = mk();
+    emit(&j, movz(1, 5, 0x2a3c, 0));
+    emit(&j, movk(1, 5, 0x08cb, 1));
+    emit(&j, movk(1, 5, 0x8000, 2));
+    emit(&j, movk(1, 5, 0xffff, 3));       /* x5 = 0xffff800008cb2a3c */
+    emit(&j, movz(1, 6, 0x00b9, 0));       /* w6 = 0xb9（跳表项） */
+    emit(&j, 0x8B26A8A6u);                 /* add x6, x5, w6, sxth #2 → +0x2e4 */
+    emit_exit(&j);
+    run_prog(e, &j, 1);
+    CHECK(emu64_reg(e, 6) == 0xffff800008cb2d20ull,
+          "add 扩展寄存器 sxth#2 正向（pointer() 跳表）");
+    emu64_free(e);
+
+    prog jn = {0};
+    e = mk();
+    emit(&jn, movz(1, 5, 0x2a3c, 0));
+    emit(&jn, movk(1, 5, 0x08cb, 1));
+    emit(&jn, movk(1, 5, 0x8000, 2));
+    emit(&jn, movk(1, 5, 0xffff, 3));
+    emit(&jn, movz(1, 6, 0xfffe, 0));      /* w6 = -2（sxth 符号扩展） */
+    emit(&jn, 0x8B26A8A6u);                /* add x6, x5, w6, sxth #2 → -8 */
+    emit_exit(&jn);
+    run_prog(e, &jn, 1);
+    CHECK(emu64_reg(e, 6) == 0xffff800008cb2a34ull,
+          "add 扩展寄存器 sxth#2 负向（符号扩展）");
+    emu64_free(e);
+
+    prog js = {0};
+    e = mk();
+    emit(&js, movz(1, 5, 0x1000, 0));      /* x5 = 0x1000 */
+    emit(&js, movz(1, 6, 0x0010, 0));      /* w6 = 16 */
+    emit(&js, 0x4B26A8A6u);                /* sub x6, x5, w6, sxth #2 → 0xFC0 */
+    emit_exit(&js);
+    run_prog(e, &js, 1);
+    CHECK(emu64_reg(e, 6) == 0xFC0ull,
+          "sub 扩展寄存器 sxth#2");
     emu64_free(e);
 }
 

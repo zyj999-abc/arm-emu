@@ -495,11 +495,33 @@ static int step(emu64 *e) {
     /* --- ADD / SUB（立即数与寄存器移位） --- */
     if (((insn >> 24) & 0x1F) == 0x0B) {
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
-        int shift = (insn >> 22) & 3;
-        uint32_t rm = fld(insn, 20, 16), imm6 = fld(insn, 15, 10);
-        uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint64_t a = rd_r(e, rn);
-        uint64_t b = do_shift(rd_r(e, rm), shift, imm6, is64);
+        uint64_t b;
+        if ((insn >> 21) & 1) {
+            /* 扩展寄存器形式：add/sub x6,x5,w6,sxth#2 —— bit21=1，
+             * bits15:13=option（00 UXTB…11 UXTX / 100 SXTB…111 SXTX），bits12:10=imm3。
+             * 旧实现误当移位寄存器，把 option<<3|imm3 当移位量（vsprintf pointer()
+             * 跳表 add x6,x5,w6,sxth#2 被算成 x5+(w6<<42)，br x6 野跳转）。 */
+            uint32_t option = (insn >> 13) & 7, imm3 = fld(insn, 12, 10);
+            b = rd_r(e, rm);
+            switch (option) {
+                case 0: b &= 0xFFull; break;                    /* UXTB */
+                case 1: b &= 0xFFFFull; break;                  /* UXTH */
+                case 2: case 6: b &= 0xFFFFFFFFull; break;      /* UXTW / SXTW(32位源) */
+                case 3: case 7: break;                          /* UXTX / SXTX：64 位源 */
+                default: break;                                 /* 其余不合法，按 64 位原值 */
+            }
+            switch (option) {                                   /* 符号扩展类 */
+                case 4: b = (uint64_t)(int64_t)(int8_t)b; break;   /* SXTB */
+                case 5: b = (uint64_t)(int64_t)(int16_t)b; break;  /* SXTH */
+                case 6: b = (uint64_t)(int64_t)(int32_t)b; break;  /* SXTW */
+                default: break;
+            }
+            b <<= imm3;
+        } else {
+            b = do_shift(rd_r(e, rm), (insn >> 22) & 3, fld(insn, 15, 10), is64);
+        }
         uint64_t res; int carry = 0, ovf = 0;
         if (op == 0) { /* ADD */
             res = a + b;
@@ -515,23 +537,47 @@ static int step(emu64 *e) {
         rd_w(e, rd, res);
         e->pc = next; return 0;
     }
-    if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数 */
+    if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数与扩展寄存器 */
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
-        /* sh 是 bit22（bit23 属于固定模式 100010），置 1 时 imm12<<12（如 add x1,x0,#1,lsl#12） */
-        int sh = (insn >> 22) & 1;
-        uint32_t imm = fld(insn, 21, 10) << (sh ? 12 : 0);
         uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
-        /* ADD/SUB 立即数：Rn/Rd=31 为 SP（非零寄存器，AArch64 规范） */
         uint64_t a = base_r(e, rn);
         uint64_t res; int carry = 0, ovf = 0;
-        if (op == 0) {
-            res = a + imm;
-            carry = (res < a) ? 1 : 0;
-            ovf = ((((a ^ ~imm) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+        if ((insn >> 21) & 1) {
+            /* 扩展寄存器形式：add/sub Xd, Xn, Wm, <ext> #imm3（如 add x6,x5,w6,sxth #2） */
+            uint32_t option = (insn >> 13) & 7;
+            uint64_t b = rd_r(e, fld(insn, 20, 16));
+            switch (option) {
+                case 0: b &= 0xFFull; break;                                        /* UXTB */
+                case 1: b &= 0xFFFFull; break;                                      /* UXTH */
+                case 2: b &= 0xFFFFFFFFull; break;                                  /* UXTW */
+                case 4: b = (uint64_t)(int64_t)(int8_t)(b & 0xFFull); break;        /* SXTB */
+                case 5: b = (uint64_t)(int64_t)(int16_t)(b & 0xFFFFull); break;     /* SXTH */
+                case 6: b = (uint64_t)(int64_t)(int32_t)(b & 0xFFFFFFFFull); break; /* SXTW */
+                default: break;                                                     /* UXTX/SXTX */
+            }
+            b <<= (insn >> 10) & 7;
+            if (op == 0) {
+                res = a + b;
+                carry = (res < a) ? 1 : 0;
+                ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+            } else {
+                res = a - b;
+                carry = (a >= b) ? 1 : 0;
+                ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+            }
         } else {
-            res = a - imm;
-            carry = (a >= imm) ? 1 : 0;
-            ovf = ((((a ^ imm) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+            /* sh 是 bit22（bit23 属于固定模式 100010），置 1 时 imm12<<12（如 add x1,x0,#1,lsl#12） */
+            int sh = (insn >> 22) & 1;
+            uint32_t imm = fld(insn, 21, 10) << (sh ? 12 : 0);
+            if (op == 0) {
+                res = a + imm;
+                carry = (res < a) ? 1 : 0;
+                ovf = ((((a ^ ~imm) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+            } else {
+                res = a - imm;
+                carry = (a >= imm) ? 1 : 0;
+                ovf = ((((a ^ imm) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+            }
         }
         res &= mask;
         /* ADD/SUB 立即数：Rn=31 为 SP；Rd=31 在 S=0 时为 SP、S=1（ADDS/SUBS/CMP）时为 XZR */
