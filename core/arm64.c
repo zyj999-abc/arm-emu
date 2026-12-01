@@ -170,12 +170,14 @@ static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
             return -1;
         if (!(desc & 1)) return -1;        /* 无效项 */
         if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
-            int block_bits = (lvl == 3) ? 12 : shifts[lvl + 1];
+            /* lvl0 页=4K；lvl>=1 块/页位宽=shifts[lvl]（PUD 30 位、PMD 21 位），非 shifts[lvl+1] */
+            int block_bits = (lvl == 3 || lvl == 0) ? 12 : shifts[lvl];
             uint64_t outmask = ~0ull << block_bits;
-            *pa_out = (desc & outmask & 0x000FFFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
+            /* PA 仅 bits 47:12（无 FEAT_LPA）；bits 51:48 是属性位（如 DBM），不得计入 PA */
+            *pa_out = (desc & outmask & 0x0000FFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
             return 0;
         }
-        table = desc & 0x000FFFFFFFFF000ull;  /* 下级表 PA */
+        table = desc & 0x0000FFFFFFFFF000ull;  /* 下级表 PA：bits 47:12 */
     }
     return -1;
 }
@@ -501,7 +503,8 @@ static int step(emu64 *e) {
     }
     if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数 */
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
-        int sh = (insn >> 23) & 1;
+        /* sh 是 bit22（bit23 属于固定模式 100010），置 1 时 imm12<<12（如 add x1,x0,#1,lsl#12） */
+        int sh = (insn >> 22) & 1;
         uint32_t imm = fld(insn, 21, 10) << (sh ? 12 : 0);
         uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
         /* ADD/SUB 立即数：Rn/Rd=31 为 SP（非零寄存器，AArch64 规范） */
@@ -596,7 +599,9 @@ static int step(emu64 *e) {
         uint64_t dst = rd_r(e, rd) & m;
         uint64_t res, msk = (ims == (uint32_t)(w - 1)) ? m : ((1ull << (ims + 1)) - 1);
         if (ims + 1 == imr) {
-            res = (src << imr) & m;                       /* LSL/ASL 变体 */
+            /* LSL (immediate) 别名：clang 实测 lsl w0,w0,#12 = UBFM #20,#19，
+             * 移位量 = w - immr（原实现误用 immr 本身，致移位量偏大） */
+            res = (src << (w - imr)) & m;                 /* LSL/ASL 变体 */
         } else {
             /* clang 实测：UBFX #39,#9 编码为 UBFM #39,#47 —— 宽度 = imms-imr+1 */
             uint64_t extract = (src >> imr) & ((1ull << (ims - imr + 1)) - 1);
@@ -759,8 +764,11 @@ static int step(emu64 *e) {
         }
     }
 
-    /* --- 条件选择：CSEL/CSINC/CSINV/CSNEG（含 CSET/CSETM/CINV/CNEG 别名） --- */
-    if ((insn & 0x7FE00C00u) == 0x1A800000u) {
+    /* --- 条件选择：CSEL/CSINC/CSINV/CSNEG（含 CSET/CSETM/CINV/CNEG 别名） ---
+     * 匹配位：仅锁 bits30-21 的组模式（bits28-24=11010 条件选择组）；
+     * bits11-10 是 op 由下方 switch 分派，bits9-8 属 Rn 字段（Rn=xzr 时=11），
+     * 均不得参与匹配（曾因把 bits9-8 当固定 00 位致 csel x2,xzr,x0,lt 未实现）。 */
+    if ((insn & 0x7FE00000u) == 0x1A800000u) {
         int op = (insn >> 10) & 3;
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint32_t cond = (insn >> 12) & 0xF;
