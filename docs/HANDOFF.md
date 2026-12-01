@@ -40,6 +40,8 @@
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
 - 2026-12-01 · zyj · L3.2-B 进行中：完成 MZ 头识别与内嵌内核提取方案设计，因 5h 窗口耗尽中断；卡点=引导层需按 code1 分支进入 stext。实测输出见 run-armemu-r2.log。
+- 2026-12-01 · B 账号 · L3.2-B 推进：① 修正 MZ 判定（code0 低 16 位），boot 跟随 code1 进入 stext（0x1668D90）；② 补齐指令批次（C/refmodel 同步，clang 实测编码）：屏障/hint、UBFM/SBFM/BFM/EXTR（UBFX/SBFX）、逻辑立即数/TST/BIC、CSEL/CSINC/CSINV/CSNEG、CCMP/CCMN、LSLV/LSRV/ASRV/RORV、CLZ/REV/REV16/REV32/RBIT、TBZ/TBNZ、LDR(literal)、寄存器偏移与 imm9 LDR/STR；③ 修正访存基址语义（寄存器 31=SP，原被当作零寄存器，曾致 stub 在 0x16671E0 的 STP 越界）；④ 恒等映射直通（内核高地址 VA 0xFFFF8000_08xx_xxxx 按 PA=VA&0x7FFFFFFF），DTB 增加 earlycon bootargs；⑤ 系统寄存器扩到 ~40 个（CNTVOFF_EL2/DCZID_EL0/MDSCR_EL1/CPACR_EL1/GIC 组等）。回归：make check 全绿（单元 failures=0 / 差分 9/9（新增 l32b_insns.asm）/ 编码 53/53）。实测：解压内核已执行约 2.1 亿条指令，横幅未达。
+- 2026-12-01 · B 账号 · 当前卡点（下轮起点）：内核解压完成后空转在 stub 拷贝循环 0xCF045C~0xCF0478（`ldp x12,x13,[x9],#0x18` / `str x14,[x12,x23]`），反复向 VA 0xFFFF800009E04568 写（已映射直通 PA 0x1E04568）。疑似循环退出条件（计数/边界寄存器）或更早的语义缺陷；建议下轮用 PC 直方图 + 寄存器快照比对真实内核解压算法（python lzma/zstd 参考实现）定位。证据：build/spin-hot.log、build/boot-l32b.log。
 
 ## 6. 下一步（本轮 B 账号任务）
 **L3.2-B：引导真实内核跑到 `Linux version 6.1.0-50-arm64` 横幅。**
