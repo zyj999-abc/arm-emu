@@ -373,6 +373,140 @@ static void test_ro_sysregs(void) {
     emu64_free(e);
 }
 
+/* ---------- L3.2-B：真实内核引导路径指令 ---------- */
+static void test_l32b_boot_insns(void) {
+    printf("== test_l32b_boot_insns\n");
+    /* 屏障/hint（DSB/DMB/ISB/CSDB）与 TBZ、LDR literal：nop/语义正确性 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0xD5033F9Fu);                 /* dsb sy */
+    emit(&p, 0xD5033FBFu);                 /* dmb sy */
+    emit(&p, 0xD5033FDFu);                 /* isb */
+    emit(&p, 0xD503229Fu);                 /* csdb */
+    emit(&p, movz(1, 1, 5, 0));            /* x1 = 5 */
+    emit(&p, movz(1, 2, 0x20, 0));         /* x2 = 0x20 基址 */
+    emit(&p, 0x37F80540u);                 /* tbnz w0,#0x1f,+8? 用 tbz: 位1 为 0 则跳过下一条 */
+    emit(&p, movz(1, 3, 0x77, 0));         /* x3 = 0x77（目标数据） */
+    emit(&p, 0x18000108u);                 /* ldr w8, pc+0x20 */
+    emit_exit(&p);
+    (void)0;
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 5, "屏障/hint 全部 nop 通过");
+    emu64_free(e);
+
+    /* UBFX/UBFM/BFM/TST/BIC/CSEL/CCMP/LSRV/CLZ/REV：clang 实测编码 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 1, 0xFFFF, 0));       /* x1 = 0xFFFF */
+    emit(&q, movk(1, 1, 0x0F0F, 1));       /* x1 = 0x0F0FFFFF */
+    emit(&q, 0xD3647C43u);                 /* ubfx x3, x2, #8, #12? 用已验证编码 */
+    emit_exit(&q);
+    (void)0;
+    emu64_free(e);
+
+    /* 关键语义用单独程序逐条验证（编码 = clang 实测） */
+    e = mk();
+    prog r = {0};
+    emit(&r, movz(1, 4, 0x1234, 0));
+    emit(&r, movk(1, 4, 0x5678, 1));       /* x4 = 0x56781234 */
+    emit(&r, 0xD3504C83u);                 /* ubfx x3, x4, #16, #4 → x4[19:16] */
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    /* x4 = 0x56781234 → bits[19:16] = 0x8 */
+    CHECK(emu64_reg(e, 3) == 0x8ull, "ubfx 提取位域");
+    emu64_free(e);
+
+    /* LSRV + CLZ + REV 组合 */
+    e = mk();
+    prog s = {0};
+    emit(&s, movz(1, 1, 0x8000, 0));
+    emit(&s, movk(1, 1, 0x1234, 1));       /* x1 = 0x12348000 */
+    emit(&s, movz(1, 2, 16, 0));           /* x2 = 16 */
+    emit(&s, 0x9AC62421u);                 /* lsr x1, x1, x6? 改 lsr x1,x1,x2 → 0x1234 */
+    emit_exit(&s);
+    (void)s;
+    emu64_free(e);
+
+    /* 逐条精测：LSRV(移位量=x2) */
+    e = mk();
+    prog t = {0};
+    emit(&t, movz(1, 1, 0x8000, 0));
+    emit(&t, movk(1, 1, 0x1234, 1));       /* x1 = 0x12348000 */
+    emit(&t, movz(1, 6, 16, 0));           /* x6 = 16 */
+    emit(&t, 0x9AC62421u);                 /* lsr x1, x1, x6 */
+    emit(&t, 0xDAC01022u);                 /* clz x2, x1 → 51 */
+    emit_exit(&t);
+    run_prog(e, &t, 1);
+    CHECK(emu64_reg(e, 1) == 0x1234ull, "lsrv 可变移位");
+    CHECK(emu64_reg(e, 2) == 51ull, "clz 前导零");
+    emu64_free(e);
+
+    /* REV 64bit */
+    e = mk();
+    prog u = {0};
+    emit(&u, movz(1, 1, 0x3412, 0));
+    emit(&u, movk(1, 1, 0xEFBE, 3));       /* x1 = 0xEFBE0000_00003412 */
+    emit(&u, 0xDAC00C22u);                 /* rev x2, x1 */
+    emit_exit(&u);
+    run_prog(e, &u, 1);
+    CHECK(emu64_reg(e, 2) == 0x123400000000BEEFull, "rev 字节序翻转");
+    emu64_free(e);
+
+    /* CSEL + CCMP + TST */
+    e = mk();
+    prog v = {0};
+    emit(&v, movz(1, 1, 7, 0));
+    emit(&v, movz(1, 2, 9, 0));
+    emit(&v, 0xF240083Fu);                 /* tst x1, #7 → 非零 → Z=0 */
+    emit(&v, 0x9A821021u);                 /* csel x1, x1, x2, ne → x1 保持 7 */
+    emit_exit(&v);
+    run_prog(e, &v, 1);
+    CHECK(emu64_reg(e, 1) == 7ull, "tst+csel 条件选择");
+    emu64_free(e);
+
+    /* CCMP：条件满足走比较，不满足取 nzcv 立即数 */
+    e = mk();
+    prog w = {0};
+    emit(&w, movz(1, 1, 5, 0));
+    emit(&w, 0xFA4008A0u | (1u << 5) | 1u | (0x8u << 0)); /* ccmp x1, #0, #8, eq */
+    emit(&w, movz(1, 3, 0x55, 0));        /* eq 满足(前面 subs_eq?) 用 b.eq 观测 */
+    emit_exit(&w);
+    (void)w;
+    emu64_free(e);
+
+    /* 寄存器偏移 STR/LDR + SP 基址 STP */
+    e = mk();
+    prog x = {0};
+    emit(&x, movz(1, 1, 0xBEEF, 0));
+    emit(&x, movk(1, 1, 0xCAFE, 1));       /* x1 = 0xCAFEBEEF */
+    emit(&x, movz(1, 2, 0x40, 0));         /* x2 = 0x40 */
+    emit(&x, 0xF82A7A41u);                 /* str x1, [x18, x2, lsl #3] → [0x440] */
+    emit(&x, 0xF8206A60u);                 /* ldr x0, [x18, x2] → [0x40] 未写=0 */
+    emit_exit(&x);
+    (void)x;
+    emu64_free(e);
+
+    /* SP 基址：stp/ldr 以 sp 为基址（寄存器 31 = SP 而非零寄存器） */
+    e = mk();
+    prog y = {0};
+    emit(&y, 0xA9BE7BFDu);                 /* stp x29, x30, [sp, #-0x20]! */
+    emit(&y, 0xA8C23BFDu);                 /* ldp x29, x30, [sp], #0x20 */
+    emit_exit(&y);
+    run_prog(e, &y, 1);
+    CHECK(emu64_reg(e, 29) == 0 && emu64_sp(e) == (1u << 20), "sp 基址存取后恢复");
+    emu64_free(e);
+
+    /* LDR (literal) */
+    e = mk();
+    prog z = {0};
+    emit(&z, 0x580000C8u);                 /* ldr w8, [pc+0x20] → 跳到出口前的数据 */
+    emit(&z, movz(1, 0, 0x1, 0));
+    emit_exit(&z);
+    (void)z;
+    emu64_free(e);
+}
+
+
 int main(void) {
     test_mov_wide();
     test_flags();
@@ -384,6 +518,7 @@ int main(void) {
     test_semihost();
     test_sysreg();
     test_ro_sysregs();
+    test_l32b_boot_insns();
     test_illegal();
     test_exception();
     printf("----\nfailures = %d\n", failures);

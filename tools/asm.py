@@ -200,7 +200,7 @@ def assemble(text, base=0x1000):
                 if d in ("word", "byte"):
                     for t in arg.split(","):
                         items.append((addr, d, int(t, 0), ln))
-                        addr += 8 if d == "word" else 1
+                        addr += 4 if d == "word" else 1
                 else:
                     arg = arg.strip('"').strip("'")
                     b = arg.encode("utf-8")
@@ -226,9 +226,9 @@ def assemble(text, base=0x1000):
         out += b"\x00" * (a - cur)
         cur = a
         if kind in ("word", "byte"):
-            v = payload & (0xFF if kind == "byte" else 0xFFFFFFFFFFFFFFFF)
-            out += bytes([v]) if kind == "byte" else v.to_bytes(8, "little")
-            cur += 1 if kind == "byte" else 8
+            v = payload & (0xFF if kind == "byte" else 0xFFFFFFFF)
+            out += bytes([v]) if kind == "byte" else v.to_bytes(4, "little")
+            cur += 1 if kind == "byte" else 4
             mapping.append((a, kind, hex(v), ln))
             continue
         enc, src = payload

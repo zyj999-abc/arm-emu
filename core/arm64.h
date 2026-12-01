@@ -73,9 +73,10 @@ typedef struct {
 
 /* 解析 Image 头；成功返回 0，magic 不符/过小返回 -1 */
 int     armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *out);
-/* 装载 Image + DTB 并设置启动状态（x0=DTB、EL2、DAIF 屏蔽），返回内核入口；失败返回 0 */
-uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
-                           const uint8_t *dtb, size_t dtb_size);
+/* 装载 Image + DTB 并设置启动状态（x0=DTB、EL2、DAIF 屏蔽）；
+ * 成功返回 0 并把内核入口写入 *entry，失败返回 -1 */
+int     armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
+                          const uint8_t *dtb, size_t dtb_size, uint64_t *entry);
 
 void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
 

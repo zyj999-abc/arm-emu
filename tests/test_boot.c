@@ -81,8 +81,9 @@ int main(int argc, char **argv) {
     outlen = 0;
     emu64_on_output(e, on_out, NULL);
     if (getenv("ARMEMU_TRACE")) { g_trace_e = e; emu64_set_step_hook(e, trace_step, NULL); }
-    uint64_t entry = armemu_boot_setup(e, img, img_sz, dtb, dtb_sz);
-    if (entry == 0) return fail("boot setup");
+    uint64_t entry = 0;
+    if (armemu_boot_setup(e, img, img_sz, dtb, dtb_sz, &entry) != 0)
+        return fail("boot setup");
     if (entry != info.text_offset) return fail("entry != text_offset");
 
     /* 3. 运行并断言 UART 输出 */

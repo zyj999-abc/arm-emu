@@ -121,9 +121,9 @@ func bootCmd(args []string) {
 
 	C.armemu_reset_capture()
 	C.armemu_setup_capture(e)
-	entry := C.armemu_boot_setup(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
-		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)))
-	if entry == 0 {
+	var entry C.uint64_t
+	if C.armemu_boot_setup(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
+		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)), &entry) != 0 {
 		fmt.Fprintln(os.Stderr, "Image 头校验失败或内存不足")
 		os.Exit(1)
 	}

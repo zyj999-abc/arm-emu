@@ -340,7 +340,9 @@ class RefModel:
                         "vbar_el2": 0, "vttbr_el2": 0, "cnthctl_el2": 0,
                         "midr_el1": 0x410FD080, "mpidr_el1": 0x80000000,
                         "id_aa64pfr0_el1": 0x1111, "id_aa64isar0_el1": 0,
-                        "id_aa64mmfr0_el1": 0x21, "ctr_el0": 0}
+                        "id_aa64mmfr0_el1": 0x21, "ctr_el0": 0,
+                        "cntvoff_el2": 0, "id_aa64dfr0_el1": 0, "pmcr_el0": 0,
+                        "pmbidr_el1": 0, "pmscr_el2": 0, "dczid_el0": 0x04}
         self.cycles = 0
         self.irq_pending = False
         self.fiq_pending = False
@@ -351,7 +353,12 @@ class RefModel:
             DefaultMachine(self)
 
     # --- 内存（MMIO 优先） ---
+    def _xlate(self, addr):
+        # L3.2 恒等映射直通：内核高地址 VA 按 PA = VA & 0x7FFFFFFF 直通
+        return (addr & 0x7FFFFFFF) if addr >= 0xFFFF800000000000 else addr
+
     def _rd(self, addr, n):
+        addr = self._xlate(addr)
         if self.machine:
             hit = self.machine.find(addr, n)
             if hit:
@@ -362,6 +369,7 @@ class RefModel:
         return int.from_bytes(self.mem[addr:addr + n], "little")
 
     def _wr(self, addr, n, val):
+        addr = self._xlate(addr)
         if self.machine:
             hit = self.machine.find(addr, n)
             if hit:
@@ -409,6 +417,7 @@ class RefModel:
         return v & mask
 
     def step(self):
+        # L3.2 恒等映射直通：内核高地址 VA 按 PA = VA & 0x7FFFFFFF 直通
         if self.pc + 4 > len(self.mem):
             raise RefError("fetch fault")
         w = struct.unpack_from("<I", self.mem, self.pc)[0]
@@ -424,6 +433,15 @@ class RefModel:
             if r != 31:
                 self.x[r] = v & mask
 
+        def B(r):   # 访存基址寄存器：31 = SP（非零寄存器）
+            return self.sp if r == 31 else self.x[r]
+
+        def BW(r, v):
+            if r == 31:
+                self.sp = v & 0xFFFFFFFFFFFFFFFF
+            else:
+                self.x[r] = v & mask
+
         def flags_add(a, b, res):
             self.nzcv = (8 if res >> (width - 1) else 0) | (4 if res == 0 else 0) \
                 | (2 if res < a else 0) \
@@ -437,6 +455,9 @@ class RefModel:
         if w == 0xD503201F:
             self.pc = nxt
             return
+        if (w & 0xFFFFF000) in (0xD5033000, 0xD5032000):  # 屏障/hint：nop 语义
+            self.pc = nxt
+            return
         if (w & 0xFFE0001F) == 0xD4000001:  # SVC semihosting
             op, arg = self.x[0], self.x[1]
             if op == 0x04:
@@ -447,6 +468,7 @@ class RefModel:
                     a += 1
                 self.out.append(s.decode(errors="replace"))
             elif op == 0x18:
+                self.halted = True
                 self.pc = 0
                 return
             self.pc = nxt
@@ -462,13 +484,17 @@ class RefModel:
                     raise RefError("bad pstatefield op")
                 self.pc = nxt
                 return
+            # AT/DC/IC/TLBI 系统维护指令（op0=01, L=0）：nop 语义
+            if ((w >> 21) & 1) == 0 and ((w >> 19) & 3) == 1:
+                self.pc = nxt
+                return
             is_mrs = (w >> 21) & 1
             pat = w & 0xFFFFFFE0
             table = {"sctlr_el1": (0xD5381000, 0xD5181000), "tcr_el1": (0xD5382040, 0xD5182040),
                      "ttbr0_el1": (0xD5382000, 0xD5182000), "ttbr1_el1": (0xD5382020, 0xD5182020),
                      "mair_el1": (0xD538A200, 0xD518A200), "vbar_el1": (0xD538C000, 0xD518C000),
                      "cntfrq_el0": (0xD53BE000, 0xD51BE000), "cntpct_el0": (0xD53BE020, None),
-                     "cntvct_el0": (0xD53BE040, None), "sp_el0": (0xD5384100, None),
+                     "cntvct_el0": (0xD53BE040, None), "sp_el0": (0xD5384100, 0xD5184000),
                      "elr_el1": (0xD5384020, 0xD5184020), "spsr_el1": (0xD5384000, None),
                      "currentel": (0xD5384240, None), "hcr_el2": (0xD53C1100, 0xD51C1100),
                      "sctlr_el2": (0xD53C1000, 0xD51C1000), "vbar_el2": (0xD53CC000, 0xD51CC000),
@@ -479,11 +505,34 @@ class RefModel:
                      "id_aa64isar0_el1": (0xD5380600, None),
                      "id_aa64mmfr0_el1": (0xD5380700, None),
                      "ctr_el0": (0xD53B0020, None),
+                     "cntvoff_el2": (None, 0xD51CE060),
+                     "id_aa64dfr0_el1": (0xD5380500, None),
+                     "pmcr_el0": (0xD53B9C00, 0xD51B9C00),
+                     "pmbidr_el1": (0xD5389AE0, None),
+                     "pmscr_el2": (None, 0xD51C9900),
+                     "mdcr_el2": (None, 0xD51C1120),
+                     "id_aa64mmfr1_el1": (0xD5380720, None),
+                     "lorc_el1": (None, 0xD518A460),
+                     "icc_sre_el2": (0xD53CC9A0, 0xD51CC9A0),
+                     "ich_hcr_el2": (None, 0xD51CCB00),
+                     "hstr_el2": (None, 0xD51C1160),
+                     "vpidr_el2": (0xD53C0000, 0xD51C0000),
+                     "vmpidr_el2": (0xD53C00A0, 0xD51C00A0),
+                     "cptr_el2": (0xD53C1140, 0xD51C1140),
+                     "cpacr_el1": (0xD5381040, 0xD5181040),
+                     "mdscr_el1": (0xD5300240, 0xD5100240),
+                     "pmuserenr_el0": (0xD53B9E00, 0xD51B9E00),
+                     "amuserenr_el0": (0xD53BD260, 0xD51BD260),
+                     "tpidr_el2": (0xD53CD040, 0xD51CD040),
+                     "disr_el1": (0xD538C120, 0xD518C120),
+                     "apiakeylo_el1": (None, 0xD5182100),
+                     "apiakeyhi_el1": (None, 0xD5182120),
+                     "dczid_el0": (0xD53B00E0, None),
                      "elr_el2": (0xD53C4020, 0xD51C4020),
                      "spsr_el2": (0xD53C4000, 0xD51C4000)}
             hit = None
             for name, (m, ms) in table.items():
-                if pat in (m & 0xFFFFFFE0, (ms & 0xFFFFFFE0) if ms else -1):
+                if pat in ((m & 0xFFFFFFE0) if m else -1, (ms & 0xFFFFFFE0) if ms else -1):
                     hit = (name, m, ms)
             if not hit:
                 raise RefError(f"未知 sysreg 编码 {w:08X}")
@@ -497,7 +546,7 @@ class RefModel:
                 elif name == "elr_el1":
                     W(rt, self.elr[1])
                 else:
-                    W(rt, self.sysregs[name])
+                    W(rt, self.sysregs.get(name, 0))
             else:
                 v = R(rt)
                 if name == "daif":
@@ -548,6 +597,29 @@ class RefModel:
             take = (v != 0) if (key & 1) else (v == 0)
             self.pc = self.pc + imm * 4 if take else nxt
             return
+        if (w & 0x3F000000) == 0x18000000:  # LDR (literal)
+            off = _fld(w, 23, 5)
+            if off & 0x40000:
+                off -= 0x80000
+            rt = w & 31
+            is64 = (w >> 30) & 1
+            nbytes = 8 if is64 else 4
+            v = self._rd(self._xlate(self.pc + off * 4), nbytes)
+            if not is64:
+                v &= 0xFFFFFFFF
+            W(rt, v)
+            self.pc = nxt
+            return
+        if ((w >> 24) & 0x7F) in (0x36, 0x37, 0x3E, 0x3F):  # TBZ / TBNZ
+            nz = ((w >> 24) & 1)
+            bit = ((w >> 31) << 5) | _fld(w, 23, 19)
+            imm = _fld(w, 18, 5)
+            if imm & 0x2000:
+                imm -= 0x4000
+            v = R(w & 31)
+            take = ((v >> bit) & 1) if nz else (not (v >> bit) & 1)
+            self.pc = self.pc + imm * 4 if take else nxt
+            return
         if ((w >> 23) & 0x3F) == 0x25:
             opc = (w >> 29) & 3
             hw = (w >> 21) & 3
@@ -588,16 +660,221 @@ class RefModel:
         if ((w >> 24) & 0x1F) == 0x0A:
             opc = (w >> 29) & 3
             st = (w >> 22) & 3
+            inv = (w >> 21) & 1
             rm = _fld(w, 20, 16)
             amt = _fld(w, 15, 10)
             rn = _fld(w, 9, 5)
             rd = w & 31
             b = self._shift(R(rm), st, amt, width)
+            if inv:
+                b = ~b
             a = R(rn)
             res = (a & b) if opc in (0, 3) else (a | b) if opc == 1 else (a ^ b)
             if opc == 3:
                 self.nzcv = (8 if res >> (width - 1) else 0) | (4 if res == 0 else 0)
             W(rd, res)
+            self.pc = nxt
+            return
+        if ((w >> 24) & 0x1F) == 0x12:  # 逻辑立即数（bitmask immediate）
+            opc = (w >> 29) & 3
+            nbit = (w >> 22) & 1
+            immr, imms = _fld(w, 22, 16), _fld(w, 15, 10)
+            rn, rd = _fld(w, 9, 5), w & 31
+            # DecodeBitMasks：len = N:~imms 的最高置位位置
+            pat = (nbit << 6) | ((~imms) & 0x3F)
+            ln = pat.bit_length() - 1
+            if ln < 1:
+                raise RefError("bad bitmask imm")
+            levels = (1 << ln) - 1
+            s, r = imms & levels, immr & levels
+            if s == levels:
+                raise RefError("bad bitmask imm")
+            esize = 1 << ln
+            welem = (1 << (s + 1)) - 1
+            wrot = ((welem >> r) | (welem << (esize - r))) & (esize - 1)
+            wmask = 0
+            for i in range(0, width, esize):
+                wmask |= wrot << i
+            a = R(rn)
+            res = (a & wmask) if opc in (0, 3) else (a | wmask) if opc == 1 else (a ^ wmask)
+            if opc == 3:
+                self.nzcv = (8 if res >> (width - 1) else 0) | (4 if res == 0 else 0)
+            if rd != 31:
+                W(rd, res)
+            self.pc = nxt
+            return
+        if ((w >> 23) & 0x3F) == 0x26:  # 位域组 UBFM/SBFM/BFM
+            opc = (w >> 29) & 3
+            imr, ims = _fld(w, 21, 16), _fld(w, 15, 10)
+            rn, rd = _fld(w, 9, 5), w & 31
+            src = R(rn) & mask
+            msk = mask if ims == width - 1 else (1 << (ims + 1)) - 1
+            if ims + 1 == imr:
+                res = (src << imr) & mask
+            else:
+                extract = (src >> imr) & ((1 << (ims - imr + 1)) - 1)
+                if opc == 2:      # UBFM
+                    res = extract
+                elif opc == 0:    # SBFM：按位域最高位符号扩展
+                    sb = ims - imr
+                    res = (extract | (mask ^ ((1 << (sb + 1)) - 1))) if (extract >> sb) & 1 else extract
+                else:             # BFM：按位替换（imms 为绝对位位置）
+                    res = (R(rd) & ~msk) | ((src >> imr) & msk)
+            W(rd, res)
+            self.pc = nxt
+            return
+        if ((w >> 23) & 0x3F) == 0x27:  # EXTR（ROR 立即数变体）
+            imr = _fld(w, 21, 16)
+            rm, rn, rd = _fld(w, 20, 16), _fld(w, 9, 5), w & 31
+            hi, lo = R(rn), R(rm)
+            if imr:
+                res = ((hi << (width - imr)) | (lo >> imr)) & mask
+            else:
+                res = lo
+            W(rd, res)
+            self.pc = nxt
+            return
+        if ((w >> 24) & 0x7E) == 0x7A and not ((w >> 10) & 1):  # CCMP/CCMN
+            is_n = ((w >> 30) & 1) == 0
+            is_imm = ((w >> 11) & 1) == 1
+            cond = (w >> 12) & 0xF
+            nzcv = w & 0xF
+            rn = _fld(w, 9, 5)
+            if not self._cond(cond):
+                self.nzcv = nzcv
+            else:
+                a = R(rn) & mask
+                b = (_fld(w, 20, 16) if is_imm else R(_fld(w, 20, 16)) & mask)
+                if is_n:      # ADDS 语义
+                    flags_add(a, b, (a + b) & mask)
+                else:         # SUBS 语义
+                    flags_sub(a, b, (a - b) & mask)
+            self.pc = nxt
+            return
+        if ((w >> 21) & 0x7FF) in (0x6D6, 0x2D6) and ((w >> 10) & 0x3F) <= 4:  # CLZ/REV/RBIT
+            op6 = (w >> 10) & 0x3F
+            rn, rd = _fld(w, 9, 5), w & 31
+            a = R(rn) & mask
+            if op6 == 4:      # CLZ
+                res = 0
+                for i in range(width - 1, -1, -1):
+                    if a & (1 << i):
+                        break
+                    res += 1
+            elif op6 == 3:    # REV
+                res = int.from_bytes(a.to_bytes(width // 8, "big"), "little")
+            elif op6 == 2:    # REV32
+                res = 0
+                for i in range(0, width, 32):
+                    res |= ((a >> i) & 0xFFFF) << (width - 32 - i)
+            elif op6 == 1:    # REV16
+                res = 0
+                for i in range(0, width, 16):
+                    res |= ((a >> i) & 0xFFFF) << (width - 16 - i)
+            elif op6 == 0:    # RBIT
+                res = int(bin(a)[2:].zfill(width)[::-1], 2) if a else 0
+            else:
+                raise RefError("bad data-proc-1 op")
+            W(rd, res)
+            self.pc = nxt
+            return
+        if ((w >> 21) & 0x7FF) in (0x4D6, 0xD6) and 8 <= ((w >> 10) & 0x3F) < 12:  # LSLV/LSRV/ASRV/RORV
+            op = (w >> 10) & 3
+            rm, rn, rd = _fld(w, 20, 16), _fld(w, 9, 5), w & 31
+            a = R(rn) & mask
+            amt = R(rm) & (width - 1)
+            if op == 0:
+                res = (a << amt) & mask
+            elif op == 1:
+                res = a >> amt
+            elif op == 2:
+                sa = _s64(a << (64 - width)) >> (64 - width)
+                res = (sa >> amt) & mask
+            else:
+                res = ((a >> amt) | (a << (width - amt))) & mask if amt else a
+            W(rd, res)
+            self.pc = nxt
+            return
+        if (w & 0x7F800000) == 0x1A800000 or (w & 0x7F800000) == 0x1E800000:  # CSEL 族
+            op = (w >> 10) & 3
+            cond = (w >> 12) & 0xF
+            rn, rm, rd = _fld(w, 9, 5), _fld(w, 20, 16), w & 31
+            taken = self._cond(cond)
+            b = R(rm) & mask
+            res = R(rn) & mask if taken else b
+            if op == 1 and not taken:
+                res = (b + 1) & mask
+            elif op == 2 and not taken:
+                res = (~b) & mask
+            elif op == 3 and not taken:
+                res = (~b + 1) & mask
+            W(rd, res)
+            self.pc = nxt
+            return
+        if ((w & 0xFFE00C00) == 0xF8200800 or (w & 0xFFE00C00) == 0xB8200800):  # 寄存器偏移
+            size = (w >> 30) & 3
+            opc = (w >> 22) & 3
+            rm, rn, rt = _fld(w, 20, 16), _fld(w, 9, 5), w & 31
+            option, sbit = (w >> 13) & 7, (w >> 12) & 1
+            nbytes = 1 << size if size != 2 else 4
+            off = R(rm) & mask
+            if option == 3:            # LSL
+                if sbit:
+                    off <<= size if size == 3 else (2 if size == 2 else 0)
+            elif option in (2, 6):     # UXTW / SXTW
+                off &= 0xFFFFFFFF
+                if option == 6 and off & 0x80000000:
+                    off |= ~0
+                if sbit:
+                    off <<= size if size == 3 else (2 if size == 2 else 0)
+            elif option == 7:          # SXTX
+                if sbit:
+                    off <<= size if size == 3 else (2 if size == 2 else 0)
+            else:
+                raise RefError("bad reg-offset option")
+            addr = self._xlate(B(rn) + off) & 0xFFFFFFFFFFFFFFFF
+            if opc == 1:
+                v = int.from_bytes(b"".join(self.mem[a:a+1] for a in range(addr, addr+nbytes)), "little")
+                if size == 2:
+                    v &= 0xFFFFFFFF
+                W(rt, v)
+            else:
+                v = R(rt)
+                if nbytes == 4:
+                    v &= 0xFFFFFFFF
+                for i in range(nbytes):
+                    self.mem[addr + i] = (v >> (8 * i)) & 0xFF
+            self.pc = nxt
+            return
+        if ((w >> 24) & 0x3F) == 0x38 and not (w >> 26) & 1:  # imm9：pre/post/unscaled
+            size = (w >> 30) & 3
+            opc = (w >> 22) & 3
+            rn, rt = _fld(w, 9, 5), w & 31
+            imm9 = _fld(w, 20, 12)
+            if imm9 & 0x100:
+                imm9 -= 0x200
+            mode = (w >> 10) & 3
+            nbytes = 1 << size if size != 2 else 4
+            addr = self._xlate(B(rn))
+            if mode == 3:
+                addr += imm9
+            if opc == 1:
+                v = int.from_bytes(b"".join(self.mem[a:a+1] for a in range(addr, addr+nbytes)), "little")
+                if size == 2:
+                    v &= 0xFFFFFFFF
+                W(rt, v)
+            elif opc == 0:
+                v = R(rt)
+                if nbytes == 4:
+                    v &= 0xFFFFFFFF
+                for i in range(nbytes):
+                    self.mem[addr + i] = (v >> (8 * i)) & 0xFF
+            else:
+                raise RefError("bad ldr/str imm9 opc")
+            if mode == 0:
+                BW(rn, B(rn) + imm9)
+            elif mode == 3:
+                BW(rn, addr)
             self.pc = nxt
             return
         if ((w >> 21) & 0xFF) == 0xD8 and _fld(w, 15, 10) == 0x1F:
@@ -636,12 +913,12 @@ class RefModel:
                 imm -= 0x80
             nbytes = 8 if sf else 4
             imm *= nbytes
-            addr = R(rn)
+            addr = B(rn)
             if mode == 3:      # pre-index
                 addr += imm
-                W(rn, addr)
+                BW(rn, addr)
             elif mode == 1:    # post-index
-                W(rn, R(rn) + imm)
+                BW(rn, B(rn) + imm)
             elif mode == 2:    # offset
                 addr += imm
             else:
@@ -677,7 +954,7 @@ class RefModel:
             rn = _fld(w, 9, 5)
             rt = w & 31
             nbytes = {0: 1, 2: 4, 3: 8}[size]
-            addr = R(rn) + _fld(w, 21, 10) * nbytes
+            addr = self._xlate(B(rn) + _fld(w, 21, 10) * nbytes)
             if opc == 1:
                 v = self._rd(addr, nbytes)
                 W(rt, v & 0xFFFFFFFF if size == 2 else v)
@@ -689,8 +966,9 @@ class RefModel:
 
     def run(self, entry, max_insns=1_000_000):
         self.pc = entry
+        self.halted = False
         for _ in range(max_insns):
-            if self.pc == 0:
+            if self.pc == 0 or getattr(self, "halted", False):
                 break
             self.step()
             self.cycles += 1

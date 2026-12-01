@@ -1,0 +1,53 @@
+# arm-emu 交接文档（HANDOFF）
+
+> 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
+> 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
+> 最近更新：2026-12-01（B 账号 AAAandshjaj 接棒前基线）
+
+## 1. 总目标（用户原意，不可收窄）
+在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
+真实 Linux 内核可引导、Android arm64 可运行、可安装 APK、可 root、可用 Frida hook 拿到与真机同源的调试数据；并具备指令级 trace/快照等真机不具备的观测能力。
+- 顶层设计见 `docs/ARCHITECTURE-PROPOSAL.md`（纲领：契约核优先 / 语义单源+代码生成 / 双模态执行 / 宿主委托 / 确定性一等公民）。
+- 迭代计划见 `docs/PLAN.md`。现状与既有分层见 `README.md`、`docs/ARCHITECTURE.md`。
+
+## 2. 账号轮换（本项目会有两个账号交替跑）
+两个 AtomGit 账号的 CodingPlan 5h 窗口相互独立，错峰使用以最大化额度：
+
+| 账号 | 身份 | 窗口重置时间 | 凭据档案 |
+|---|---|---|---|
+| A | zyj-1234 (Zhan Yang Jia, 13972852039) | **21:05** | `tools/atomcode/accounts/zyj-1234/` |
+| B | AAAandshjaj (AtomGit Dev, 15689010721) | **21:01** | `tools/atomcode/accounts/AAAandshjaj/` |
+
+**切换步骤（换号续跑前必做）**：
+1. 备份当前 `~/.atomcode/auth.toml` 到对应档案目录（如有更新的 token）；
+2. 用目标账号档案覆盖：`cp accounts/<acct>/auth.toml ~/.atomcode/auth.toml`（config.toml 一并同步）；
+3. **检查并恢复偏好**：`default_provider/default_model = "AtomGit-glm5.3-flash"`，且 `[permissions] default_mode = "auto"`（`login` 会把默认模型重置回 qwen）；
+4. 用 `atomcode status` 确认账号身份无误后再启动任务。
+
+运行方式：`setsid ./bin/atomcode ... > ../run-<tag>.log 2>&1 < /dev/null &`（前台 ~2 分钟会被超时杀，必须 setsid 挂后台）。
+
+## 3. 当前进度快照（截至 2026-12-01）
+- L1 内核 + L2 设备模型：✅ 全绿。
+- **L3.1 引导协议层**：✅ Image 头解析 / DTB 构造与 x0 传递 / EL2→EL1 降落 / UART；修复 B/BL 解码位(bit31)、ERET 跨 EL 缺陷；`make boottest` 通过。
+- **L3.2-A**：✅ LDP/STP、ADR/ADRP、只读系统寄存器（MIDR/MPIDR/ID_AA64*/CTR）、CLI `boot` 子命令 + 指令级 trace。回归：编码对拍 53/53、差分 8/8、单元 failures=0。期间修复 LDP/STP offset imm 遗漏等多处真实缺陷。
+- git 历史：`95091ec`(L3.1) → `6d1486e`(LDP/STP/ADR) → `76785bd`(系统寄存器) → `ad66773`(CLI boot/trace)。
+
+## 4. 关键资产与工具
+- 项目：`~/.meituan-catpaw/9059709907/desk_default_workspace/arm-emu/`（git 仓库，每轮请提交）
+- 内核镜像：`build/Image`（Debian linux-image-6.1.0-50-arm64）；发现其为 **MZ EFI-stub 复合镜像**（非裸 Image），真实内核入口约在 0x1668D90(stext)，本体经 zstd 压缩（本机无 zstd，可用 Python lzma 处理其中的 xz 流兜底）
+- 常用命令：`make check`（编码/差分/单元回归）、`./build/armemu boot build/Image`、`./build/armemu run <elf>`
+- 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
+
+## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-01 · zyj · L3.2-B 进行中：完成 MZ 头识别与内嵌内核提取方案设计，因 5h 窗口耗尽中断；卡点=引导层需按 code1 分支进入 stext。实测输出见 run-armemu-r2.log。
+
+## 6. 下一步（本轮 B 账号任务）
+**L3.2-B：引导真实内核跑到 `Linux version 6.1.0-50-arm64` 横幅。**
+要点：
+1. 引导层处理 vmlinuz 的 MZ/EFI-stub 复合结构（跟随 code1 分支），必要时改用已解压出的裸内核本体；
+2. 缺什么指令/寄存器按 PLAN 的清单补，逐项加入单元+差分用例；
+3. 每个里程碑：实现 + `make check` 回归 + git 提交 + 更新本文件第 5 节与 README 状态表；
+4. 遇真实卡点先定位 PC 与反汇编，形成"定位→修复→回归"闭环，禁止跳过或伪造。
+
+## 7. 纪律（沿用）
+三实现互为基准（C 被测 / Python refmodel / clang 编码对拍）；「理论上能跑」不算完成，必须有本机可复现实测；所有改动落在本目录内；环境受限项写明替代验证。

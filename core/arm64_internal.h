@@ -29,6 +29,7 @@ struct emu64 {
     uint8_t *mem;
     size_t   memsz;
     int      last_err;
+    int       halted;              /* semihosting SYS_EXIT 置位（与 pc==0 解耦） */
     uint64_t cycles;             /* 已执行步数（设备计时基准） */
 
     int irq_pending, fiq_pending;
@@ -41,7 +42,7 @@ struct emu64 {
         uint32_t mrs_pat;
         uint32_t msr_pat;
         uint64_t *storage;
-    } sysregs[32];
+    } sysregs[64];
     int nsysregs;
 
     uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
@@ -53,6 +54,12 @@ struct emu64 {
 
     /* 只读标识/定时器寄存器（合理默认值，供内核早期探测） */
     uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
+    uint64_t cntvoff_el2, id_dfr0, pmcr_el0, pmbidr_el1, pmscr_el2;
+    uint64_t mdcr_el2, id_mmfr1, lorc_el1, icc_sre_el2, ich_hcr_el2;
+    uint64_t hstr_el2, vpidr_el2, vmpidr_el2, cptr_el2;
+    uint64_t cpacr_el1, mdscr_el1, pmuserenr_el0, amuserenr_el0, tpidr_el2;
+    uint64_t disr_el1, apiakeylo_el1, apiakeyhi_el1;
+    uint64_t dczid_el0;
 
     struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
     int nregions;

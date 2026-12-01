@@ -35,14 +35,26 @@ int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *
     return 0;
 }
 
-/* 返回内核入口（= text_offset）；失败返回 0（注意 text_offset 可为 0，
- * 因此调用方先用 parse 校验再调用本函数）。 */
-uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
-                           const uint8_t *dtb, size_t dtb_size) {
-    if (!e || !img || !dtb) return 0;
+/* 成功返回 0 并把内核入口写入 *entry；失败返回 -1 */
+int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
+                      const uint8_t *dtb, size_t dtb_size, uint64_t *entry) {
+    if (!e || !img || !dtb || !entry) return -1;
     armemu_image_info info;
-    if (armemu_boot_parse_image(img, size, &info) != 0) return 0;
-    if (info.text_offset + size > e->memsz) return 0;
+    if (armemu_boot_parse_image(img, size, &info) != 0) return -1;
+    if (info.text_offset + size > e->memsz) return -1;
+
+    /* EFI stub 变体：code0 高 16 位为 "MZ"，code1 是跳往真实 stext 的 B 指令 */
+    uint32_t code0 = 0, code1 = 0;
+    for (int i = 0; i < 4; i++) {
+        code0 |= (uint32_t)img[i] << (8 * i);
+        code1 |= (uint32_t)img[4 + i] << (8 * i);
+    }
+    /* MZ 位于 code0 低 16 位（'M'@0x0,'Z'@0x1）；code1 是跳往真实 stext 的 B 指令 */
+    if ((code0 & 0xFFFF) == 0x5A4D && (code1 >> 26) == 5 /* B */) {
+        int64_t off = code1 & 0x3FFFFFF;
+        if (off & 0x2000000) off -= 0x4000000;
+        info.entry += (uint64_t)(off * 4) + 4;
+    }
 
     /* Image 装载到 RAM 基址 + text_offset */
     memcpy(e->mem + info.text_offset, img, size);
@@ -50,7 +62,7 @@ uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     /* DTB 放在 Image 之后第一个 4K 对齐处 */
     uint64_t dtb_addr = ((info.text_offset + size + ARMEMU_DTB_ALIGN - 1)
                          & ~(uint64_t)(ARMEMU_DTB_ALIGN - 1));
-    if (dtb_addr + dtb_size > e->memsz) return 0;
+    if (dtb_addr + dtb_size > e->memsz) return -1;
     memcpy(e->mem + dtb_addr, dtb, dtb_size);
 
     /* 启动寄存器：x0=DTB，x1..x3=0 */
@@ -64,7 +76,8 @@ uint64_t armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     e->sp[2] = e->memsz;
     e->daif = 0xF;
     e->nzcv = 0;
-    return info.entry;
+    *entry = info.entry;
+    return 0;
 }
 
 /* ---- 指令级 trace（诊断用）：每 every 步经输出回调打印 PC ---- */
@@ -89,5 +102,7 @@ void armemu_trace_every(emu64 *e, unsigned every) {
     g_trace.e = e;
     g_trace.every = every ? every : 1;
     g_trace.n = 0;
+    g_trace.cb = e->out_cb;
+    g_trace.ud = e->out_user;
     emu64_set_step_hook(e, boot_trace_hook, e);
 }
