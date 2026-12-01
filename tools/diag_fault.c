@@ -76,18 +76,17 @@ static void hook(void *user) {
                 (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)sp);
     }
-    /* VA→PA pc 滑移首点检测：VA 形式执行流一旦滑入 PA 形式即倾倒前序 */
+    /* VA→PA pc 滑移检测（全局标志版）：曾见 VA 后首个 PA 即停 */
     {
-        static uint64_t prev_pc;
-        static int slid;
-        if (!slid && prev_pc >= 0xffff800008000000ull && prev_pc < 0xffffc00000000000ull
-            && e->pc >= 0x40000000ull && e->pc < 0x50000000ull) {
+        static int seen_va, slid;
+        if (!slid && e->pc >= 0xffff800008000000ull && e->pc < 0xffffc00000000000ull)
+            seen_va = 1;
+        if (seen_va && !slid && e->pc >= 0x40000000ull && e->pc < 0x50000000ull) {
             slid = 1;
-            fprintf(stderr, "[slide] VA->PA pc=%llx (prev pc=%llx lr=%llx)\n",
-                    (unsigned long long)e->pc, (unsigned long long)prev_pc,
-                    (unsigned long long)emu64_reg(e, 30));
+            fprintf(stderr, "[slide] VA->PA first pc=%llx lr=%llx vbar=%llx elr1=%llx\n",
+                    (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 30),
+                    (unsigned long long)e->vbar_el1, (unsigned long long)e->elr_el[1]);
         }
-        prev_pc = e->pc;
     }
     /* clock_was_set per-cpu 指针观测：tpidr_el1 是否污染 x1/x0 */
     if (e->pc == 0xffff800008163ce4ull || e->pc == 0xffff800008163cf0ull)
