@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r13：版本横幅达成，mkdtb 对齐根因闭环）
+> 最近更新：2026-12-02（B 账号 r14：KPTI 卡点闭环，推进到 vmemmap_populate）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r14）· **🖥️ KPTI 卡点闭环：根因=DTB 声明 RAM 超出模拟器后备内存（memsz），内核推进到 vmemmap_populate（NUMA 之后）**。
+  ① 观测手段：新增 `tools/diag_kpti.c`（可复用探针，编译法同 diag_fault）——在 Image 偏移 0x3ac0c（`__create_pgd_mapping_locked+0x13c`，`ldr x25,[x6]` 经 fixmap 窗口读下一级表项）处抓 x6、sctlr/ttbr、手动逐级遍历 + 末段 32 条 PC 环形缓冲。反汇编实证：故障指令确为 0x3ac0c 的 `ldr x25,[x6]`（x6=0xfffffbfffda33ff8，KPTI 临时 pgd 的 fixmap 窗口地址，与 r5 判断一致）。
+  ② 诊断链（全程实测）：PC 环形缓冲显示内核在 0x3abcc–0x3ac0c 循环中**多轮成功通过该 ldr 后，最终一轮以 x6=…da33000 故障，fault_addr=0x4ffff000**——恰为 DTB 声明 RAM 顶页（0x40000000+256MB-4K）。手动页表遍历正常（fixmap L3 表项可读），排除页表语义缺陷。决定性试验：探针 memsz 从 0x44000000 扩到 0x60000000 后**直接越过 0x3ac0c** → 根因=`emu64_new(0x44000000)`（CLI 与全部 diag 工具同此值）只覆盖 PA 0..0x44000000，而 mkdtb 默认声明 256MB RAM（0x40000000..0x50000000），**DRAM 顶部 176MB 无 backing**，内核 memblock 顶部分配的页表页首次被 fixmap 映射读取即宿主 OOB（err=3）。r13 之所以能到横幅：早期阶段尚未访问顶部页，KPTI 临时 pgd 建表是第一个命中者。
+  ③ 修复：① `tools/mkdtb.py` 默认 `--mem-mb` 256→64（RAM 顶=0x44000000 恰为后备内存上界）；② `core/boot.c` 新增 `armemu_dtb_ram_range()`（最小 FDT 遍历器，解析 /memory@* 的 reg=2×u64 BE），`armemu_boot_setup` 启动前校验 guest RAM 声明不超过 memsz，越界拒绝启动——防御同型问题复发；③ 双向单测 `tests/test_memguard.c`（正向：RAM 适配时 setup 成功 + 解析器 base/size 正确；反向：RAM 超后备拒绝启动、坏 magic 拒绝），已接入 `make check`。
+  ④ 实测（boot-r14b/c.log）：CLI boot 越过 `create_kpti_ng_temp_pgd+0x13c`，串口新增输出 `NUMA: Faking a node at [mem 0x40000000-0x43ffffff]`、`NUMA: NODE_DATA [mem 0x43fd8380-0x43fdafff]`（NUMA 初始化完成）。make check 全绿（单元 failures=0 / 差分 9/9 / 编码 53/53 / fdt_check 双向 PASS / memguard 7/7）。
+  ⑤ **新卡点（下轮起点）**：pc=0xffff800008cd1508 = `vmemmap_populate+0x44`，`brk #0x800`（内核 BUG() 陷阱，模拟器按 err=1 上报）。现场：`ccmp x1,x0,#2,hi`（x0=0xFFFFFBFFDC000000 段界）后 `b.ls` 未跳过 brk——疑为 vmemmap 映射失败路径（64MB RAM 的 struct page 页缺失或 fixmap 段检查语义）。下轮：① 带符号 vmlinux addr2line 定位 BUG_ON 条件（mm/sparse-vmemmap.c）；② diag 探针盯 vmemmap_populate 入参 start/end 与 pmd 分配返回；③ 按「探针盯现场→语义缺口→双向单测」闭环。另：`tools/diag_kpti.c` 当前 memsz 为试验值 0x60000000，下轮可改回 0x44000000（现 DTB 已对齐）。
+  证据：build/boot-r14b.log、build/boot-r14c.log、build/check-r14.log、tools/diag_kpti.c、tests/test_memguard.c。
 - 2026-12-02 · B 账号（r13）· **🖥️ 版本横幅达成！memblock_phys_alloc 返回 0 根因闭环（mkdtb.py 违反 FDT 对齐规范）+ earlycon 输出通路验证打通，串口输出 `Linux version 6.1.0-50-arm64`**。
   ① 观测手段：新增 `tools/diag_memblock.c`（可复用探针，编译法同 diag_fault）——在 `early_pgtable_alloc` 返回点（0x1669a48）、`early_init_dt_scan_memory`/`early_init_dt_add_memory_arch`/`memblock_add` 入口、`fdt_next_node`/`fdt_next_tag`/`fdt_offset_ptr` 关键返回点埋桩，配 System.map 符号 + Image 反汇编（capstone）逐层收敛。dump memblock 结构（memblock @VA 0xffff800009d8cc18，布局 bottom_up@0/current_limit@8/memory@16/reserved@56，memblock_type 40B，region 24B）。
   ② 诊断链（全程实测）：memblock.memory cnt=1 但 region[0]=0/0 → DTB 解析层无调用 → `early_init_dt_scan_memory` 仅以 node=0 进入一次且未查 device_type → `fdt_first_subnode(fdt,0)` 返回 -1 → `fdt_next_tag(fdt,0)` 返回 FDT_END(9) → `fdt_offset_ptr` 成功但 `ldr w3` 得 0x00000003（struct+8 处应为 BEGIN_NODE）→ **根因：mkdtb.py 写 FDT_BEGIN_NODE 后节点名不补齐 4 字节对齐（根节点名 `\0` 仅 1 字节），第一个 PROP token 落在非对齐偏移 61，内核 fdt_next_tag 按对齐推进到 struct+8 读到 len 字段中间字节，与任何 token 失配 → 遍历在根节点即终止 → memory/chosen 全部未注册**。内存内容与页表翻译（mmu_walk 掩码 bits47:0）均实测无误，排除了此前怀疑的 memblock_add/64 位加法/符号扩展等语义缺口。

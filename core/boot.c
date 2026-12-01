@@ -21,6 +21,59 @@
  * 致 TTBR1/init_pg_dir 指针整体偏低 0x40000000、fixmap 遍历失败）。 */
 #define ARMEMU_PHYS_BASE    0x40000000ull
 
+/* 从 FDT 结构块取大端 u32/u64 */
+static uint32_t fdt_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static uint64_t fdt_be64(const uint8_t *p) {
+    return ((uint64_t)fdt_be32(p) << 32) | fdt_be32(p + 4);
+}
+
+/* dtb_ram_range — 解析 DTB 中 /memory@* 节点的 reg（mkdtb 约定：2×u64 BE），
+ * 返回声明的 DRAM 基址与大小。找不到返回 -1。
+ * 用途：boot_setup 启动前校验 guest RAM 声明不超过模拟器后备内存——
+ * 若 DTB 声明的 RAM 顶超出 memsz，内核顶部分配的页（如 memblock 首页）
+ * 第一次被访问即触发宿主侧 OOB 故障（r14 卡点根因）。 */
+int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t *ramsize) {
+    if (!dtb || sz < 40 || fdt_be32(dtb) != 0xD00DFEEDu) return -1;
+    uint32_t off_struct = fdt_be32(dtb + 12);
+    uint32_t off_strings = fdt_be32(dtb + 16);
+    if (off_struct >= sz || off_strings >= sz) return -1;
+    size_t off = off_struct;
+    int in_memory = 0, depth = 0;
+    while (off + 4 <= sz) {
+        uint32_t tok = fdt_be32(dtb + off); off += 4;
+        if (tok == 1u) { /* FDT_BEGIN_NODE */
+            size_t start = off;
+            while (off < sz && dtb[off]) off++;
+            off++; /* 跳过 NUL（FDT 要求名字后至少 1 字节） */
+            off = (off + 3) & ~(size_t)3;
+            depth++;
+            in_memory = (start + 6 <= sz) && dtb[start] == 'm' &&
+                        strncmp((const char *)dtb + start, "memory", 6) == 0;
+        } else if (tok == 2u) { /* FDT_END_NODE */
+            depth--; in_memory = in_memory && depth > 0;
+        } else if (tok == 3u) { /* FDT_PROP */
+            if (off + 8 > sz) return -1;
+            uint32_t len = fdt_be32(dtb + off);
+            uint32_t nameoff = fdt_be32(dtb + off + 4);
+            off += 8;
+            if (off + len > sz || nameoff >= off_strings || off_strings >= sz) return -1;
+            const uint8_t *s = dtb + off_strings + nameoff;
+            if (in_memory && len == 16 && strncmp((const char *)s, "reg", 3) == 0) {
+                *base = fdt_be64(dtb + off);
+                *ramsize = fdt_be64(dtb + off + 8);
+                return 0;
+            }
+            off = (off + len + 3) & ~(size_t)3;
+        } else if (tok == 9u) { /* FDT_END */
+            break;
+        }
+    }
+    return -1;
+}
+
 int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *out) {
     if (!img || !out) return -1;
     /* 头字段至少需要到 0x38+4 */
@@ -46,6 +99,15 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     armemu_image_info info;
     if (armemu_boot_parse_image(img, size, &info) != 0) return -1;
     if (info.text_offset + size > e->memsz) return -1;
+
+    /* guest RAM 声明必须落在后备内存内：DTB 声明的 RAM 顶超出 memsz 时，
+     * 内核顶部分配的页（memblock 首页等）首次访问即宿主 OOB（r14 根因） */
+    {
+        uint64_t ram_base = 0, ram_size = 0;
+        if (armemu_dtb_ram_range(dtb, dtb_size, &ram_base, &ram_size) == 0 &&
+            ram_base + ram_size > e->memsz)
+            return -1;
+    }
 
     /* EFI stub 变体：code0 高 16 位为 "MZ"，code1 是跳往真实 stext 的 B 指令 */
     uint32_t code0 = 0, code1 = 0;

@@ -36,6 +36,7 @@ enc:
 
 check: test diff enc dtb
 	python3 tools/fdt_check.py
+	$(CC) $(CFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c && ./build/test_memguard
 
 # ---- L3.1 引导协议层验收 ----
 DTB      := build/board.dtb

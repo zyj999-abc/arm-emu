@@ -67,7 +67,7 @@ Go 经 cgo、Python 经 ctypes 复用同一份内核，保证三种前端行为�
 |---|---|---|---|
 | **L1** | AArch64 解释内核 + semihosting | 单元/差分/对拍全绿 | ✅ 完成 |
 | **L2** | 设备模型：MMIO、PL011 UART、SP804 定时器、GICv2、异常入口/EL 切换 | 裸机程序经 UART 输出；定时器→GIC→IRQ 向量→IAR/EOIR→ERET 全链路差分通过 | ✅ 完成 |
-| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | ✅🎉 r13 达成版本横幅：闭环 r12 遗留 panic 根因——mkdtb.py 节点名/属性值未按 FDT 规范 4 字节对齐，内核 `fdt_next_tag` 在根节点即返回 FDT_END，memory 节点从未注册 → `memblock_phys_alloc` 返回 0 → paging_init panic；补齐对齐后 earlycon→UART_DR 输出通路打通，串口输出 `Linux version 6.1.0-50-arm64`，当前卡点推进到 create_kpti_ng_temp_pgd+0x13c（err=3 访存），见 docs/HANDOFF.md 第 5 节 r13 |
+| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🚩 r13 版本横幅达成；r14 闭环 KPTI 卡点——`create_kpti_ng_temp_pgd+0x13c` err=3 根因=DTB 声明 256MB RAM 超出后备内存 memsz(1GB+64MB)，DRAM 顶部 192MB 无 backing，内核顶部分配页表页首访即宿主 OOB；修复=mkdtb 默认 64MB 与后备内存对齐 + `boot_setup` 增加 DTB RAM 越界防护（`armemu_dtb_ram_range`）+ 双向单测；内核推进到 NUMA 初始化阶段，见 docs/HANDOFF.md 第 5 节 r14 |
 | **L4** | Android 用户空间（AOSP/GSI arm64）跑在自研机器上 | 出现 launcher、可 adb 安装 APK | ⬜ |
 | **L5** | root（Magisk）+ Frida-server + 指纹/反检测加固 | `frida-ps -U` 正常；hook 数据与真机一致；常规检测难以区分 | ⬜ |
 

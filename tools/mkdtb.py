@@ -54,6 +54,8 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += prop("interrupt-parent", u32(1))  # phandle 1 = /soc/intc
 
     # /memory@<base>（真机惯例：DRAM 从 0x40000000 起，内核装载基址依赖此约定）
+    # 注意：mem_size 必须不超过模拟器后备内存 memsz-0x40000000（CLI 默认 1GB+64MB，
+    # 即 DRAM 最多 64MB），否则内核顶部分配的页表页访问即宿主 OOB（r14 卡点根因）。
     st += node_open(("memory@%x\0" % mem_base).encode())
     st += prop("device_type", b"memory\0")
     st += prop("reg", u32(mem_base >> 32) + u32(mem_base & 0xFFFFFFFF)
@@ -119,7 +121,7 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", default="build/board.dtb")
-    ap.add_argument("--mem-mb", type=int, default=256)
+    ap.add_argument("--mem-mb", type=int, default=64)
     ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000")
     a = ap.parse_args()
     blob = build(a.mem_mb * 1024 * 1024, a.bootargs)

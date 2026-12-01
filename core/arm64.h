@@ -77,6 +77,10 @@ int     armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_in
  * 成功返回 0 并把内核入口写入 *entry，失败返回 -1 */
 int     armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
                           const uint8_t *dtb, size_t dtb_size, uint64_t *entry);
+/* 解析 DTB /memory@* 节点声明的 DRAM 基址与大小（mkdtb 约定：reg=2×u64 BE）；
+ * 找不到返回 -1。boot_setup 用它校验 guest RAM 不超出后备内存（r14 根因防护） */
+int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
+                             uint64_t *base, uint64_t *ramsize);
 
 void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
 
