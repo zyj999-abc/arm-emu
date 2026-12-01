@@ -43,7 +43,7 @@ struct emu64 {
         uint32_t mrs_pat;
         uint32_t msr_pat;
         uint64_t *storage;
-    } sysregs[64];
+    } sysregs[128];
     int nsysregs;
 
     uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
@@ -55,6 +55,12 @@ struct emu64 {
 
     /* 只读标识/定时器寄存器（合理默认值，供内核早期探测） */
     uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
+    uint64_t id_pfr1, id_isar1, id_isar2;
+    /* ID 空间兜底：CRn=0/op1=0 的 (CRm,op2) 组合统一只读注册，值 0 = 无特性 */
+    uint64_t id_space[64];
+    uint64_t revidr_el1;
+    /* cache 属性组（r16）：CLIDR/CCSIDR/CSSELR，__cpuinfo_store_cpu 读 CLIDR 卡点 */
+    uint64_t clidr_el1, ccsidr_el1, csselr_el1;
     uint64_t cntvoff_el2, id_dfr0, pmcr_el0, pmbidr_el1, pmscr_el2;
     uint64_t mdcr_el2, id_mmfr1, lorc_el1, icc_sre_el2, ich_hcr_el2;
     uint64_t id_mmfr2;
@@ -64,6 +70,13 @@ struct emu64 {
     uint64_t dczid_el0;
     uint64_t tpidr_el1, tpidr_el0, tpidrro_el0, contextidr_el1;
     uint64_t osdlr_el1, oslar_el1;
+
+    /* __bug_table 缓存（r16）：内核 Image 内嵌 bug_entry 表的镜像，
+     * bug_off = 表项内 bug_addr 的文件偏移（= Image 内偏移，因装载即平铺），
+     * bug_flags = BUGFLAG_* 位（bit0=WARN）。brk #0x800 命中时按语义分流 */
+    uint32_t *bug_off;
+    uint16_t *bug_flags;
+    int       nbug;
 
     struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
     int nregions;

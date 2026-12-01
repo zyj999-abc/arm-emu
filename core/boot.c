@@ -74,6 +74,63 @@ int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t
     return -1;
 }
 
+/* ---------- __bug_table 扫描（r16：BUG/WARN 分流） ----------
+ * arm64 bug_entry（6.1 内核 arch/arm64/include/asm/bug.h）：
+ *   signed int bug_addr_disp; signed int file_disp; unsigned short line; unsigned short flags;
+ * 共 12 字节，4 字节对齐连续排列，表尾以全零表项结束。
+ * bug_addr = 表项自身地址 + bug_addr_disp（相对位移）。arm64 上 BUG 与 WARN
+ * 均编译为 brk #0x800（0xD4210000），语义靠 flags bit0（BUGFLAG_WARNING）区分。 */
+#define ARM64_BRK_800   0xD4210000u   /* brk #0x800（BUG/WARN 陷阱） */
+#define BUG_TABLE_MIN   32            /* 真实内核 bug 表远大于此（数百项） */
+
+static uint32_t le32img(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t le16img(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* 表项 off 处是否为合法 bug_entry：位移必须指向镜像内的 brk #0x800，
+ * flags 值域受限（0..0xF），line 不限 */
+static int bug_entry_valid(const uint8_t *img, size_t size, size_t off) {
+    if (off + 12 > size) return 0;
+    int64_t disp = (int32_t)le32img(img + off);
+    int64_t bug_off = (int64_t)off + disp;
+    if (bug_off < 0 || bug_off + 4 > (int64_t)size) return 0;
+    if (le32img(img + (size_t)bug_off) != ARM64_BRK_800) return 0;
+    uint16_t flags = le16img(img + off + 10);
+    if (flags > 0xF) return 0;
+    return 1;
+}
+
+int armemu_bug_table_scan(const uint8_t *img, size_t size,
+                          uint32_t *off_out, uint16_t *flags_out, int max_entries) {
+    if (!img || size < 12) return -1;
+    size_t best = 0, best_n = 0;
+    /* 表起始必 4 字节对齐；对每个候选起点求最长连续合法表项游程 */
+    for (size_t s = 0; s + 12 <= size; s += 4) {
+        if (!bug_entry_valid(img, size, s)) continue;
+        size_t n = 0;
+        while (s + (n + 1) * 12 <= size && bug_entry_valid(img, size, s + (n + 1) * 12)) n++;
+        n++; /* 起点本身算一项 */
+        if (n > best_n) { best_n = n; best = s; }
+        if (best_n >= 4096) break;
+    }
+    if (best_n < BUG_TABLE_MIN) return 0;
+    /* 表尾必须是全零表项（结束标记），否则视为误判 */
+    size_t end = best + best_n * 12;
+    if (end + 12 > size) return 0;
+    for (size_t i = 0; i < 12; i++)
+        if (img[end + i]) return 0;
+
+    int n = 0;
+    for (size_t i = 0; i < best_n && n < max_entries; i++, n++) {
+        off_out[n]   = (uint32_t)(best + i * 12);
+        flags_out[n] = le16img(img + best + i * 12 + 10);
+    }
+    return n;
+}
+
 int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *out) {
     if (!img || !out) return -1;
     /* 头字段至少需要到 0x38+4 */
@@ -125,6 +182,17 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     /* Image 装载到 DRAM 基址 + text_offset */
     if (ARMEMU_PHYS_BASE + info.text_offset + size > e->memsz) return -1;
     memcpy(e->mem + ARMEMU_PHYS_BASE + info.text_offset, img, size);
+
+    /* 扫描 Image 内嵌 __bug_table 并装载（brk #0x800 分流用，r16）。
+     * 表项位移按装载后的文件偏移存放；查表时同时尝试内核 VA 形式
+     * （0xffff800008000000+off）与 PA 形式（0x40000000+off）的 pc */
+    {
+        uint32_t offs[4096];
+        uint16_t flags[4096];
+        int nb = armemu_bug_table_scan(img, size, offs, flags, 4096);
+        if (nb < 0) nb = 0;
+        if (nb > 0 && emu64_set_bug_table(e, offs, flags, nb) != 0) nb = 0;
+    }
 
     /* DTB 放在 Image 之后第一个 4K 对齐处 */
     uint64_t dtb_addr = ((ARMEMU_PHYS_BASE + info.text_offset + size

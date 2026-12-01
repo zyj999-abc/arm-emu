@@ -84,6 +84,29 @@ int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
 
 void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
 
+/* ---- __bug_table（BUG/WARN 分流，r16） ----
+ * arm64 内核的 WARN() 也编译为 brk #0x800 并在 __bug_table 留表项，
+ * 语义为打印后继续执行；BUG() 则致命。模拟器在 boot 装载时扫描
+ * Image 内嵌 __bug_table（12 字节表项：bug_addr_disp/file_disp/line/flags，
+ * 地址为相对表项自身的符号位移，表尾以全零表项结束），brk 命中时查表分流。 */
+#define ARMEMU_BUGFLAG_WARNING  0x1u
+#define ARMEMU_BUGFLAG_ONCE     0x2u
+#define ARMEMU_BUGFLAG_DONE     0x4u
+#define ARMEMU_BUGFLAG_TAINT    0x8u
+
+/* 扫描 Image 内嵌 __bug_table。命中时把各表项的 bug_addr 文件偏移与
+ * flags 分别写入 off_out/flags_out（调用方提供 max_entries 容量的数组），
+ * 返回表项数；未找到表返回 0，参数非法返回 -1。
+ * 判据：连续 ≥32 个合法表项（位移指向镜像内的 brk #0x800、flags 值域合法）
+ * 且表尾为全零表项。 */
+int     armemu_bug_table_scan(const uint8_t *img, size_t size,
+                              uint32_t *off_out, uint16_t *flags_out, int max_entries);
+
+/* 向内核注入 bug 表（文件偏移 + flags 数组，n 为表项数）；内部拷贝。
+ * 成功返回 0，参数非法返回 -1。boot_setup 扫描到表后经此装载；
+ * 也供单测直接构造表项做双向行为验证。 */
+int     emu64_set_bug_table(emu64 *e, const uint32_t *off, const uint16_t *flags, int n);
+
 /* ---- 错误码 ---- */
 enum {
     ARMEMU_OK = 0,

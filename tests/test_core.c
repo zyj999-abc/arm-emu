@@ -916,6 +916,149 @@ static void test_add_reg_wrap(void) {
     emu64_free(e);
 }
 
+/* ---------- __bug_table：BUG/WARN 分流（r16） ---------- */
+static void test_bug_table(void) {
+    printf("== test_bug_table\n");
+
+    /* --- 扫描正向：40 个合法表项（前 20 WARN 后 20 BUG）+ 全零表尾 --- */
+    {
+        static uint8_t img[8192];
+        const uint32_t brk_code = 0x100, tbl = 0x200;
+        for (int i = 0; i < 40; i++) {
+            uint32_t code_off = brk_code + (uint32_t)i * 4;
+            uint32_t ent = tbl + (uint32_t)i * 12;
+            for (int k = 0; k < 4; k++) img[code_off + k] = (uint8_t)(0xD4210000u >> (8 * k));
+            int32_t disp = (int32_t)code_off - (int32_t)ent;
+            uint16_t flags = i < 20 ? 0x1u : 0x0u;
+            uint16_t line = (uint16_t)(100 + i);
+            for (int k = 0; k < 4; k++) img[ent + k] = (uint8_t)((uint32_t)disp >> (8 * k));
+            img[ent + 8] = (uint8_t)line; img[ent + 9] = (uint8_t)(line >> 8);
+            img[ent + 10] = (uint8_t)flags; img[ent + 11] = 0;
+        }
+        uint32_t offs[64]; uint16_t flags[64];
+        int n = armemu_bug_table_scan(img, sizeof img, offs, flags, 64);
+        CHECK(n == 40, "扫描命中 40 个表项");
+        CHECK(n > 0 && offs[0] == tbl && flags[0] == 0x1u, "表首为 WARN 表项");
+        CHECK(n > 0 && offs[19] == tbl + 19 * 12 && flags[19] == 0x1u, "WARN/BUG 边界前 flags=1");
+        CHECK(n > 0 && offs[20] == tbl + 20 * 12 && flags[20] == 0x0u, "BUG 表项 flags=0");
+        /* 表尾必须有全零结束项 —— 去掉后拒绝 */
+        for (int k = 0; k < 12; k++) img[tbl + 40 * 12 + k] = 0xAA;
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "缺全零表尾的伪表被拒绝");
+    }
+
+    /* --- 扫描反向：位移不指向 brk #0x800 / flags 越界 → 拒绝 --- */
+    {
+        static uint8_t img[8192];
+        const uint32_t tbl = 0x200;
+        for (int i = 0; i < 40; i++) {
+            uint32_t code_off = 0x100 + (uint32_t)i * 4;
+            uint32_t ent = tbl + (uint32_t)i * 12;
+            for (int k = 0; k < 4; k++) img[code_off + k] = (uint8_t)(0xD4210000u >> (8 * k));
+            int32_t disp = (int32_t)code_off - (int32_t)ent;
+            for (int k = 0; k < 4; k++) img[ent + k] = (uint8_t)((uint32_t)disp >> (8 * k));
+            img[ent + 10] = i < 20 ? 0x1 : 0x0;
+        }
+        uint32_t offs[64]; uint16_t flags[64];
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 40,
+              "基线表可命中");
+        img[tbl + 10 * 12 + 10] = 0xFF; /* flags 越界 */
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "flags 越界的表被拒绝");
+        img[tbl + 10 * 12 + 10] = 0x1;
+        for (int k = 0; k < 4; k++) img[tbl + 10 * 12 + k] = 0x7F; /* 位移指向镜像外 */
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "位移非法的表被拒绝");
+    }
+
+    /* --- 行为：WARN 命中打印并继续；BUG 致命；无表项致命 --- */
+    {
+        prog p = {0};
+        emit(&p, 0xD4210000u);  /* brk #0x800 */
+        emit_exit(&p);
+        /* WARN：查表命中 flags=1 → 越过 brk 继续执行到 exit */
+        emu64 *e = mk();
+        CHECK(emu64_set_bug_table(e, NULL, NULL, 0) == -1, "空表注入被拒绝");
+        uint32_t off0 = (uint32_t)ENTRY;
+        uint16_t f0 = 0x1u;
+        CHECK(emu64_set_bug_table(e, &off0, &f0, 1) == 0, "注入 WARN 表项成功");
+        CHECK(emu64_load(e, p.buf, p.n, ENTRY) == 0, "载入 brk 程序");
+        int rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == 0 && emu64_pc(e) == 0, "WARN 命中后继续执行到 exit");
+        emu64_free(e);
+
+        /* BUG：flags=0 → 致命停机 */
+        e = mk();
+        f0 = 0x0u;
+        emu64_set_bug_table(e, &off0, &f0, 1);
+        emu64_load(e, p.buf, p.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "BUG 表项致命停机");
+        emu64_free(e);
+
+        /* 无表项：brk #0x800 保持旧行为（致命） */
+        e = mk();
+        emu64_load(e, p.buf, p.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+              "无表项 brk #0x800 致命");
+        emu64_free(e);
+
+        /* 其他 imm 的 BRK（如 brk #0）不在分流范围：致命 */
+        e = mk();
+        prog q = {0};
+        emit(&q, 0xD4200000u); /* brk #0 */
+        emu64_load(e, q.buf, q.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "brk #0 致命");
+        emu64_free(e);
+    }
+}
+
+/* ---------- 11. cache 属性组：CLIDR/CCSIDR/CSSELR/CTR（r16 卡点） ---------- */
+static uint32_t mrs_x(int rd, uint32_t pat) { return pat | rd; }
+static uint32_t msr_x(int rt, uint32_t pat) { return pat | rt; }
+
+static void test_cache_sysregs(void) {
+    printf("== test_cache_sysregs\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* MRS x1, CLIDR_EL1（S3_1_C0_C0_1：op2=1 在 bit5，Rt=1） */
+    emit(&p, mrs_x(1, 0xD5390020u));
+    /* MRS x2, CTR_EL0（S3_3_C0_C0_1；模式基码 Rt=0，此处 OR 上 x2） */
+    emit(&p, mrs_x(2, 0xD53B0020u));
+    /* MRS x3, REVIDR_EL1（S3_0_C0_C0_6，r16 卡点 cpuinfo.c:422） */
+    emit(&p, mrs_x(3, 0xD53800C0u));
+    /* MRS x4, ID_AA64PFR1（S3_0_C0_C5_1，r16 卡点 cpuinfo.c:425） */
+    emit(&p, mrs_x(4, 0xD5380520u));
+    /* MRS x5, ID_AA64ISAR2（S3_0_C0_C6_2，r16 卡点 cpuinfo.c:428） */
+    emit(&p, mrs_x(5, 0xD5380640u));
+    emit_exit(&p);
+    CHECK(emu64_load(e, p.buf, p.n, ENTRY) == 0, "载入 cache MRS 程序");
+    CHECK(emu64_run(e, ENTRY, 100) == 0, "MRS CLIDR/CTR/REVIDR/PFR1/ISAR2 执行通过（不再 err=1）");
+    CHECK(emu64_reg(e, 1) == 0x01000025ull, "CLIDR_EL1 = L1分离+L2统一+LoC=1");
+    CHECK(emu64_reg(e, 2) == 0x8444C004ull, "CTR_EL0 = Cortex-A72 实测值");
+    CHECK(emu64_reg(e, 3) == 0, "REVIDR_EL1 = 0（基线实现）");
+    CHECK(emu64_reg(e, 4) == 0, "ID_AA64PFR1 = 0（无扩展特性）");
+    CHECK(emu64_reg(e, 5) == 0, "ID_AA64ISAR2 = 0（无扩展特性）");
+    emu64_free(e);
+
+    /* CSSELR 写入 → CCSIDR 视图切换（双向：L1D 与 L2 几何不同且自洽） */
+    e = mk();
+    prog q = {0};
+    emit(&q, msr_x(0, 0xD51A0000u));       /* msr csselr_el1, x0（level0=L1D） */
+    emit(&q, mrs_x(1, 0xD5390000u));       /* mrs x1, ccsidr_el1（op2=0） */
+    emit(&q, movz(1, 0, 4, 0));            /* mov x0, #4 → level2（bits3:1=2） */
+    emit(&q, msr_x(0, 0xD51A0000u));       /* msr csselr_el1, x0 */
+    emit(&q, mrs_x(2, 0xD5390000u));       /* mrs x2, ccsidr_el1 */
+    emit_exit(&q);
+    CHECK(emu64_load(e, q.buf, q.n, ENTRY) == 0, "载入 CSSELR/CCSIDR 程序");
+    CHECK(emu64_run(e, ENTRY, 100) == 0, "CSSELR/CCSIDR 执行通过");
+    CHECK(emu64_reg(e, 1) == 0x7E01Aull, "level0 视图 = L1D 几何");
+    CHECK(emu64_reg(e, 2) == 0x3FE7Aull, "level2 视图 = L2 统一几何");
+    emu64_free(e);
+}
+
 int main(void) {
     test_mov_wide();
     test_add_reg_wrap();
@@ -931,6 +1074,8 @@ int main(void) {
     test_ro_sysregs();
     test_l32b_boot_insns();
     test_illegal();
+    test_bug_table();
+    test_cache_sysregs();
     test_exception();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;

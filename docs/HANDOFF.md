@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r15：UBFIZ/SBFIZ/BFI 插入别名闭环，推进到 percpu/__cpuinfo_store_cpu）
+> 最近更新：2026-12-02（B 账号 r16：__bug_table BUG/WARN 分流 + cache/ID 系统寄存器族闭环，内核越过 __cpuinfo_store_cpu 推进到内存初始化完成）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,14 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r16）· **🖥️ __bug_table BUG/WARN 分流落地 + cache/ID 系统寄存器族闭环：内核越过 __cpuinfo_store_cpu，推进到内存初始化完成（Memory: 30216K/65536K available，rc=1 时间片耗尽、err=0 正常运行中）**。
+  ① __bug_table 分流：arm64 的 WARN() 同样编译为 `brk #0x800`，语义靠 `__bug_table` 表项 flags bit0（BUGFLAG_WARNING）区分。新增 `armemu_bug_table_scan()`（core/boot.c）：按 bug_entry（12B：bug_addr_disp/file_disp/line/flags，地址为相对表项自身的位移，表尾全零表项结束）结构扫描 Image 内嵌表——判据=连续 ≥32 个合法表项（位移指向镜像内 brk #0x800=0xD4210000、flags≤0xF）且表尾全零；`emu64_set_bug_table()` 注入 emu64（存 Image 文件偏移 + flags）。`step()` 新增 BRK 解码：`brk #0x800` 查表命中 WARN → 打印 `[armemu] kernel WARN ... continuing` 后跳过继续；BUG 或查无表项 → 致命（保持 err=1）。pc 匹配三种形式：文件偏移 / PA(0x40000000+off) / 内核 VA(0xffff800008000000+off)。
+  ② cpuinfo 卡点诊断链（addr2line + Image 反汇编逐条收敛）：pc=0xffff800008021c5c 并非 brk，而是 `MRS x3, CLIDR_EL1`（S3_1_C0_C0_1，cache.h:105 read_cpuid_effective_cachetype）未实现。补齐：CLIDR_EL1=0x01000025（L1 分离 I/D + L2 统一 + LoC=1）、CTR_EL0=0x8444C004（A72 实测值，原默认 0）、CSSELR_EL1（可写）→ CCSIDR_EL1 视图随 level 切换（L1D 0x7E01A / L1I 0x7FE12 / L2 0x3FE7A，两级拓扑自洽）、REVIDR_EL1=0（cpuinfo.c:422）、ID_AA64PFR1/ISAR1/ISAR2（425/428 行）。教训：本库 REG 模式约定 Rt=0、op2 在 bits7:5（如 CLIDR=0xD5390020），曾把 op2 误写进 Rt 字段致模式冲突/读回 0。
+  ③ ID 空间兜底注册：cpuinfo.c 继续遍历读 AArch32 ID 族（CRn=0/op1=0 的 (CRm,op2) 全组合），逐条撞线效率低——emu64_new 末尾把未显式注册的组合统一注册为只读 0（= 特性不存在），sysregs 容量 64→128。注意兜底循环必须放在全部显式 REG 之后（曾插在前面致 id_space 抢先遮蔽 id_aa64mmfr0、单测回红）。
+  ④ 双向单测（test_core.c）：test_bug_table——扫描正向（40 表项 WARN/BUG 混合命中、表尾全零校验）/反向（缺全零表尾、flags 越界、位移非法均拒绝）+ 行为四例（WARN 命中继续、BUG 致命、无表项致命、brk #0 致命）；test_cache_sysregs——CLIDR/CTR/REVIDR/PFR1 读值 + CSSELR 写入切换 CCSIDR 视图（L1D/L2 几何自洽）。修前红/修后绿，make check 全绿（单元 failures=0 / 差分 / 编码 / fdt_check / memguard）。
+  ⑤ 实测（boot-r16.log）：CLI boot（`--dtb build/board.dtb`）越过 `__cpuinfo_store_cpu` 全部读链，新增输出 Kernel command line / Dentry/Inode-cache hash / mem auto-init / **Memory: 30216K/65536K available**；结束状态 rc=1（时间片耗尽）err=0，最后 pc=0xffff80000836be88（System.map 无符号，正常执行流非停机）。__bug_table 扫描已挂入 armemu_boot_setup，后续 WARN 不再误停。
+  ⑥ **下轮起点**：① 增大 CLI boot 的 max-insns 预算（或续跑）让内核跑完 init 阶段，目标 initramfs unpack / 用户态 init（L3 收尾）；② 途中缺指令/寄存器按「addr2line/反汇编→补齐→双向单测→boot 回归」同法闭环；③ 观察 smp/CPU 频率校准（calibrate_delay）与 initcalibrate 是否需要 timer 事件语义；④ DTB 可考虑补 /cpus 节点（消除 missing boot CPU MPIDR 噪声）。
+  证据：build/boot-r16.log、tests/test_core.c（test_bug_table/test_cache_sysregs）、core/boot.c（armemu_bug_table_scan）、core/arm64.c（brk 分流 + cache/ID 寄存器）。
 - 2026-12-02 · B 账号（r15）· **🖥️ vmemmap_populate brk #0x800 闭环：根因=位域插入别名（UBFIZ/SBFIZ/BFI）未实现，内核 sparse 标错 section；内核推进到 percpu/__cpuinfo_store_cpu**。
   ① 观测手段：新增 `tools/diag_vmemmap.c`（可复用探针，编译法同 diag_fault）——盯 `vmemmap_populate` 守卫链（Image 偏移 0xcd14d8 起的 MOVN 常量/CCMP/B.LS）、`__populate_section_memmap` 的 pfn→start 算链（sub/add-lsl6）、`sparse_init` 内联 `memblocks_present`/`memory_present` 标记循环、memblock.memory 区域与 `mem_section` 根指针/`section_mem_map` 状态（线性映射 VA→PA 需用 PAGE_OFFSET=0xffff000000000000 公式，与内核镜像段的 0xffff800008000000 公式不同，两段判据见探针源码）。
   ② 诊断链（全程实测）：addr2line 判定 brk 落点=mmu.c:1215 `WARN_ON((start<VMEMMAP_START)||(end>VMEMMAP_END))`（arm64 的 WARN 同为 `brk #0x800`）。探针实证：调用者=`__populate_section_memmap(pfn=0, nr_pages=0x8000)`，start=VMEMMAP_START-16MB 越界；memblock 区域本身正确（[0x40000000,0x44000000)=section 8），但 `mem_section[0].section_mem_map=5`（present|online）而 section 8=0——标记循环的 `lsr x24,x19,#0xf` 与 pfn 范围（0x40000..0x44000）均正确，`__nr_to_section(8)` 却返回 root+0（应为 root+8*32）。根因=`ubfiz x1,x1,#5,#7`（=UBFM #59,#6，imms<immr 插入别名）落入 extract 分支，`imms-imr+1` 无符号下溢恒 0，位域插入失效。

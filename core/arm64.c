@@ -26,6 +26,8 @@ static inline int64_t sext(uint64_t v, int bits) {
     return (int64_t)((v ^ m) - m);
 }
 
+static int bug_lookup(emu64 *e, uint64_t pc, uint16_t *flags);
+
 emu64 *emu64_new(size_t mem_size) {
     emu64 *e = (emu64 *)calloc(1, sizeof(*e));
     if (!e) return NULL;
@@ -61,7 +63,17 @@ emu64 *emu64_new(size_t mem_size) {
     /* 只读标识寄存器（编码为 clang 实测基准；MSR 走非法指令路径） */
     REG("midr_el1",        0xD5380000u, 0, &e->midr);
     REG("mpidr_el1",       0xD53800A0u, 0, &e->mpidr);
+    /* REVIDR_EL1（S3_0_C0_C0_6，r16 卡点 cpuinfo.c:422）：0 = 基线实现 */
+    REG("revidr_el1",      0xD53800C0u, 0, &e->revidr_el1);
+    e->revidr_el1 = 0ull;
     REG("id_aa64pfr0_el1", 0xD5380400u, 0, &e->id_pfr0);
+    /* cpuinfo.c:425 读链（r16）：ID_AA64PFR1/ID_AA64ISAR1，0 = 无扩展特性 */
+    REG("id_aa64pfr1_el1", 0xD5380520u, 0, &e->id_pfr1);
+    REG("id_aa64isar1_el1",0xD5380620u, 0, &e->id_isar1);
+    REG("id_aa64isar2_el1",0xD5380640u, 0, &e->id_isar2);
+    e->id_pfr1 = 0ull;
+    e->id_isar1 = 0ull;
+    e->id_isar2 = 0ull;
     REG("id_aa64isar0_el1",0xD5380600u, 0, &e->id_isar0);
     REG("id_aa64mmfr0_el1",0xD5380700u, 0, &e->id_mmfr0);
     REG("ctr_el0",         0xD53B0020u, 0, &e->ctr_el0);
@@ -100,6 +112,17 @@ emu64 *emu64_new(size_t mem_size) {
     REG("apiakeyhi_el1",   0, 0xD5182120u, &e->apiakeyhi_el1);
     REG("dczid_el0",       0xD53B00E0u, 0, &e->dczid_el0);
     e->dczid_el0 = 0x04ull;   /* DZP=0，DC ZVA 粒度 64 字节 */
+    /* cache 属性组（r16）：CLIDR/CCSIDR/CSSELR。__cpuinfo_store_cpu/
+     * read_cpuid_effective_cachetype（cache.h:105）读 CLIDR_EL1，未注册即卡点。
+     * 拓扑自洽：L1 分离 I/D（0b101）、L2 统一（0b100）、LoC=1。
+     * CTR_EL0 取 Cortex-A72 实测值（原默认 0 与 DCZID/line size 语义不符）。 */
+    REG("clidr_el1",       0xD5390020u, 0, &e->clidr_el1);
+    REG("ccsidr_el1",      0xD5390000u, 0, &e->ccsidr_el1);
+    REG("csselr_el1",      0xD53A0000u, 0xD51A0000u, &e->csselr_el1);
+    e->clidr_el1 = 0x01000025ull;   /* L1=101(分离 I+D) | L2=100(统一) | LoC=1 */
+    e->ctr_el0 = 0x8444C004ull;     /* Cortex-A72：D/I minLine=64B，PIPT */
+    e->csselr_el1 = 0;
+    e->ccsidr_el1 = 0x7E01Aull;     /* L1D：64B line，4 路，64 组（32KB） */
     e->midr = 0x410FD080ull;      /* 伪装 Cortex-A72 系列 */
     e->mpidr = 0x80000000ull;     /* 单核，bit31=1 */
     e->id_pfr0 = 0x0000000000001111ull;  /* EL0/EL1/EL2 全 A64，无 EL3 */
@@ -113,11 +136,30 @@ emu64 *emu64_new(size_t mem_size) {
     REG("currentel",   0xD5384240u, 0,            NULL);
     REG("daif",        0xD53B4220u, 0xD51B4220u, &e->daif);
 #undef REG
+
+    /* ID 空间兜底注册（r16）：内核 __cpuinfo_store_cpu 会遍历读整族 ID 寄存器
+     * （AArch64 PFR/ISAR/MMFR 与 AArch32 PFR/DFR/MMFR/ISAR 等，均落 CRn=0/op1=0）。
+     * 未显式注册的 (CRm,op2) 组合统一注册为只读 0（= 该特性不存在），值域安全。
+     * 必须在全部显式 REG 之后执行，避免兜底条目抢先匹配遮蔽真实寄存器。 */
+    for (int crm = 0; crm < 8; crm++) {
+        for (int op2 = 0; op2 < 8; op2++) {
+            uint32_t pat = 0xD5380000u | ((uint32_t)crm << 8) | ((uint32_t)op2 << 5);
+            int dup = 0;
+            for (int i = 0; i < e->nsysregs; i++)
+                if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||
+                    (e->sysregs[i].msr_pat & 0xFFFFFFE0u) == pat) { dup = 1; break; }
+            if (!dup)
+                e->sysregs[e->nsysregs++] = (struct sysreg){
+                    "id_auto", pat, 0, &e->id_space[crm * 8 + op2] };
+        }
+    }
     return e;
 }
 
 void emu64_free(emu64 *e) {
     if (!e) return;
+    free(e->bug_off);
+    free(e->bug_flags);
     free(e->mem);
     free(e);
 }
@@ -355,6 +397,34 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- BRK（r16：BUG/WARN 分流）--- arm64 内核 BUG/WARN 均编译为
+     *     brk #0x800，语义由 __bug_table 表项 flags 区分：
+     *     WARN 打印后继续执行；BUG 致命停机；查无表项保持旧行为（致命） */
+    if ((insn & 0xFFE0001Fu) == 0xD4200000u) {
+        uint32_t brk_imm = (insn >> 5) & 0xFFFF;
+        if (brk_imm == 0x800) {
+            uint16_t bflags = 0;
+            if (bug_lookup(e, e->pc, &bflags) && (bflags & ARMEMU_BUGFLAG_WARNING)) {
+                if (e->out_cb) {
+                    char buf[96];
+                    int n = snprintf(buf, sizeof buf,
+                                     "[armemu] kernel WARN (bug_table flags=0x%x): brk #0x800 at pc=0x%llx, continuing\n",
+                                     bflags, (unsigned long long)e->pc);
+                    if (n > 0) e->out_cb(buf, e->out_user);
+                }
+                e->pc = next; return 0;
+            }
+            if (e->out_cb) {
+                char buf[96];
+                int n = snprintf(buf, sizeof buf,
+                                 "[armemu] kernel BUG() at pc=0x%llx\n", (unsigned long long)e->pc);
+                if (n > 0) e->out_cb(buf, e->out_user);
+            }
+        }
+        e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
+        return -1;
+    }
+
     /* --- MRS / MSR（系统寄存器，寄存器形式） --- */
     if ((insn & 0xFFC00000u) == 0xD5000000u) {
         /* 立即数形式的 PSTATE 字段操作（DAIFSet/DAIFClr）：实测前缀 D503_4xxx */
@@ -388,6 +458,16 @@ static int step(emu64 *e) {
                 e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
             }
             *slot = rd_r(e, rt);
+            /* CSSELR_EL1 写入切换 CCSIDR 视图：按 level 给出自洽的 cache 几何 */
+            if (e->sysregs[found].msr_pat == 0xD51A0000u) {
+                static const uint64_t ccsidr_tab[8] = {
+                    0x7E01Aull,  /* L1D：64B line，4 路，64 组（32KB） */
+                    0x7FE12ull,  /* L1I：64B line，3 路，256 组（48KB） */
+                    0x3FE7Aull,  /* L2 统一：64B line，16 路，512 组（512KB） */
+                    0, 0, 0, 0, 0,
+                };
+                e->ccsidr_el1 = ccsidr_tab[(e->csselr_el1 >> 1) & 7];
+            }
         }
         e->pc = next; return 0;
     }
@@ -1075,6 +1155,33 @@ static int step(emu64 *e) {
 
     e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
     return -1;
+}
+
+int emu64_set_bug_table(emu64 *e, const uint32_t *off, const uint16_t *flags, int n) {
+    if (!e || !off || !flags || n <= 0) return -1;
+    uint32_t *no = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    uint16_t *nf = (uint16_t *)malloc((size_t)n * sizeof(uint16_t));
+    if (!no || !nf) { free(no); free(nf); return -1; }
+    memcpy(no, off, (size_t)n * sizeof(uint32_t));
+    memcpy(nf, flags, (size_t)n * sizeof(uint16_t));
+    free(e->bug_off); free(e->bug_flags);
+    e->bug_off = no; e->bug_flags = nf; e->nbug = n;
+    return 0;
+}
+
+/* 查 pc 是否为 __bug_table 记录的陷阱点：表项存 Image 内文件偏移，
+ * pc 三种形式均可命中——内核 VA（0xffff800008000000+off，内核本体链接基址）、
+ * PA（0x40000000+off，idmap/stub 段）、以及文件偏移原值（测试/低端地址，
+ * 真实内核 pc 恒 ≥0x40000000，不会与偏移域冲突）。命中写回 flags 返回 1。 */
+static int bug_lookup(emu64 *e, uint64_t pc, uint16_t *flags) {
+    for (int i = 0; i < e->nbug; i++) {
+        uint64_t off = e->bug_off[i];
+        if (pc == off || pc == 0xFFFF800008000000ull + off || pc == 0x40000000ull + off) {
+            if (flags) *flags = e->bug_flags[i];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ---------- 异常进入（L2 设备模型配套） ---------- */
