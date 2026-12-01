@@ -94,6 +94,14 @@ static void hook(void *user) {
                 (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)emu64_reg(e, 0),
                 (unsigned long long)emu64_reg(e, 4));
+    /* put_dec 入口观测：x0=buf，x1=被打印的 64 位值 */
+    if (e->pc == 0xffff800008cad540ull || e->pc == 0x40cad540ull) {
+        static int n_pd;
+        if (n_pd++ < 5)
+            fprintf(stderr, "[put_dec] buf=%llx val=%llx lr=%llx n=%d\n",
+                    (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
+                    (unsigned long long)emu64_reg(e, 30), n_pd);
+    }
     /* __strstr 入口观测：kaslr_early 的 cmdline 指针演变 */
     if (e->pc == 0xffff800009667134ull || e->pc == 0x41667134ull)
         fprintf(stderr, "[strstr] x0(hay)=%llx x1(needle)=%llx lr=%llx\n",
