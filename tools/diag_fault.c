@@ -423,6 +423,18 @@ int main(int argc, char **argv) {
     int rc = emu64_run(E, entry, max);
     printf("rc=%d pc=%llx err=%d fault_addr=%llx\n", rc, (unsigned long long)emu64_pc(E),
            emu64_last_error(E), (unsigned long long)E->fault_addr);
+    /* 故障 pc 处的真实指令字节：经 mmu_walk 翻译（区别于 ring 的 raw 下标读） */
+    {
+        uint64_t fpc = emu64_pc(E);
+        for (int k = -4; k <= 8; k += 4) {
+            uint64_t va = fpc + k, pa = va2pa(E, va) & 0x0000FFFFFFFFFFFFull;
+            uint32_t w = 0;
+            if (pa && pa + 4 <= E->memsz)
+                w = E->mem[pa] | (E->mem[pa+1]<<8) | (E->mem[pa+2]<<16) | ((uint32_t)E->mem[pa+3]<<24);
+            printf("insn@%llx(pa=%llx) = %08x\n", (unsigned long long)va,
+                   (unsigned long long)pa, w);
+        }
+    }
     printf("sctlr_el1=%llx tcr_el1=%llx\n",
            (unsigned long long)E->sctlr_el1, (unsigned long long)E->tcr_el1);
     for (int i = 0; i < 31; i += 4) {

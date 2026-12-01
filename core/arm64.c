@@ -958,12 +958,20 @@ static int step(emu64 *e) {
             uint64_t v = rd_r(e, rt);
             if (bytes < 8) v &= (1ull << (8 * bytes)) - 1;
             if (mem_write(e, addr, bytes, v) != 0) return -1;
-        } else if (opc == 2 && size == 2) { /* LDRSW：符号扩展字加载 */
-            uint64_t v = 0;
-            if (mem_read(e, addr, 4, &v) != 0) return -1;
-            rd_w(e, rt, (uint64_t)(int64_t)(int32_t)v);
         } else if (opc == 2 && size == 3) {
-            /* PRFM：预取提示，无缓存模型，当作空操作（编码 size=11 opc=10） */
+            /* PRFM：预取提示，无缓存模型，当作空操作 */
+        } else if (opc == 3 || (opc == 2 && size < 3)) {
+            /* 符号扩展加载：LDRSB/LDRSH/LDRSW（内核 vsnprintf 打横幅实测
+             * ldrsh x0,[x1,#3]=0x79C00C20，size=01 opc=11；opc=2 目标 32 位，
+             * opc=3 目标 64 位） */
+            uint64_t v = 0;
+            if (mem_read(e, addr, bytes, &v) != 0) return -1;
+            uint64_t ext;                    /* 符号扩展到 64 位 */
+            if (size == 0) ext = (uint64_t)(int64_t)(int8_t)v;
+            else if (size == 1) ext = (uint64_t)(int64_t)(int16_t)v;
+            else ext = (uint64_t)(int64_t)(int32_t)v;
+            if (opc == 2) ext &= 0xFFFFFFFFu; /* 32 位目标：高 32 位清零 */
+            rd_w(e, rt, ext);
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
@@ -978,7 +986,7 @@ static int step(emu64 *e) {
         uint32_t rm = fld(insn, 20, 16);
         uint32_t option = (insn >> 13) & 7, sbit = (insn >> 12) & 1;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
-        if (opc > 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        if (opc == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         int shamt = (size == 3) ? 3 : (size == 2) ? 2 : (size == 1) ? 1 : 0;
         uint64_t off = rd_r(e, rm) & mask;
@@ -1000,7 +1008,15 @@ static int step(emu64 *e) {
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             if (size == 2) v &= 0xFFFFFFFFu;
             rd_w(e, rt, v);
-        } else {        /* STR */
+        } else if (opc == 2) { /* LDRSB/LDRSH/LDRSW：符号扩展，目标 32 位 */
+            uint64_t v = 0;
+            if (mem_read(e, addr, bytes, &v) != 0) return -1;
+            uint64_t ext;
+            if (size == 0) ext = (uint64_t)(int64_t)(int8_t)v;
+            else if (size == 1) ext = (uint64_t)(int64_t)(int16_t)v;
+            else ext = (uint64_t)(int64_t)(int32_t)v;
+            rd_w(e, rt, ext & 0xFFFFFFFFu);
+        } else if (opc == 0) {        /* STR */
             uint64_t v = rd_r(e, rt);
             if (bytes == 4) v &= 0xFFFFFFFFu;
             if (mem_write(e, addr, bytes, v) != 0) return -1;

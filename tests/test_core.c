@@ -233,6 +233,93 @@ static void test_muldiv(void) {
     emu64_free(e);
 }
 
+/* ---------- 3b. 符号扩展加载（LDRSB/LDRSH/LDRSW） ----------
+ * 内核 vsnprintf 打横幅实测 ldrsh x0,[x1,#3]=0x79C00C20（size=01 opc=11）：
+ * 曾因 imm12/寄存器偏移两块都拒绝 opc=2/3 报非法。
+ * 编码：strh=0x79000000、ldrsh w=0x79800000、ldrsh x=0x79C00000、
+ *       ldrsb x=0x39C00000、ldrsw=0xB9800000，寄存器偏移 ldrsh=0x79A00000 */
+static void test_signext_load(void) {
+    printf("== test_signext_load\n");
+    /* imm12 形式负半字：0x8080 符号扩展 */
+    emu64 *e = mk();
+    prog a = {0};
+    emit(&a, movz(1, 1, 0x8000, 0));       /* x1=0x8000 */
+    emit(&a, movz(1, 2, 0x8080, 0));       /* w2=0x8080 */
+    emit(&a, 0x79000022u);                 /* strh w2,[x1,#0] → halfword 0x8080 */
+    emit(&a, 0x79C00033u);                 /* ldrsh x0,[x1,#0] → 0xFFFFFFFFFFFF8080 */
+    emit(&a, 0x79800021u);                 /* ldrsh w1,[x1,#0] → 0xFFFF8080 */
+    emit_exit(&a);
+    run_prog(e, &a, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFFFFFFFF8080ull,
+          "ldrsh 64 位负半字符号扩展（vsnprintf 横幅场景）");
+    CHECK(emu64_reg(e, 1) == 0xFFFF8080ull,
+          "ldrsh 32 位目标负半字（符号扩展到 32 位）");
+    emu64_free(e);
+
+    /* 正向（非负值）双向：0x1234 符号扩展不变 */
+    e = mk();
+    prog b = {0};
+    emit(&b, movz(1, 1, 0x8000, 0));
+    emit(&b, movz(1, 2, 0x1234, 0));
+    emit(&b, 0x79000022u);                 /* strh w2,[x1,#0] */
+    emit(&b, 0x79C00033u);                 /* ldrsh x0,[x1,#0] → 0x1234 */
+    emit_exit(&b);
+    run_prog(e, &b, 1);
+    CHECK(emu64_reg(e, 19) == 0x1234, "ldrsh 正半字不变");
+    emu64_free(e);
+
+    /* ldrsb：负字节符号扩展到 64 位 */
+    e = mk();
+    prog c = {0};
+    emit(&c, movz(1, 1, 0x8000, 0));
+    emit(&c, movz(1, 2, 0x80, 0));
+    emit(&c, 0x39000022u);                 /* strb w2,[x1,#0] → byte 0x80 */
+    emit(&c, 0x39C00033u);                 /* ldrsb x0,[x1,#0] → 0xFFFFFFFFFFFFFF80 */
+    emit_exit(&c);
+    run_prog(e, &c, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFFFFFFFFFF80ull, "ldrsb 负字节符号扩展");
+    emu64_free(e);
+
+    /* ldrsw：负字符号扩展（回归既有 LDRSW 行为） */
+    e = mk();
+    prog d = {0};
+    emit(&d, movz(1, 1, 0x8000, 0));
+    emit(&d, movz(1, 2, 0x8000, 0));
+    emit(&d, movk(1, 2, 0x8000, 1));       /* x2=0x80008000 */
+    emit(&d, 0xB9000022u);                 /* str w2,[x1,#0] */
+    emit(&d, 0xB9C00033u);                 /* ldrsw x19,[x1,#0]（opc=3 目标 64 位） */
+    emit_exit(&d);
+    run_prog(e, &d, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFFFF80008000ull, "ldrsw 负字符号扩展");
+    emu64_free(e);
+
+    /* ldrsw 32 位目标形式（opc=2）：符号扩展到 32 位 */
+    e = mk();
+    prog d2 = {0};
+    emit(&d2, movz(1, 1, 0x8000, 0));
+    emit(&d2, movz(1, 2, 0x8000, 0));
+    emit(&d2, movk(1, 2, 0x8000, 1));      /* x2=0x80008000 */
+    emit(&d2, 0xB9000022u);                /* str w2,[x1,#0] */
+    emit(&d2, 0xB9800033u);                /* ldrsw w19,[x1,#0] → 0x80008000 */
+    emit_exit(&d2);
+    run_prog(e, &d2, 1);
+    CHECK(emu64_reg(e, 19) == 0x80008000ull, "ldrsw 32 位目标（高位清零）");
+    emu64_free(e);
+
+    /* 寄存器偏移形式：ldrsh w0,[x1,x2]（opc=2，option=LSL S=0） */
+    e = mk();
+    prog h = {0};
+    emit(&h, movz(1, 1, 0x8000, 0));       /* x1=0x8000 */
+    emit(&h, movz(1, 2, 0, 0));            /* x2=0 */
+    emit(&h, movz(1, 3, 0x8080, 0));       /* w3=0x8080 */
+    emit(&h, 0x79000023u);                 /* strh w3,[x1,#0] */
+    emit(&h, 0x78A26833u);                 /* ldrsh w19,[x1,x2]（bits11-10=10 固定位）→ 0xFFFF8080 */
+    emit_exit(&h);
+    run_prog(e, &h, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFF8080ull, "ldrsh 寄存器偏移形式负半字");
+    emu64_free(e);
+}
+
 /* ---------- 4. 逻辑/移位 ---------- */
 static void test_logic(void) {
     printf("== test_logic\n");
@@ -789,6 +876,7 @@ int main(void) {
     test_add_reg_wrap();
     test_flags();
     test_muldiv();
+    test_signext_load();
     test_logic();
     test_memory();
     test_ldp_adrp();
