@@ -67,7 +67,7 @@ Go 经 cgo、Python 经 ctypes 复用同一份内核，保证三种前端行为�
 |---|---|---|---|
 | **L1** | AArch64 解释内核 + semihosting | 单元/差分/对拍全绿 | ✅ 完成 |
 | **L2** | 设备模型：MMIO、PL011 UART、SP804 定时器、GICv2、异常入口/EL 切换 | 裸机程序经 UART 输出；定时器→GIC→IRQ 向量→IAR/EOIR→ERET 全链路差分通过 | ✅ 完成 |
-| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🚩 r13 版本横幅达成；r14 闭环 KPTI 卡点——`create_kpti_ng_temp_pgd+0x13c` err=3 根因=DTB 声明 256MB RAM 超出后备内存 memsz(1GB+64MB)，DRAM 顶部 192MB 无 backing，内核顶部分配页表页首访即宿主 OOB；修复=mkdtb 默认 64MB 与后备内存对齐 + `boot_setup` 增加 DTB RAM 越界防护（`armemu_dtb_ram_range`）+ 双向单测；内核推进到 NUMA 初始化阶段，见 docs/HANDOFF.md 第 5 节 r14 |
+| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🚩 r13 版本横幅达成；r14 闭环 KPTI 卡点（DTB RAM 超出后备内存）；r15 闭环 vmemmap_populate brk #0x800——根因=位域插入别名（UBFIZ/SBFIZ/BFI，imms<immr）未实现，内核 sparse 的 `memory_present` 把 section 8 标记写进 section 0 槽位，`__populate_section_memmap(pfn=0)` 起址越过 VMEMMAP_START 触发 mmu.c:1215 WARN_ON；修复+双向单测+`tools/diag_vmemmap.c` 探针；内核推进到 zone/percpu 阶段（新停点 `__cpuinfo_store_cpu`），见 docs/HANDOFF.md 第 5 节 r15 |
 | **L4** | Android 用户空间（AOSP/GSI arm64）跑在自研机器上 | 出现 launcher、可 adb 安装 APK | ⬜ |
 | **L5** | root（Magisk）+ Frida-server + 指纹/反检测加固 | `frida-ps -U` 正常；hook 数据与真机一致；常规检测难以区分 | ⬜ |
 

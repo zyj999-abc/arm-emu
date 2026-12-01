@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r14：KPTI 卡点闭环，推进到 vmemmap_populate）
+> 最近更新：2026-12-02（B 账号 r15：UBFIZ/SBFIZ/BFI 插入别名闭环，推进到 percpu/__cpuinfo_store_cpu）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r15）· **🖥️ vmemmap_populate brk #0x800 闭环：根因=位域插入别名（UBFIZ/SBFIZ/BFI）未实现，内核 sparse 标错 section；内核推进到 percpu/__cpuinfo_store_cpu**。
+  ① 观测手段：新增 `tools/diag_vmemmap.c`（可复用探针，编译法同 diag_fault）——盯 `vmemmap_populate` 守卫链（Image 偏移 0xcd14d8 起的 MOVN 常量/CCMP/B.LS）、`__populate_section_memmap` 的 pfn→start 算链（sub/add-lsl6）、`sparse_init` 内联 `memblocks_present`/`memory_present` 标记循环、memblock.memory 区域与 `mem_section` 根指针/`section_mem_map` 状态（线性映射 VA→PA 需用 PAGE_OFFSET=0xffff000000000000 公式，与内核镜像段的 0xffff800008000000 公式不同，两段判据见探针源码）。
+  ② 诊断链（全程实测）：addr2line 判定 brk 落点=mmu.c:1215 `WARN_ON((start<VMEMMAP_START)||(end>VMEMMAP_END))`（arm64 的 WARN 同为 `brk #0x800`）。探针实证：调用者=`__populate_section_memmap(pfn=0, nr_pages=0x8000)`，start=VMEMMAP_START-16MB 越界；memblock 区域本身正确（[0x40000000,0x44000000)=section 8），但 `mem_section[0].section_mem_map=5`（present|online）而 section 8=0——标记循环的 `lsr x24,x19,#0xf` 与 pfn 范围（0x40000..0x44000）均正确，`__nr_to_section(8)` 却返回 root+0（应为 root+8*32）。根因=`ubfiz x1,x1,#5,#7`（=UBFM #59,#6，imms<immr 插入别名）落入 extract 分支，`imms-imr+1` 无符号下溢恒 0，位域插入失效。
+  ③ 修复：`core/arm64.c` 位域组新增插入别名分支（UBFIZ 零扩展 / SBFIZ 符号扩展 / BFI 保留域外 dst 位）；`tests/test_core.c` 双向单测 4 例（clang 实测编码 0xD37B1821/0x937E0C62/0xB3781C41：插入正向、域外高位清零、符号扩展、BFI 域外保留），修前全红、修后全绿。教训：位域类指令必须覆盖 extract/insert/shift 三种别名形态，仅测 UBFX 会漏掉 BFIZ。
+  ④ 实测（boot-r15.log）：CLI boot 越过 `vmemmap_populate`，串口新增 Zone ranges / Early memory node ranges / Initmem setup node 0 / cma / percpu 等输出（内存管理初始化全面推进）。make check 全绿（单元 failures=0 / 差分 / 编码 / fdt_check / memguard 7/7）。
+  ⑤ **新卡点（下轮起点）**：pc=0xffff800008021c5c = `__cpuinfo_store_cpu`/`read_cpuid_effective_cachetype`（arch/arm64/kernel/cpuinfo.c:419，cache.h:105），err=1。现场：percpu 打印后读 CPU cache type（CSSELR/CTR_EL0 或 MIDR 组）路径触发内核 BUG/WARN 陷阱。下轮：① addr2line 反汇编该处核对具体 brk 是 BUG 还是 WARN（注意 WARN 非致命，长期看模拟器应实现 Image 内嵌 `__bug_table` 解析，按 flags 区分 WARN（打印继续）/BUG（停机））；② 用 diag 探针盯该处读的系统寄存器返回值（CTR_EL0/CLIDR_EL1 等，疑某寄存器未实现返回 0 或语义缺）；③ 按「探针盯现场→语义缺口→双向单测」闭环。
+  证据：build/boot-r15.log、tools/diag_vmemmap.c、tests/test_core.c（b1..b4 用例）、commit `417afdf`。
 - 2026-12-02 · B 账号（r14）· **🖥️ KPTI 卡点闭环：根因=DTB 声明 RAM 超出模拟器后备内存（memsz），内核推进到 vmemmap_populate（NUMA 之后）**。
   ① 观测手段：新增 `tools/diag_kpti.c`（可复用探针，编译法同 diag_fault）——在 Image 偏移 0x3ac0c（`__create_pgd_mapping_locked+0x13c`，`ldr x25,[x6]` 经 fixmap 窗口读下一级表项）处抓 x6、sctlr/ttbr、手动逐级遍历 + 末段 32 条 PC 环形缓冲。反汇编实证：故障指令确为 0x3ac0c 的 `ldr x25,[x6]`（x6=0xfffffbfffda33ff8，KPTI 临时 pgd 的 fixmap 窗口地址，与 r5 判断一致）。
   ② 诊断链（全程实测）：PC 环形缓冲显示内核在 0x3abcc–0x3ac0c 循环中**多轮成功通过该 ldr 后，最终一轮以 x6=…da33000 故障，fault_addr=0x4ffff000**——恰为 DTB 声明 RAM 顶页（0x40000000+256MB-4K）。手动页表遍历正常（fixmap L3 表项可读），排除页表语义缺陷。决定性试验：探针 memsz 从 0x44000000 扩到 0x60000000 后**直接越过 0x3ac0c** → 根因=`emu64_new(0x44000000)`（CLI 与全部 diag 工具同此值）只覆盖 PA 0..0x44000000，而 mkdtb 默认声明 256MB RAM（0x40000000..0x50000000），**DRAM 顶部 176MB 无 backing**，内核 memblock 顶部分配的页表页首次被 fixmap 映射读取即宿主 OOB（err=3）。r13 之所以能到横幅：早期阶段尚未访问顶部页，KPTI 临时 pgd 建表是第一个命中者。
