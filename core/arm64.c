@@ -34,6 +34,9 @@ emu64 *emu64_new(size_t mem_size) {
     if (!e->mem) { free(e); return NULL; }
     e->el = 1;
     e->sp[1] = mem_size; /* 栈顶放内存末尾 */
+    /* 内核 early 定时器初始化读 CNTFRQ（原为 0 会导致延迟算链异常）；
+     * 取 1GHz：与「1 tick = 1 条指令」的计数推进一一对应（ns↔tick 等价） */
+    e->cntfrq_el0 = 1000000000ull;
 
     /* 注册系统寄存器：编码为 clang(--target=aarch64-linux-gnu) 实测基准值。
      * mrs/msr 模式的低 5 位由 Rt 占用；比较时统一清掉后再匹配。 */
@@ -1105,6 +1108,9 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
         if (e->halted) return 0;              /* semihosting SYS_EXIT 停机 */
         if (step(e) != 0) return -1;
         e->cycles++;
+        /* 架构计数器随执行推进：内核 __delay/udelay 空转轮询 cntvct_el0，
+         * 计数值恒 0 会使延迟循环永不退出（r12 卡点实测） */
+        e->cntvct_el0 = e->cntpct_el0 = e->cycles;
         if (e->step_hook) e->step_hook(e->step_hook_user);
         /* 中断采样：pending 且未被 DAIF 屏蔽则进入 EL1 IRQ 向量 */
         if (e->fiq_pending && !((e->daif & 0xF) & 0x1)) {

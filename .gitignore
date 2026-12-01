@@ -4,3 +4,4 @@ __pycache__/
 *.bin
 *.so
 *.dtb
+tools/kernel-db/
