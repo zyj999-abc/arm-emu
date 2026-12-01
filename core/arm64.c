@@ -50,7 +50,7 @@ emu64 *emu64_new(size_t mem_size) {
     REG("cntfrq_el0",  0xD53BE000u, 0xD51BE000u, &e->cntfrq_el0);
     REG("cntpct_el0",  0xD53BE020u, 0,            &e->cntpct_el0);
     REG("cntvct_el0",  0xD53BE040u, 0,            &e->cntvct_el0);
-    REG("sp_el0",      0xD5384100u, 0xD5184000u, &e->sp_el0);
+    REG("sp_el0",      0xD5384100u, 0xD5184100u, &e->sp_el0);
     REG("elr_el1",     0xD5384020u, 0xD5184020u, &e->elr_el[1]);
     REG("spsr_el1",    0xD5384000u, 0,            &e->spsr_el[1]);
     REG("elr_el2",     0xD53C4020u, 0xD51C4020u, &e->elr_el[2]);
@@ -85,6 +85,13 @@ emu64 *emu64_new(size_t mem_size) {
     REG("amuserenr_el0",   0xD53BD260u, 0xD51BD260u, &e->amuserenr_el0);
     REG("tpidr_el2",       0xD53CD040u, 0xD51CD040u, &e->tpidr_el2);
     REG("disr_el1",        0xD538C120u, 0xD518C120u, &e->disr_el1);
+    /* __primary_switched / CPU 恢复路径（编码取自 build/Image 反汇编实测） */
+    REG("tpidr_el1",       0xD538D080u, 0xD518D080u, &e->tpidr_el1);
+    REG("tpidr_el0",       0xD53BD040u, 0xD51BD040u, &e->tpidr_el0);
+    REG("tpidrro_el0",     0xD53BD060u, 0,           &e->tpidrro_el0);
+    REG("contextidr_el1",  0xD538D100u, 0xD518D100u, &e->contextidr_el1);
+    REG("osdlr_el1",       0xD5381C20u, 0xD5181C20u, &e->osdlr_el1);
+    REG("oslar_el1",       0, 0xD5181C00u,           &e->oslar_el1);
     REG("apiakeylo_el1",   0, 0xD5182100u, &e->apiakeylo_el1);
     REG("apiakeyhi_el1",   0, 0xD5182120u, &e->apiakeyhi_el1);
     REG("dczid_el0",       0xD53B00E0u, 0, &e->dczid_el0);
@@ -133,13 +140,18 @@ void emu64_on_output(emu64 *e, armemu_output_fn cb, void *user) { e->out_cb = cb
 
 /* ---------- 内存访问（先 MMIO 后平坦 RAM） ---------- */
 /* L3.2 恒等映射直通：内核启动路径会以高地址 VA（0xFFFF8000_08xx_xxxx）访问内存，
- * 此时 MMU 页表仅内核可见；顺序解释器按 PA = VA & 0x7FFFFFFF 直通（PLAN L3.2 第 3 条）。 */
-static uint64_t mmu_boot_translate(uint64_t addr) {
+ * 此时 MMU 页表仅内核可见。内核链接 VA 基址为 0xFFFF8000_0800_0000，Image 装载在
+ * PA=text_offset（平坦模型为 0），故 PA = VA - 0xFFFF8000_0800_0000。
+ * 注意不能写成 VA & 0x7FFFFFFF：那会保留 VA 低 32 位里的 0x08000000 位，
+ * 使所有内核 VA 访存偏高 128MB（曾致 head.S 的 RELA 重定位写入全部丢失）。 */
+static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
+    if (addr >= 0xFFFF800008000000ull && addr < 0xFFFF800008000000ull + e->memsz)
+        return addr - 0xFFFF800008000000ull;
     if (addr >= 0xFFFF800000000000ull) addr &= 0x7FFFFFFFull;
     return addr;
 }
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
-    addr = mmu_boot_translate(addr);
+    addr = mmu_boot_translate(e, addr);
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -147,14 +159,14 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
             return r->rd(addr - r->start, bytes, out, r->user) ? -1 : 0;
         }
     }
-    if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; return -1; }
+    if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
     uint64_t v = 0;
     for (int i = 0; i < bytes; i++) v |= (uint64_t)e->mem[addr + i] << (8 * i);
     *out = v;
     return 0;
 }
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
-    addr = mmu_boot_translate(addr);
+    addr = mmu_boot_translate(e, addr);
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -162,7 +174,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
             return r->wr(addr - r->start, bytes, val, r->user) ? -1 : 0;
         }
     }
-    if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; return -1; }
+    if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
     for (int i = 0; i < bytes; i++) e->mem[addr + i] = (uint8_t)(val >> (8 * i));
     return 0;
 }
@@ -257,14 +269,15 @@ static void semihost(emu64 *e) {
 
 /* ---------- 单步执行 ---------- */
 static int step(emu64 *e) {
-    if (e->pc + 4 > e->memsz) {
+    uint64_t pa = mmu_boot_translate(e, e->pc);
+    if (pa + 4 > e->memsz) {
         e->last_err = ARMEMU_ERR_FETCH_FAULT;
         return -1;
     }
     uint32_t insn;
     {
         uint64_t v = 0;
-        for (int i = 0; i < 4; i++) v |= (uint64_t)e->mem[e->pc + i] << (8 * i);
+        for (int i = 0; i < 4; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
         insn = (uint32_t)v;
     }
     uint64_t next = e->pc + 4;
@@ -449,7 +462,8 @@ static int step(emu64 *e) {
         int sh = (insn >> 23) & 1;
         uint32_t imm = fld(insn, 21, 10) << (sh ? 12 : 0);
         uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
-        uint64_t a = rd_r(e, rn);
+        /* ADD/SUB 立即数：Rn/Rd=31 为 SP（非零寄存器，AArch64 规范） */
+        uint64_t a = base_r(e, rn);
         uint64_t res; int carry = 0, ovf = 0;
         if (op == 0) {
             res = a + imm;
@@ -461,8 +475,10 @@ static int step(emu64 *e) {
             ovf = ((((a ^ imm) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
         }
         res &= mask;
+        /* ADD/SUB 立即数：Rn=31 为 SP；Rd=31 在 S=0 时为 SP、S=1（ADDS/SUBS/CMP）时为 XZR */
         if (s) set_flags(e, res, carry, ovf, is64);
-        rd_w(e, rd, res);
+        if (s) rd_w(e, rd, res);
+        else   base_w(e, rd, res);
         e->pc = next; return 0;
     }
 
@@ -741,13 +757,31 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- 独占加载/存储：LDXR/LDAXR/STXR/STLXR（单核：独占视为立即成功） --- */
+    if (((insn >> 24) & 0x3F) == 0x08) {
+        uint32_t size = (insn >> 30) & 3;
+        uint32_t L = (insn >> 22) & 1;
+        uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
+        int bytes = 1 << size;
+        uint64_t addr = base_r(e, rn);
+        if (L) {
+            uint64_t v = 0;
+            if (mem_read(e, addr, bytes, &v) != 0) return -1;
+            rd_w(e, rt, v);
+        } else {
+            uint32_t rm = fld(insn, 20, 16);
+            if (mem_write(e, addr, bytes, rd_r(e, rt)) != 0) return -1;
+            rd_w(e, rm, 0); /* STXR 状态：0=独占成功 */
+        }
+        e->pc = next; return 0;
+    }
+
     /* --- LDR / STR（无符号立即数偏移） --- */
     if (((insn >> 24) & 0x3F) == 0x39) {
         uint32_t size = (insn >> 30) & 3;
         uint32_t opc = (insn >> 22) & 3;
-        if (size == 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; } /* 16 位半字暂不支持 */
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
-        int bytes = (size == 0) ? 1 : (size == 2) ? 4 : 8;
+        int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         uint64_t addr = base_r(e, rn) + (fld(insn, 21, 10) * (uint32_t)bytes);
         if (opc == 1) { /* LDR */
             uint64_t v = 0;
@@ -755,33 +789,38 @@ static int step(emu64 *e) {
             if (size == 2) v &= 0xFFFFFFFFu;   /* 字加载零扩展 */
             rd_w(e, rt, v);
         } else if (opc == 0) { /* STR */
-            if (mem_write(e, addr, bytes, rd_r(e, rt)) != 0) return -1;
+            uint64_t v = rd_r(e, rt);
+            if (bytes < 8) v &= (1ull << (8 * bytes)) - 1;
+            if (mem_write(e, addr, bytes, v) != 0) return -1;
+        } else if (opc == 2 && size == 3) {
+            /* PRFM：预取提示，无缓存模型，当作空操作（编码 size=11 opc=10） */
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
         e->pc = next; return 0;
     }
 
-    /* --- LDR / STR（寄存器偏移：[Xn, Xm{, LSL #S}]，clang 实测 str x12,[x0,x10,lsl#3]=0xF82A780C） --- */
-    if ((insn & 0xFFE00C00u) == 0xF8200800u ||
-        (insn & 0xFFE00C00u) == 0xB8200800u) {
+    /* --- LDR / STR（寄存器偏移：[Xn, Xm{, LSL #S}]，clang 实测 str x12,[x0,x10,lsl#3]=0xF82A780C、
+     *     ldr x5,[x5,x6,lsl#3]=0xF86678A5、ldrb w0,[x19,x0]=0x38606A60） --- */
+    if ((insn & 0x39200C00u) == 0x38200800u) { /* size/opc 可变，下方分派 */
         uint32_t size = (insn >> 30) & 3;
         uint32_t opc = (insn >> 22) & 3;
         uint32_t rm = fld(insn, 20, 16);
         uint32_t option = (insn >> 13) & 7, sbit = (insn >> 12) & 1;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
-        if (size == 1 || opc > 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-        int bytes = (size == 0) ? 1 : (size == 2) ? 4 : 8;
+        if (opc > 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
+        int shamt = (size == 3) ? 3 : (size == 2) ? 2 : (size == 1) ? 1 : 0;
         uint64_t off = rd_r(e, rm) & mask;
         if (option == 3) {                       /* LSL */
-            if (sbit) off <<= (size == 3) ? 3 : (size == 2 ? 2 : 0);
+            if (sbit) off <<= shamt;
         } else if (option == 2 || option == 6) { /* UXTW / SXTW（32 位宽度） */
             off = (uint32_t)off;
             if (option == 6 && (off & 0x80000000u)) off |= ~0ull << 32; /* 符号扩展 */
-            if (sbit) off <<= (size == 3) ? 3 : (size == 2 ? 2 : 0);
+            if (sbit) off <<= shamt;
         } else if (option == 7) {                /* SXTX */
             if (off >> 63) off |= ~0ull; /* 64 位已符号，无操作 */
-            if (sbit) off <<= (size == 3) ? 3 : (size == 2 ? 2 : 0);
+            if (sbit) off <<= shamt;
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
@@ -805,11 +844,11 @@ static int step(emu64 *e) {
         uint32_t opc = (insn >> 22) & 3;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
         int64_t imm9 = sext(fld(insn, 20, 12), 9);
-        uint32_t mode = (insn >> 10) & 3;    /* 00=post 01=unscaled 11=pre */
+        uint32_t mode = (insn >> 10) & 3;    /* 00=unscaled(LDUR/STUR) 01=post 11=pre */
         if (size == 1 || mode == 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int bytes = (size == 0) ? 1 : (size == 2) ? 4 : 8;
         uint64_t addr = base_r(e, rn);
-        if (mode == 3) addr += imm9;         /* pre-index：先加基址 */
+        if (mode == 3 || mode == 0) addr += imm9; /* pre-index 与 unscaled：基址+偏移 */
         uint64_t v = 0;
         int ok = 1;
         if (opc == 1) {
@@ -824,7 +863,7 @@ static int step(emu64 *e) {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
         if (!ok) return -1;
-        if (mode == 0) base_w(e, rn, base_r(e, rn) + imm9); /* post-index：写回旧基址+偏移 */
+        if (mode == 1) base_w(e, rn, base_r(e, rn) + imm9); /* post-index：写回旧基址+偏移 */
         else if (mode == 3) base_w(e, rn, addr);
         e->pc = next; return 0;
     }

@@ -29,6 +29,7 @@ struct emu64 {
     uint8_t *mem;
     size_t   memsz;
     int      last_err;
+    uint64_t fault_addr;         /* 最近一次访存/取指越界的地址（诊断用） */
     int       halted;              /* semihosting SYS_EXIT 置位（与 pc==0 解耦） */
     uint64_t cycles;             /* 已执行步数（设备计时基准） */
 
@@ -60,6 +61,8 @@ struct emu64 {
     uint64_t cpacr_el1, mdscr_el1, pmuserenr_el0, amuserenr_el0, tpidr_el2;
     uint64_t disr_el1, apiakeylo_el1, apiakeyhi_el1;
     uint64_t dczid_el0;
+    uint64_t tpidr_el1, tpidr_el0, tpidrro_el0, contextidr_el1;
+    uint64_t osdlr_el1, oslar_el1;
 
     struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
     int nregions;
