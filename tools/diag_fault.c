@@ -76,6 +76,62 @@ static void hook(void *user) {
                 (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)sp);
     }
+    /* VA→PA pc 滑移首点检测：VA 形式执行流一旦滑入 PA 形式即倾倒前序 */
+    {
+        static uint64_t prev_pc;
+        static int slid;
+        if (!slid && prev_pc >= 0xffff800008000000ull && prev_pc < 0xffffc00000000000ull
+            && e->pc >= 0x40000000ull && e->pc < 0x50000000ull) {
+            slid = 1;
+            fprintf(stderr, "[slide] VA->PA pc=%llx (prev pc=%llx lr=%llx)\n",
+                    (unsigned long long)e->pc, (unsigned long long)prev_pc,
+                    (unsigned long long)emu64_reg(e, 30));
+        }
+        prev_pc = e->pc;
+    }
+    /* clock_was_set per-cpu 指针观测：tpidr_el1 是否污染 x1/x0 */
+    if (e->pc == 0xffff800008163ce4ull || e->pc == 0xffff800008163cf0ull)
+        fprintf(stderr, "[cws] pc=%llx x1(percpu base)=%llx x0=%llx tpidr=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 1),
+                (unsigned long long)emu64_reg(e, 0),
+                (unsigned long long)emu64_reg(e, 4));
+    /* strlen 入口观测：抓毒值 x0 的直接调用者 */
+    if (e->pc == 0xffff800008c8e9b0ull || e->pc == 0x40c8e9b0ull) {
+        static int n_call;
+        uint64_t x0 = emu64_reg(e, 0);
+        if ((x0 >> 40) == 0xfdfdfdull || (x0 >> 32) == 0xfdfdfdull || (x0 & 0xFFFF000000000000ull) == 0) {
+            if (n_call++ < 5)
+                fprintf(stderr, "[strlen-call] x0=%llx lr=%llx pc=%llx\n",
+                        (unsigned long long)x0, (unsigned long long)emu64_reg(e, 30),
+                        (unsigned long long)e->pc);
+        }
+    }
+    /* fdt_path_offset 入口观测：hctosys 阶段为何进入 FDT 解析 */
+    if (e->pc == 0xffff8000096684a0ull || e->pc == 0x416684a0ull) {
+        static int n_fdt;
+        if (n_fdt++ < 3)
+            fprintf(stderr, "[fdt-po] fdt=%llx path=%llx lr=%llx\n",
+                    (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
+                    (unsigned long long)emu64_reg(e, 30));
+    }
+    /* strlen 毒值指针现场：倾倒 x0/调用者并沿 fp 链回溯（PA/VA 双形式） */
+    if (e->pc == 0xffff800008c8ead4ull || e->pc == 0x40c8ead4ull) {
+        uint64_t fp = emu64_reg(e, 29);
+        fprintf(stderr, "[strlen-bad] x0=%llx lr=%llx sctlrM=%d ttbr1=%llx ttbr0=%llx\n",
+                (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 30),
+                (int)(e->sctlr_el1 & 1), (unsigned long long)e->ttbr1_el1,
+                (unsigned long long)e->ttbr0_el1);
+        for (int k = 0; k < 8 && fp; k++) {
+            uint64_t pa = fp - 0xffff800008000000ull + 0x40000000ull;
+            uint64_t nfp = 0, lr = 0;
+            if (pa + 16 > e->memsz) break;
+            for (int i = 0; i < 8; i++) nfp |= (uint64_t)e->mem[pa + i] << (8 * i);
+            for (int i = 0; i < 8; i++) lr |= (uint64_t)e->mem[pa + 8 + i] << (8 * i);
+            fprintf(stderr, "[frame%d] fp=%llx lr=%llx\n", k,
+                    (unsigned long long)fp, (unsigned long long)lr);
+            fp = nfp;
+        }
+    }
     /* 核对运行中内核该 PC 处的真实指令字节（PA = VA-0xffff800008000000+0x40000000） */
     if (e->pc == 0xffff80000803ab48ull) {
         uint64_t pa = e->pc - 0xffff800008000000ull + 0x40000000ull;
