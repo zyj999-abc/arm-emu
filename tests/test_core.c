@@ -575,6 +575,56 @@ static void test_add_reg_wrap(void) {
           "add 扩展寄存器 sxth#2 负向（符号扩展）");
     emu64_free(e);
 
+    /* 立即数类 ADD/SUB（bits28:23=100010）中 bit21 是 imm12 数据位而非形式判别位：
+     * 内核 cmdline_contains_nokaslr 的 add x22,x22,#0x9fa（0x9127EAD6，imm12 bit9=1）
+     * 曾被误判为扩展寄存器形式算成 x22+(x7<<2)，strlen 收到 0xdfdf 毒值指针（r10 修复） */
+    prog jimm = {0};
+    e = mk();
+    emit(&jimm, movz(1, 22, 0x8000, 0));
+    emit(&jimm, movk(1, 22, 0x417d, 1));   /* x22 = 0x417d8000（PA 形式字符串页） */
+    emit(&jimm, 0x9127EAD6u);              /* add x22, x22, #0x9fa */
+    emit_exit(&jimm);
+    run_prog(e, &jimm, 1);
+    CHECK(emu64_reg(e, 22) == 0x417d89faull,
+          "add imm12 高位含 bit21（#0x9fa）不得误判为扩展寄存器");
+    emu64_free(e);
+
+    prog jimm2 = {0};
+    e = mk();
+    emit(&jimm2, movz(1, 22, 0x89fa, 0));
+    emit(&jimm2, movk(1, 22, 0x417d, 1));  /* x22 = 0x417d89fa */
+    emit(&jimm2, 0xD127EAD6u);             /* sub x22, x22, #0x9fa → 0x417d8000 */
+    emit_exit(&jimm2);
+    run_prog(e, &jimm2, 1);
+    CHECK(emu64_reg(e, 22) == 0x417d8000ull,
+          "sub imm12 高位含 bit21（#0x9fa）双向用例");
+    emu64_free(e);
+
+    /* UMULH/SMULH：内核 put_dec 大数除法（umulh x10,x9,x11 = 0x9BCB7D2A，vmlinux 实测）
+     * 曾因未实现而卡在 vsprintf 十进制打印（r10 修复） */
+    prog jmulh = {0};
+    e = mk();
+    emit(&jmulh, movz(1, 9, 2, 0));            /* x9 = 2 */
+    emit(&jmulh, movz(1, 11, 0x8000, 3));      /* x11 = 0x8000000000000000 */
+    emit(&jmulh, 0x9BCB7D2Au);                 /* umulh x10, x9, x11 → 1 */
+    emit_exit(&jmulh);
+    run_prog(e, &jmulh, 1);
+    CHECK(emu64_reg(e, 10) == 1ull, "umulh 高半积（put_dec 场景）");
+    emu64_free(e);
+
+    prog jsmulh = {0};
+    e = mk();
+    emit(&jsmulh, movz(1, 9, 0xffff, 0));      /* x9 = -1 */
+    emit(&jsmulh, movk(1, 9, 0xffff, 1));
+    emit(&jsmulh, movk(1, 9, 0xffff, 2));
+    emit(&jsmulh, movk(1, 9, 0xffff, 3));
+    emit(&jsmulh, movz(1, 11, 0x8000, 3));     /* x11 = 0x8000000000000000 */
+    emit(&jsmulh, 0x9B4B7D2Au);                /* smulh x10, x9, x11 → 0x8000…0 */
+    emit_exit(&jsmulh);
+    run_prog(e, &jsmulh, 1);
+    CHECK(emu64_reg(e, 10) == 0ull, "smulh 有符号高半积（-1×-2^63=2^63，高半为 0）");
+    emu64_free(e);
+
     prog js = {0};
     e = mk();
     emit(&js, movz(1, 5, 0x1000, 0));      /* x5 = 0x1000 */

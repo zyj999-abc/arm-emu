@@ -537,36 +537,16 @@ static int step(emu64 *e) {
         rd_w(e, rd, res);
         e->pc = next; return 0;
     }
-    if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数与扩展寄存器 */
+    if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数 */
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
         uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
         uint64_t a = base_r(e, rn);
         uint64_t res; int carry = 0, ovf = 0;
-        if ((insn >> 21) & 1) {
-            /* 扩展寄存器形式：add/sub Xd, Xn, Wm, <ext> #imm3（如 add x6,x5,w6,sxth #2） */
-            uint32_t option = (insn >> 13) & 7;
-            uint64_t b = rd_r(e, fld(insn, 20, 16));
-            switch (option) {
-                case 0: b &= 0xFFull; break;                                        /* UXTB */
-                case 1: b &= 0xFFFFull; break;                                      /* UXTH */
-                case 2: b &= 0xFFFFFFFFull; break;                                  /* UXTW */
-                case 4: b = (uint64_t)(int64_t)(int8_t)(b & 0xFFull); break;        /* SXTB */
-                case 5: b = (uint64_t)(int64_t)(int16_t)(b & 0xFFFFull); break;     /* SXTH */
-                case 6: b = (uint64_t)(int64_t)(int32_t)(b & 0xFFFFFFFFull); break; /* SXTW */
-                default: break;                                                     /* UXTX/SXTX */
-            }
-            b <<= (insn >> 10) & 7;
-            if (op == 0) {
-                res = a + b;
-                carry = (res < a) ? 1 : 0;
-                ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
-            } else {
-                res = a - b;
-                carry = (a >= b) ? 1 : 0;
-                ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
-            }
-        } else {
-            /* sh 是 bit22（bit23 属于固定模式 100010），置 1 时 imm12<<12（如 add x1,x0,#1,lsl#12） */
+        {
+            /* 立即数类（bits28:23=100010）中 bit21 只是 imm12 的数据位，不是形式判别位
+             * （此前误把 bit21=1 当扩展寄存器形式，add x22,x22,#0x9fa 被算成
+             *  x22+(x7<<2) 毒值——真正的扩展寄存器形式属于 0x0B 类，见上方分支）。
+             * sh 是 bit22（bit23 属于固定模式 100010），置 1 时 imm12<<12（如 add x1,x0,#1,lsl#12） */
             int sh = (insn >> 22) & 1;
             uint32_t imm = fld(insn, 21, 10) << (sh ? 12 : 0);
             if (op == 0) {
@@ -584,6 +564,24 @@ static int step(emu64 *e) {
         if (s) set_flags(e, res, carry, ovf, is64);
         if (s) rd_w(e, rd, res);
         else   base_w(e, rd, res);
+        e->pc = next; return 0;
+    }
+
+    /* --- MUL/SMULH/UMULH（3 源类，内核 put_dec 大数除法用 umulh，编码=vmlinux 实测 0x9BCB7D2A） --- */
+    if ((insn & 0xFFE0FC00u) == 0x9BC07C00u ||  /* UMULH（64 位） */
+        (insn & 0xFFE0FC00u) == 0x9B407C00u ||  /* SMULH（64 位有符号） */
+        (insn & 0x7FE0FC00u) == 0x1B007C00u) {  /* MUL（MADD Ra=XZR，sf 双态） */
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
+        uint64_t a = rd_r(e, rn), b = rd_r(e, rm), res;
+        if ((insn & 0xFFE0FC00u) == 0x9BC07C00u) {          /* UMULH */
+            res = (uint64_t)(((unsigned __int128)a * b) >> 64);
+        } else if ((insn & 0xFFE0FC00u) == 0x9B407C00u) {   /* SMULH */
+            res = (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64);
+        } else {                                            /* MUL：低半积 */
+            if (is64) res = a * b;
+            else      res = (uint32_t)(a * b);
+        }
+        rd_w(e, rd, res);
         e->pc = next; return 0;
     }
 
@@ -845,10 +843,19 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- MUL / DIV --- */
-    if (((insn >> 21) & 0xFF) == 0xD8 && fld(insn, 15, 10) == 0x1F) { /* MUL */
+    /* --- MUL / MADD / MSUB / DIV --- */
+    if (((insn >> 21) & 0xFF) == 0xD8) {
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
-        uint64_t res = rd_r(e, rn) * rd_r(e, rm);
+        uint32_t ra = fld(insn, 15, 10);
+        if (ra == 0x1F) { /* MUL */
+            uint64_t res = rd_r(e, rn) * rd_r(e, rm);
+            rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
+            e->pc = next; return 0;
+        }
+        /* MADD/MSUB：res = Ra ± Rn*Rm（MSUB 由 bit30=1 区分） */
+        uint64_t res = rd_r(e, ra);
+        if ((insn >> 30) & 1) res -= rd_r(e, rn) * rd_r(e, rm);
+        else                  res += rd_r(e, rn) * rd_r(e, rm);
         rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
         e->pc = next; return 0;
     }
@@ -859,6 +866,18 @@ static int step(emu64 *e) {
         uint64_t res;
         if ((insn >> 22) & 1) res = a * b; /* UMULL */
         else res = (uint64_t)((int64_t)(int32_t)a * (int64_t)(int32_t)b); /* SMULL */
+        rd_w(e, rd, res);
+        e->pc = next; return 0;
+    }
+    /* --- UMULH / SMULH（64 位乘积高半；bits23-21=110 区分于 UMULL/SMULL） --- */
+    if (((insn >> 24) & 0x7F) == 0x1B && ((insn >> 21) & 7) == 6) {
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
+        uint64_t a = rd_r(e, rn), b = rd_r(e, rm);
+        uint64_t res;
+        if ((insn >> 22) & 1) /* UMULH */
+            res = (uint64_t)(((unsigned __int128)a * b) >> 64);
+        else /* SMULH */
+            res = (uint64_t)(((signed __int128)(int64_t)a * (int64_t)b) >> 64);
         rd_w(e, rd, res);
         e->pc = next; return 0;
     }
