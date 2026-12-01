@@ -67,7 +67,7 @@ Go 经 cgo、Python 经 ctypes 复用同一份内核，保证三种前端行为�
 |---|---|---|---|
 | **L1** | AArch64 解释内核 + semihosting | 单元/差分/对拍全绿 | ✅ 完成 |
 | **L2** | 设备模型：MMIO、PL011 UART、SP804 定时器、GICv2、异常入口/EL 切换 | 裸机程序经 UART 输出；定时器→GIC→IRQ 向量→IAR/EOIR→ERET 全链路差分通过 | ✅ 完成 |
-| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🔶 L3.2-B 推进中：boot 跟随 code1 进入 stext，补齐 ~20 条指令批次与 SP 基址/恒映射直通后，解压内核已执行（~2.1 亿条指令）；当前卡在 stub 拷贝循环 0xCF045C，版本横幅未达（见 docs/HANDOFF.md 第 5 节） |
+| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🔶 L3.2-B 攻坚中：**stub 空转卡点已消灭**（imm9 寻址模式映射写反/ADD-SUB 立即数 SP 语义/恒映射偏 128MB 三处真实缺陷，见 git 6561811）；内核已越过 RELA 重定位与 `__primary_switched`，推进至 `start_kernel` 内存初始化区，版本横幅未达（新卡点见 docs/HANDOFF.md 第 5 节） |
 | **L4** | Android 用户空间（AOSP/GSI arm64）跑在自研机器上 | 出现 launcher、可 adb 安装 APK | ⬜ |
 | **L5** | root（Magisk）+ Frida-server + 指纹/反检测加固 | `frida-ps -U` 正常；hook 数据与真机一致；常规检测难以区分 | ⬜ |
 
