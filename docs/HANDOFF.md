@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-01（B 账号 AAAandshjaj 接棒前基线）
+> 最近更新：2026-12-02（B 账号 r13：版本横幅达成，mkdtb 对齐根因闭环）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r13）· **🖥️ 版本横幅达成！memblock_phys_alloc 返回 0 根因闭环（mkdtb.py 违反 FDT 对齐规范）+ earlycon 输出通路验证打通，串口输出 `Linux version 6.1.0-50-arm64`**。
+  ① 观测手段：新增 `tools/diag_memblock.c`（可复用探针，编译法同 diag_fault）——在 `early_pgtable_alloc` 返回点（0x1669a48）、`early_init_dt_scan_memory`/`early_init_dt_add_memory_arch`/`memblock_add` 入口、`fdt_next_node`/`fdt_next_tag`/`fdt_offset_ptr` 关键返回点埋桩，配 System.map 符号 + Image 反汇编（capstone）逐层收敛。dump memblock 结构（memblock @VA 0xffff800009d8cc18，布局 bottom_up@0/current_limit@8/memory@16/reserved@56，memblock_type 40B，region 24B）。
+  ② 诊断链（全程实测）：memblock.memory cnt=1 但 region[0]=0/0 → DTB 解析层无调用 → `early_init_dt_scan_memory` 仅以 node=0 进入一次且未查 device_type → `fdt_first_subnode(fdt,0)` 返回 -1 → `fdt_next_tag(fdt,0)` 返回 FDT_END(9) → `fdt_offset_ptr` 成功但 `ldr w3` 得 0x00000003（struct+8 处应为 BEGIN_NODE）→ **根因：mkdtb.py 写 FDT_BEGIN_NODE 后节点名不补齐 4 字节对齐（根节点名 `\0` 仅 1 字节），第一个 PROP token 落在非对齐偏移 61，内核 fdt_next_tag 按对齐推进到 struct+8 读到 len 字段中间字节，与任何 token 失配 → 遍历在根节点即终止 → memory/chosen 全部未注册**。内存内容与页表翻译（mmu_walk 掩码 bits47:0）均实测无误，排除了此前怀疑的 memblock_add/64 位加法/符号扩展等语义缺口。
+  ③ 修复：`tools/mkdtb.py` 新增 `node_open()`——节点名补齐 4 字节对齐（FDT 规范要求）；`prop()` 属性值同样补齐（bootargs 47 字节等曾致 chosen 内部错位）。双向单测：新增 `tools/fdt_check.py`（正向：mkdtb 产物全 token 对齐可遍历且 memory 节点存在；反向：构造未对齐 DTB 必须被拒绝），已接入 `make check`（Makefile check 目标加 `python3 tools/fdt_check.py`）。
+  ④ 实测（boot-r13.log）：memblock_add(0x40000000,0x10000000) ✓ → early_pgtable_alloc 返回 0x4ffff000 ✓ → panic 消失 → earlycon pl11 注册成功、经 UART_DR(0x09000000)→out_cb 输出通路实测打通（r12 遗留疑点：输出盲是因为 chosen/bootargs 从未被解析，earlycon 根本没注册），串口输出 Booting Linux / **Linux version 6.1.0-50-arm64** / Machine model: armemu,virt / efi: UEFI not found.。make check 全绿（单元 failures=0 / 差分 9/9 / 编码 53/53 / fdt_check 双向 PASS）。
+  ⑤ **新卡点（下轮起点）**：pc=0xffff80000803ac0c = `create_kpti_ng_temp_pgd+0x13c`，err=3 数据访存故障（kpti 内核页表隔离建临时 pgd 阶段，run 400M 条耗尽 rc=-1）。下轮：反汇编该处（Image 偏移 0x3ac0c）核对访存指令与页表遍历，疑与 KPTI fixmap/临时 pgd 的映射窗口有关；继续按「探针盯现场 → 语义缺口 → 双向单测」闭环。另：CLI `boot` 必须显式 `--dtb build/board.dtb`（无默认值）。
+  证据：build/boot-r13.log、build/diag-r13（diag_memblock 输出）、tools/diag_memblock.c、tools/fdt_check.py。
 - 2026-12-02 · B 账号（r12）· **三个根因闭环：UMADDL 匹配门死代码、LDRSB/LDRSH/LDRSW 符号扩展加载组缺失、架构计数器恒 0；内核推进到 paging_init 阶段（panic），距横幅只差 memblock 分配一环**。
   ① 收尾 r11 遗留（commit `93e2124`）：REV32/REV16 lane 语义、CCMN 组掩码（bit30 错锁）、CSINV/CSNEG opc 分派、ADDS 32 位进位、mkdtb FDT 头字段/nameoff 串表；make check 全绿。
   ② UMADDL 门纠偏（commit `8507772`）：SMADDL bits23-21=001、UMADDL=101，旧门 `(insn>>21)&7==1` 只匹配 SMADDL，UMADDL 漏匹配；改为 bits22-21=01 公共门 + bit23=U。补双向单测（正/负积、32 位溢出 64 位、与 smaddl 同输入异语义）。

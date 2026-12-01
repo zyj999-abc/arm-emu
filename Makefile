@@ -34,7 +34,8 @@ diff: $(LIB)
 enc:
 	python3 tools/enc_conformance.py
 
-check: test diff enc
+check: test diff enc dtb
+	python3 tools/fdt_check.py
 
 # ---- L3.1 引导协议层验收 ----
 DTB      := build/board.dtb

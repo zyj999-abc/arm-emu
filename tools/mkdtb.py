@@ -20,9 +20,21 @@ def str_off(s: str) -> int:
         _strings_buf.extend(s.encode() + b"\0")
     return strings_off[s]
 
+def pad4(buf: bytes) -> bytes:
+    return buf + b"\0" * ((4 - len(buf) % 4) % 4)
+
+def node_open(name: bytes) -> bytes:
+    """FDT_BEGIN_NODE + 节点名，名字按规范补齐到 4 字节对齐。
+
+    曾因根节点名 "\\0" 只写 1 字节且不补齐，导致后续 token 全部错位：
+    内核 fdt_next_tag 按对齐读 token 全部失配 → DTB 遍历在根节点即返回
+    FDT_END → memory 节点未注册 → memblock_phys_alloc 返回 0 → panic。"""
+    return u32(FDT_BEGIN_NODE) + name + b"\0" * ((4 - len(name) % 4) % 4)
+
 def prop(name: str, value: bytes) -> bytes:
-    # FDT_PROP: tok + val_len + nameoff（指向串表），名字不内联
-    return struct.pack(">II", FDT_PROP, len(value)) + u32(str_off(name)) + value
+    # FDT_PROP: tok + val_len + nameoff（指向串表），值按规范补齐到 4 字节对齐
+    return (struct.pack(">II", FDT_PROP, len(value)) + u32(str_off(name))
+            + value + b"\0" * ((4 - len(value) % 4) % 4))
 
 def pad4(buf: bytes) -> bytes:
     return buf + b"\0" * ((4 - len(buf) % 4) % 4)
@@ -35,34 +47,34 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st = b""
 
     # 根节点
-    st += u32(FDT_BEGIN_NODE) + b"\0"
+    st += node_open(b"\0")
     st += prop("compatible", b"armemu,virt\0")
     st += prop("#address-cells", u32(2))
     st += prop("#size-cells", u32(2))
     st += prop("interrupt-parent", u32(1))  # phandle 1 = /soc/intc
 
     # /memory@<base>（真机惯例：DRAM 从 0x40000000 起，内核装载基址依赖此约定）
-    st += u32(FDT_BEGIN_NODE) + ("memory@%x\0" % mem_base).encode()
+    st += node_open(("memory@%x\0" % mem_base).encode())
     st += prop("device_type", b"memory\0")
     st += prop("reg", u32(mem_base >> 32) + u32(mem_base & 0xFFFFFFFF)
                + u32(mem_size >> 32) + u32(mem_size & 0xFFFFFFFF))
     st += u32(FDT_END_NODE)
 
     # /chosen
-    st += u32(FDT_BEGIN_NODE) + b"chosen\0"
+    st += node_open(b"chosen\0")
     st += prop("bootargs", bootargs.encode() + b"\0")
     st += prop("stdout-path", b"uart0\0")
     st += u32(FDT_END_NODE)
 
     # /soc
-    st += u32(FDT_BEGIN_NODE) + b"soc\0"
+    st += node_open(b"soc\0")
     st += prop("compatible", b"simple-bus\0")
     st += prop("#address-cells", u32(1))
     st += prop("#size-cells", u32(1))
     st += prop("ranges", b"")
 
     # /soc/uart0（PL011）
-    st += u32(FDT_BEGIN_NODE) + b"uart0\0"
+    st += node_open(b"uart0\0")
     st += prop("compatible", b"arm,pl011\0arm,primecell\0")
     st += prop("reg", u32(0x09000000) + u32(0x1000))
     st += prop("interrupts", u32(0) + u32(1) + u32(4))  # GIC SPI 1 (IRQ 33), level-high
@@ -71,7 +83,7 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += u32(FDT_END_NODE)
 
     # /soc/timer（SP804）
-    st += u32(FDT_BEGIN_NODE) + b"timer@0a000000\0"
+    st += node_open(b"timer@0a000000\0")
     st += prop("compatible", b"arm,sp804\0arm,primecell\0")
     st += prop("reg", u32(0x0A000000) + u32(0x1000))
     st += prop("interrupts", u32(0) + u32(4) + u32(4))  # IRQ 36
@@ -79,7 +91,7 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += u32(FDT_END_NODE)
 
     # /soc/intc（GICv2）
-    st += u32(FDT_BEGIN_NODE) + b"intc@08000000\0"
+    st += node_open(b"intc@08000000\0")
     st += prop("compatible", b"arm,gic-400\0arm,cortex-a15-gic\0")
     st += prop("reg", u32(0x08000000) + u32(0x1000) + u32(0x08010000) + u32(0x100))
     st += prop("interrupt-controller", b"")
