@@ -94,6 +94,11 @@ static void hook(void *user) {
                 (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)emu64_reg(e, 0),
                 (unsigned long long)emu64_reg(e, 4));
+    /* __strstr 入口观测：kaslr_early 的 cmdline 指针演变 */
+    if (e->pc == 0xffff800009667134ull || e->pc == 0x41667134ull)
+        fprintf(stderr, "[strstr] x0(hay)=%llx x1(needle)=%llx lr=%llx\n",
+                (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
+                (unsigned long long)emu64_reg(e, 30));
     /* strlen 入口观测：抓毒值 x0 的直接调用者 */
     if (e->pc == 0xffff800008c8e9b0ull || e->pc == 0x40c8e9b0ull) {
         static int n_call;
@@ -103,6 +108,26 @@ static void hook(void *user) {
                 fprintf(stderr, "[strlen-call] x0=%llx lr=%llx pc=%llx\n",
                         (unsigned long long)x0, (unsigned long long)emu64_reg(e, 30),
                         (unsigned long long)e->pc);
+        }
+    }
+    /* kaslr_init/cmdline_contains_nokaslr 现场：x22 装载链（PA/VA 双形式） */
+    if (e->pc == 0x41667148ull || e->pc == 0x41667158ull ||
+        e->pc == 0xffff800009667148ull || e->pc == 0xffff800009667158ull)
+        fprintf(stderr, "[nokaslr] pc=%llx x22=%llx x0=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 22),
+                (unsigned long long)emu64_reg(e, 0));
+    /* adrp 执行后、add 执行前：单独判定 adrp 结果 */
+    if (e->pc == 0x41667144ull || e->pc == 0xffff800009667144ull)
+        fprintf(stderr, "[nokaslr-after-adrp] x22=%llx\n",
+                (unsigned long long)emu64_reg(e, 22));
+    /* nokaslr 字符串常量区内容核对（PA 0x417d89fa，应为 "nokaslr\0"） */
+    {
+        static int n_str;
+        if (n_str++ < 3) {
+            uint64_t pa = 0x417d89faull;
+            if (pa + 8 <= e->memsz)
+                fprintf(stderr, "[nokaslr-str] %.7s (b7=%02x b0=%02x)\n",
+                        (const char *)&e->mem[pa], e->mem[pa + 7], e->mem[pa]);
         }
     }
     /* fdt_path_offset 入口观测：hctosys 阶段为何进入 FDT 解析 */

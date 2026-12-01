@@ -67,7 +67,7 @@ Go 经 cgo、Python 经 ctypes 复用同一份内核，保证三种前端行为�
 |---|---|---|---|
 | **L1** | AArch64 解释内核 + semihosting | 单元/差分/对拍全绿 | ✅ 完成 |
 | **L2** | 设备模型：MMIO、PL011 UART、SP804 定时器、GICv2、异常入口/EL 切换 | 裸机程序经 UART 输出；定时器→GIC→IRQ 向量→IAR/EOIR→ERET 全链路差分通过 | ✅ 完成 |
-| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🔶 L3.2-B 攻坚中：BUG() 陷阱（CSEL taken）、vsprintf 跳表野跳转（ADD/SUB 扩展寄存器）均已根因闭环；当前卡点=strlen 收到垃圾指针 0xfdfdfdfe…（stub 段调用链），见 docs/HANDOFF.md 第 5 节 r9 |
+| **L3** | 引导真实 arm64 Linux 内核（Image + DTB，x0=DTB，EL2→EL1 降落） | 串口出现内核版本与 `Unpacking kernel...`/shell 提示 | 🔶 L3.2-B 攻坚中：BUG() 陷阱（CSEL taken）、vsprintf 跳表野跳转（ADD/SUB 扩展寄存器）、strlen 毒值指针（ADD/SUB 立即数类 bit21 纠偏）均已根因闭环，UMULH/SMULH/MUL 已补齐；当前卡点=put_dec_full8 `ldrh` 访存故障（疑 msub 产出被污染），见 docs/HANDOFF.md 第 5 节 r10 |
 | **L4** | Android 用户空间（AOSP/GSI arm64）跑在自研机器上 | 出现 launcher、可 adb 安装 APK | ⬜ |
 | **L5** | root（Magisk）+ Frida-server + 指纹/反检测加固 | `frida-ps -U` 正常；hook 数据与真机一致；常规检测难以区分 | ⬜ |
 
