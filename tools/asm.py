@@ -126,6 +126,31 @@ def encode(line):
         rn = _reg(m.group(1)); off = int(m.group(2), 0) if m.group(2) else 0
         base = 0x39400000 if op == "ldrb" else 0x39000000
         return base | (off << 10) | (rn << 5) | rt
+    if op in ("ldp", "stp"):
+        rt = _reg(toks[0])
+        rt2 = _reg(toks[1])
+        sf = 0 if toks[0].lower().startswith("w") else 1
+        m = re.search(r"\[\s*(x\d+|xzr)\s*(?:,\s*#(-?[0-9a-fA-FxX]+))?\s*\](?:\s*,\s*#(-?[0-9a-fA-FxX]+))?", rest)
+        if not m:
+            raise AsmError(f"访存语法: {rest}")
+        rn = _reg(m.group(1))
+        off = int(m.group(2), 0) if m.group(2) else 0
+        post = int(m.group(3), 0) if m.group(3) else None
+        imm7 = (post if post is not None else off) // (8 if sf else 4)
+        if op == "ldp":
+            word = ((0xA8 if (post is not None) else 0xA9) << 24) | (1 << 22)
+        else:
+            word = (0xA8 if (post is not None) else 0xA9) << 24
+        if sf:
+            word |= 1 << 31
+        else:
+            word &= ~(1 << 31)
+        if post is not None:
+            word |= 1 << 23  # post-index: mode=01
+        return word | ((imm7 & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt
+    if op in ("adr", "adrp"):
+        rd = _reg(toks[0])
+        return (op, rd, toks[1])
     if op == "svc":
         return 0xD4000001
     if op == "eret":
@@ -210,6 +235,22 @@ def assemble(text, base=0x1000):
                 if lab not in labels:
                     raise AsmError(f"line {ln}: 未定义标签 {lab}")
                 word = bits | (((labels[lab] - a) // 4) & 0x3FFFFFF)
+            elif tag in ("adr", "adrp"):
+                _, rd, lab = enc
+                if lab not in labels:
+                    raise AsmError(f"line {ln}: 未定义标签 {lab}")
+                if tag == "adr":
+                    delta = labels[lab] - a
+                    if not -(1 << 20) <= delta < (1 << 20):
+                        raise AsmError(f"line {ln}: adr 距离超界")
+                    imm = delta & 0x1FFFFF
+                    word = 0x10000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd
+                else:
+                    page = (labels[lab] >> 12) - (a >> 12)
+                    if not -(1 << 20) <= page < (1 << 20):
+                        raise AsmError(f"line {ln}: adrp 距离超界")
+                    imm = page & 0x1FFFFF
+                    word = 0x90000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd
             else:  # rel19：('rel19', bits, label) 或 ('rel19', bits, label, rt)
                 _, bits, lab = enc[0], enc[1], enc[2]
                 rt = enc[3] if len(enc) > 3 else 0

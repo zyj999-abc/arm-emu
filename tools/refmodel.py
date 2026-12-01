@@ -613,6 +613,52 @@ class RefModel:
             W(rd, res)
             self.pc = nxt
             return
+        if ((w >> 27) & 7) == 5 and not (w >> 26) & 1:
+            # LDP/STP 寄存器对：mode 01=post 10=offset 11=pre
+            sf = (w >> 31) & 1
+            L = (w >> 22) & 1
+            mode = (w >> 23) & 3
+            rn = _fld(w, 9, 5)
+            rt = w & 31
+            rt2 = _fld(w, 14, 10)
+            imm = _fld(w, 21, 15)
+            if imm & 0x40:
+                imm -= 0x80
+            nbytes = 8 if sf else 4
+            imm *= nbytes
+            addr = R(rn)
+            if mode == 3:      # pre-index
+                addr += imm
+                W(rn, addr)
+            elif mode == 1:    # post-index
+                W(rn, R(rn) + imm)
+            elif mode == 2:    # offset
+                addr += imm
+            else:
+                raise RefError("bad ldp/stp mode")
+            m = 0xFFFFFFFFFFFFFFFF if sf else 0xFFFFFFFF
+            if L:
+                W(rt, self._rd(addr, nbytes) & m)
+                W(rt2, self._rd(addr + nbytes, nbytes) & m)
+            else:
+                self._wr(addr, nbytes, R(rt) & m)
+                self._wr(addr + nbytes, nbytes, R(rt2) & m)
+            self.pc = nxt
+            return
+        if (w & 0x1F000000) == 0x10000000:
+            # ADR / ADRP
+            immlo = _fld(w, 30, 29)
+            immhi = _fld(w, 23, 5)
+            imm = (immhi << 2) | immlo
+            if imm & 0x100000:
+                imm -= 0x200000
+            rd = w & 31
+            if (w >> 31) & 1:
+                W(rd, (self.pc & ~0xFFF) + imm * 4096)
+            else:
+                W(rd, self.pc + imm)
+            self.pc = nxt
+            return
         if ((w >> 24) & 0x3F) == 0x39:
             size = (w >> 30) & 3
             opc = (w >> 22) & 3

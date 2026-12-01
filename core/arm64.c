@@ -14,6 +14,7 @@
 #include "arm64_internal.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ---------- 小工具 ---------- */
@@ -392,6 +393,52 @@ static int step(emu64 *e) {
         res &= mask;
         if (opc == 3) set_flags(e, res, 0, 0, is64);
         rd_w(e, rd, res);
+        e->pc = next; return 0;
+    }
+
+    /* --- LDP / STP（寄存器对：post/offset/pre-index） --- */
+    if (((insn >> 27) & 7) == 5 && !((insn >> 26) & 1)) {
+        int sf = (insn >> 31) & 1;
+        int L = (insn >> 22) & 1;
+        int mode = (insn >> 23) & 3;   /* 01=post 10=offset 11=pre */
+        uint32_t rn = fld(insn, 9, 5), rt = insn & 31, rt2 = fld(insn, 14, 10);
+        int sz = sf ? 8 : 4;
+        int64_t imm = sext(fld(insn, 21, 15), 7) * sz;
+        uint64_t addr = rd_r(e, rn);
+        if (mode == 3) {                       /* pre-index：先加基址 */
+            addr += imm;
+            rd_w(e, rn, addr);
+        } else if (mode == 1) {                /* post-index：旧基址访问 */
+            rd_w(e, rn, rd_r(e, rn) + imm);
+        } else if (mode == 2) {                /* offset：基址 + 偏移 */
+            addr += imm;
+        } else {                               /* 00 未定义 */
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        uint64_t m = sf ? ~0ull : 0xFFFFFFFFull;
+        if (L) {
+            uint64_t v1 = 0, v2 = 0;
+            if (mem_read(e, addr, sz, &v1) != 0) return -1;
+            if (mem_read(e, addr + sz, sz, &v2) != 0) return -1;
+            rd_w(e, rt, v1 & m);
+            rd_w(e, rt2, v2 & m);
+        } else {
+            if (mem_write(e, addr, sz, rd_r(e, rt) & m) != 0) return -1;
+            if (mem_write(e, addr + sz, sz, rd_r(e, rt2) & m) != 0) return -1;
+        }
+        e->pc = next; return 0;
+    }
+
+    /* --- ADR / ADRP（PC 相对页寻址） --- */
+    if ((insn & 0x1F000000u) == 0x10000000u) {
+        uint64_t immlo = fld(insn, 30, 29);
+        uint64_t immhi = fld(insn, 23, 5);
+        int64_t imm = sext((immhi << 2) | immlo, 21);
+        uint32_t rd = insn & 31;
+        if ((insn >> 31) & 1) /* ADRP */
+            rd_w(e, rd, ((e->pc & ~0xFFFULL) + (uint64_t)(imm << 12)));
+        else                  /* ADR */
+            rd_w(e, rd, (uint64_t)((int64_t)e->pc + imm));
         e->pc = next; return 0;
     }
 

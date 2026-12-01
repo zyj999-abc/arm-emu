@@ -313,12 +313,45 @@ static void test_exception(void) {
     emu64_free(e);
 }
 
+static void test_ldp_adrp(void) {
+    prog p = { .n = 0 };
+    /* stp x1, x2, [x10, #16]  （clang 基准位域：imm7[21:15] rt2[14:10] rn[9:5] rt） */
+    emit(&p, 0xA9010941u);
+    /* ldp x3, x4, [x10, #16] */
+    emit(&p, 0xA9411143u);
+    /* ldp x5, x6, [x10], #8  post-index */
+    emit(&p, 0xA8C09945u);
+    /* adrp x8, 下一页（immlo=1） */
+    emit(&p, 0xB0000008u);
+    /* adr x9, +0x10 */
+    emit(&p, 0x10000009u);
+    emit_exit(&p);
+
+    emu64 *e = mk();
+    emu64_set_reg(e, 1, 0x1111u);
+    emu64_set_reg(e, 2, 0x2222u);
+    emu64_set_reg(e, 10, 0x10000u);
+    run_prog(e, &p, 0);
+    uint8_t *mem = emu64_mem(e);
+    uint64_t lo = 0, hi = 0;
+    for (int i = 7; i >= 0; i--) lo = (lo << 8) | mem[0x10010 + i];
+    for (int i = 7; i >= 0; i--) hi = (hi << 8) | mem[0x10018 + i];
+    CHECK(lo == 0x1111u && hi == 0x2222u, "stp 存储正确");
+    CHECK(emu64_reg(e, 3) == 0x1111u && emu64_reg(e, 4) == 0x2222u, "ldp 读取正确");
+    /* post-index：x10 已加 8 */
+    CHECK(emu64_reg(e, 10) == 0x10008u, "ldp post-index 更新基址");
+    CHECK(emu64_reg(e, 8) == 0x2000u, "adrp 页计算");
+    CHECK(emu64_reg(e, 9) == (uint64_t)(ENTRY + 0x10), "adr PC 相对");
+    emu64_free(e);
+}
+
 int main(void) {
     test_mov_wide();
     test_flags();
     test_muldiv();
     test_logic();
     test_memory();
+    test_ldp_adrp();
     test_call_branch();
     test_semihost();
     test_sysreg();
