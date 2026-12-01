@@ -663,6 +663,22 @@ static int step(emu64 *e) {
             /* LSL (immediate) 别名：clang 实测 lsl w0,w0,#12 = UBFM #20,#19，
              * 移位量 = w - immr（原实现误用 immr 本身，致移位量偏大） */
             res = (src << (w - imr)) & m;                 /* LSL/ASL 变体 */
+        } else if (ims < imr) {
+            /* 插入别名 UBFIZ/SBFIZ/BFI：lsb = w - immr，宽度 = imms+1。
+             * clang 实测 ubfiz x1,x1,#5,#7 = UBFM #59,#6（内核 __nr_to_section
+             * 路径）；原代码落入 extract 分支后 imms-imr+1 无符号下溢。 */
+            int lsb = w - imr, width = ims + 1;
+            uint64_t field = src & ((1ull << width) - 1);
+            if (opc == 2) {                               /* UBFIZ：零扩展插入 */
+                res = field << lsb;
+            } else if (opc == 0) {                        /* SBFIZ：域外按符号位扩展 */
+                res = field << lsb;
+                if ((field >> (width - 1)) & 1)
+                    res |= m & ~((1ull << (lsb + width)) - 1);
+            } else {                                      /* BFI：保留域外 dst 位 */
+                uint64_t fm = ((1ull << width) - 1) << lsb;
+                res = (dst & ~fm) | (field << lsb);
+            }
         } else {
             /* clang 实测：UBFX #39,#9 编码为 UBFM #39,#47 —— 宽度 = imms-imr+1 */
             uint64_t extract = (src >> imr) & ((1ull << (ims - imr + 1)) - 1);

@@ -582,6 +582,51 @@ static void test_l32b_boot_insns(void) {
     CHECK(emu64_reg(e, 3) == 0x8ull, "ubfx 提取位域");
     emu64_free(e);
 
+    /* 位域插入别名 UBFIZ/SBFIZ/BFI（imms < immr）：clang 实测编码。
+     * r15 根因：旧实现把插入别名落入 extract 分支，imms-imr+1 无符号下溢，
+     * ubfiz 恒 0 → 内核 __nr_to_section 位域插入失效 → sparse 标错 section。 */
+    e = mk();
+    prog b1 = {0};
+    emit(&b1, movz(1, 1, 8, 0));           /* x1 = 8 */
+    emit(&b1, 0xD37B1821u);                /* ubfiz x1, x1, #5, #7 → (8&0x7f)<<5 = 0x100 */
+    emit_exit(&b1);
+    run_prog(e, &b1, 1);
+    CHECK(emu64_reg(e, 1) == 0x100ull, "ubfiz 插入位域（内核 __nr_to_section 路径）");
+    emu64_free(e);
+
+    e = mk();
+    prog b2 = {0};
+    emit(&b2, movz(1, 1, 0xFFFF, 0));
+    emit(&b2, movk(1, 1, 0xFFFF, 1));      /* x1 = 0xFFFFFFFF */
+    emit(&b2, movk(1, 1, 0xFFFF, 2));
+    emit(&b2, movk(1, 1, 0xFFFF, 3));
+    emit(&b2, 0xD37B1821u);                /* ubfiz x1, x1, #5, #7 → 域外清零 = 0xFE0 */
+    emit_exit(&b2);
+    run_prog(e, &b2, 1);
+    CHECK(emu64_reg(e, 1) == 0xFE0ull, "ubfiz 域外高位清零（防 msk 泄漏）");
+    emu64_free(e);
+
+    e = mk();
+    prog b3 = {0};
+    emit(&b3, movz(1, 3, 0xB, 0));         /* x3 = 0xB（4 位域 1011，符号位 1） */
+    emit(&b3, 0x937E0C62u);                /* sbfiz x2, x3, #2, #4 → 符号扩展 0xFFFF...EC */
+    emit_exit(&b3);
+    run_prog(e, &b3, 1);
+    CHECK(emu64_reg(e, 2) == 0xFFFFFFFFFFFFFFECull, "sbfiz 符号扩展插入");
+    emu64_free(e);
+
+    e = mk();
+    prog b4 = {0};
+    emit(&b4, movz(1, 1, 0x1111, 0));
+    emit(&b4, movk(1, 1, 0x1111, 1));      /* x1 = 0x11111111（dst 域外位须保留） */
+    emit(&b4, movz(1, 2, 0xAB, 0));        /* x2 = 0xAB */
+    emit(&b4, 0xB3781C41u);                /* bfi x1, x2, #8, #8 → 0x1111AB11 */
+    emit_exit(&b4);
+    run_prog(e, &b4, 1);
+    CHECK(emu64_reg(e, 1) == 0x1111AB11ull, "bfi 域外 dst 位保留");
+    emu64_free(e);
+
+
     /* LSRV + CLZ + REV 组合 */
     e = mk();
     prog s = {0};
