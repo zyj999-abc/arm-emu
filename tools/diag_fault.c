@@ -35,10 +35,110 @@ static void hook(void *user) {
         }
         w2_prevpc = e->pc;
     }
-    if (e->pc == 0x4003a360ull)
+    if (e->pc == 0xffff80000803a360ull)
         fprintf(stderr, "[set_fixmap] x0=%llx x1=%llx x2=%llx x3=%llx\n",
                 (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)emu64_reg(e, 2), (unsigned long long)emu64_reg(e, 3));
+    /* MMU 开启后的 set_pte 写入点：倾倒 phys|prot 与调用者 */
+    if (e->pc == 0xffff80000803a3a8ull || e->pc == 0xffff80000803a3acull)
+        fprintf(stderr, "[setpte] pc=%llx x1(phys)=%llx x2(prot)=%llx x4(idx)=%llx lr=%llx\n",
+                (unsigned long long)e->pc,
+                (unsigned long long)emu64_reg(e, 1), (unsigned long long)emu64_reg(e, 2),
+                (unsigned long long)emu64_reg(e, 4), (unsigned long long)emu64_reg(e, 30));
+    /* 监视 PUD 表项 41f71f68：old_pud 与重读 *pudp 的载体 */
+    {
+        uint64_t pa = 0x41f71f68ull;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
+        static uint64_t pud_prev = ~0ull;
+        if (v != pud_prev) {
+            fprintf(stderr, "[pud-entry] 41f71f68 = %llx -> %llx (pc=%llx)\n",
+                    (unsigned long long)pud_prev, (unsigned long long)v,
+                    (unsigned long long)e->pc);
+            pud_prev = v;
+        }
+    }
+    /* alloc_init_pud 内 old_pud 与重读 *pudp 的两次 load */
+    if (e->pc == 0xffff80000803ac0cull || e->pc == 0xffff80000803ac20ull)
+        fprintf(stderr, "[pud-ld] pc=%llx x6(pudp VA)=%llx x25/x1=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 6),
+                (unsigned long long)emu64_reg(e, 1));
+    /* 重读 load 的返回值（0xac20 的下一条指令处 x1） */
+    if (e->pc == 0xffff80000803ac24ull)
+        fprintf(stderr, "[pud-ld-result] x1=%llx\n", (unsigned long long)emu64_reg(e, 1));
+    /* BUG 守卫块：0xb108 ldr x0,[x26]; 0xb10c ldr x1,[sp,0xb0]; 0xb110 cmp */
+    if (e->pc == 0xffff80000803b108ull || e->pc == 0xffff80000803b110ull) {
+        uint64_t sp = emu64_reg(e, 31);
+        uint64_t old = 0;
+        /* 经 mem 直接读 sp+0xb0（PA 侧需走翻译，这里 dump 原始值由后续分析） */
+        fprintf(stderr, "[bugguard] pc=%llx x26=%llx x0=%llx x1=%llx sp=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 26),
+                (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
+                (unsigned long long)sp);
+    }
+    /* 核对运行中内核该 PC 处的真实指令字节（PA = VA-0xffff800008000000+0x40000000） */
+    if (e->pc == 0xffff80000803ab48ull) {
+        uint64_t pa = e->pc - 0xffff800008000000ull + 0x40000000ull;
+        uint32_t w = 0;
+        for (int i = 0; i < 4; i++) w |= (uint32_t)e->mem[pa + i] << (8 * i);
+        fprintf(stderr, "[insn-bytes] pa=%llx w=%08x (expect 8b0102db)\n",
+                (unsigned long long)pa, w);
+    }
+    /* pgd_addr_end 现场观测：add/and/csel 链 */
+    if (e->pc == 0xffff80000803ab48ull || e->pc == 0xffff80000803ab4cull ||
+        e->pc == 0xffff80000803ab58ull)
+        fprintf(stderr, "[pe] pc=%llx x22(addr)=%llx x1=%llx x27=%llx x28=%llx x23=%llx x21=%llx nzcv=%x\n",
+                (unsigned long long)e->pc,
+                (unsigned long long)emu64_reg(e, 22), (unsigned long long)emu64_reg(e, 1),
+                (unsigned long long)emu64_reg(e, 27), (unsigned long long)emu64_reg(e, 28),
+                (unsigned long long)emu64_reg(e, 23), (unsigned long long)emu64_reg(e, 21),
+                e->nzcv);
+    /* __create_pgd_mapping 入口参数：pgdir,phys,virt,size */
+    if (e->pc == 0xffff80000803b204ull)
+        fprintf(stderr, "[map-call] phys=%llx virt=%llx size=%llx alloc=%llx\n",
+                (unsigned long long)emu64_reg(e, 1), (unsigned long long)emu64_reg(e, 2),
+                (unsigned long long)emu64_reg(e, 3), (unsigned long long)emu64_reg(e, 5));
+    /* 陷阱时刻：沿 fp 链回溯调用者（内核栈 VA→PA 用 legacy 公式） */
+    if (e->pc == 0xffff80000803b124ull) {
+        uint64_t fp = emu64_reg(e, 29);
+        for (int k = 0; k < 6 && fp; k++) {
+            uint64_t pa = fp - 0xffff800008000000ull + 0x40000000ull;
+            uint64_t nfp = 0, lr = 0;
+            if (pa + 16 > e->memsz) break;
+            for (int i = 0; i < 8; i++) nfp |= (uint64_t)e->mem[pa + i] << (8 * i);
+            for (int i = 0; i < 8; i++) lr |= (uint64_t)e->mem[pa + 8 + i] << (8 * i);
+            fprintf(stderr, "[frame%d] fp=%llx lr=%llx\n", k,
+                    (unsigned long long)fp, (unsigned long long)lr);
+            fp = nfp;
+        }
+    }
+    /* p4d_none 分支的 BUG_ON(!pgtable_alloc) 现场 */
+    if (e->pc == 0xffff80000803ae9cull || e->pc == 0xffff80000803aea0ull) {
+        uint64_t sp = emu64_reg(e, 31);
+        fprintf(stderr, "[alloc-ck] pc=%llx x0(alloc?)=%llx sp=%llx x21=%llx x22=%llx x23=%llx x24=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 0),
+                (unsigned long long)sp, (unsigned long long)emu64_reg(e, 21),
+                (unsigned long long)emu64_reg(e, 22), (unsigned long long)emu64_reg(e, 23),
+                (unsigned long long)emu64_reg(e, 24));
+    }
+    /* p4d_none 判定现场：0xab40 ldr x0,[x24]，0xab5c cbz x0 */
+    if (e->pc == 0xffff80000803ab40ull || e->pc == 0xffff80000803ab5cull)
+        fprintf(stderr, "[p4d-ck] pc=%llx x24=%llx x0(*p4dp)=%llx\n",
+                (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 24),
+                (unsigned long long)emu64_reg(e, 0));
+    /* 监视 init_pg_dir[503] @4200bfb8 写入时序 */
+    {
+        uint64_t pa = 0x4200bfb8ull;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
+        static uint64_t prev = ~0ull;
+        if (v != prev) {
+            fprintf(stderr, "[pgd503] 4200bfb8 = %llx -> %llx (pc=%llx)\n",
+                    (unsigned long long)prev, (unsigned long long)v,
+                    (unsigned long long)e->pc);
+            prev = v;
+        }
+    }
     if (!bm_inited) {
         memcpy(bm_prev, e->mem + bm_base, sizeof bm_prev);
         bm_inited = 1;
@@ -149,6 +249,14 @@ int main(int argc, char **argv) {
     walk(E, E->fault_addr);
     walk(E, emu64_reg(E, 6));
     /* dump 关键页：TTBR1 root / init_pg_dir PA / swapper_pg_dir PA */
+    {
+        uint64_t slots[] = {0x41f70ff8, 0x41f71ff8, 0x41f72ff8, 0x41f71f68, 0x41f721a0};
+        for (unsigned c = 0; c < sizeof(slots) / sizeof(slots[0]); c++) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= (uint64_t)E->mem[slots[c] + i] << (8 * i);
+            printf("mem @%llx = %llx\n", (unsigned long long)slots[c], (unsigned long long)v);
+        }
+    }
     uint64_t cand[] = {0x200b000, 0xa00b000, 0x1653000, 0x1f70000, 0x1f72000};
     for (unsigned c = 0; c < sizeof(cand) / sizeof(cand[0]); c++) {
         printf("mem @%llx:", (unsigned long long)cand[c]);

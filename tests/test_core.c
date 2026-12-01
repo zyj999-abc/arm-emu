@@ -507,8 +507,49 @@ static void test_l32b_boot_insns(void) {
 }
 
 
+/* ---------- 1b. ADD 寄存器：内核 fixmap 场景复现（r8 卡点根因） ---------- */
+static void test_add_reg_wrap(void) {
+    printf("== test_add_reg_wrap\n");
+    /* 复现内核 __create_pgd_mapping_locked 的 pgd_addr_end：
+     * add x27, x22, x1（x22=0xFFFFFFFBFDC00000, x1=0x8000000000）
+     * 真机语义：64 位回绕 → 0x7BFDC0000，进位入 C=1 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 22, 0x0000, 0));
+    emit(&p, movk(1, 22, 0xFDC0, 1));
+    emit(&p, movk(1, 22, 0xFFFB, 2));
+    emit(&p, movk(1, 22, 0xFFFF, 3));      /* x22 = 0xFFFFFFFBFDC00000 */
+    emit(&p, movz(1, 1, 0x0000, 0));
+    emit(&p, movk(1, 1, 0x0080, 2));       /* x1 = 0x8000000000 */
+    emit(&p, 0x8B0102DBu);                 /* add x27, x22, x1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    printf("  (x27 actual = %llx)\n", (unsigned long long)emu64_reg(e, 27));
+    CHECK(emu64_reg(e, 27) == 0x7BFDC00000ull,
+          "add 64位回绕 x27=0x7BFDC00000");
+    emu64_free(e);
+
+    /* CSEL taken=false 路径：内核 pgd_addr_end 的 csel x28,x28,x21,lo
+     * （曾因 CSEL 无条件选 Rn 致内核 BUG() 自检陷阱，r8 修复） */
+    prog d = {0};
+    e = mk();
+    emit(&d, movz(1, 28, 0x0000, 0));
+    emit(&d, movk(1, 28, 0xFC00, 1));      /* x28 = boundary 候选 */
+    emit(&d, movz(1, 21, 0x2222, 0));      /* x21 = end 候选 */
+    emit(&d, movz(1, 0, 5, 0));
+    emit(&d, movz(1, 1, 5, 0));
+    emit(&d, 0xEB01001Fu);                 /* cmp x0, x1: 相等 → Z=1,C=1 → lo=false */
+    emit(&d, 0x9A95339Cu);                 /* csel x28, x28, x21, lo → 应选 x21=0x2222 */
+    emit_exit(&d);
+    run_prog(e, &d, 1);
+    CHECK(emu64_reg(e, 28) == 0x2222ull,
+          "csel taken=false 应选 Rm（内核 pgd_addr_end 场景）");
+    emu64_free(e);
+}
+
 int main(void) {
     test_mov_wide();
+    test_add_reg_wrap();
     test_flags();
     test_muldiv();
     test_logic();

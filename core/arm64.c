@@ -776,7 +776,7 @@ static int step(emu64 *e) {
         uint64_t b = rd_r(e, rm) & mask;
         uint64_t res;
         switch (op) {
-            case 0: res = rd_r(e, rn) & mask; break;                 /* CSEL */
+            case 0: res = (taken ? rd_r(e, rn) : b) & mask; break;   /* CSEL */
             case 1: res = taken ? (rd_r(e, rn) & mask) : (b + 1); break; /* CSINC */
             case 2: res = taken ? (rd_r(e, rn) & mask) : ~b; break;  /* CSINV */
             default: res = taken ? (rd_r(e, rn) & mask) : (~b + 1); break; /* CSNEG */
