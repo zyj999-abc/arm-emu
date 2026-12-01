@@ -57,6 +57,7 @@ struct emu64 {
     uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
     uint64_t cntvoff_el2, id_dfr0, pmcr_el0, pmbidr_el1, pmscr_el2;
     uint64_t mdcr_el2, id_mmfr1, lorc_el1, icc_sre_el2, ich_hcr_el2;
+    uint64_t id_mmfr2;
     uint64_t hstr_el2, vpidr_el2, vmpidr_el2, cptr_el2;
     uint64_t cpacr_el1, mdscr_el1, pmuserenr_el0, amuserenr_el0, tpidr_el2;
     uint64_t disr_el1, apiakeylo_el1, apiakeyhi_el1;

@@ -71,6 +71,7 @@ emu64 *emu64_new(size_t mem_size) {
     /* EFI stub 继续路径：debug/性能/GIC 系统寄存器组（编码取自 build/Image 反汇编） */
     REG("mdcr_el2",        0, 0xD51C1120u, &e->mdcr_el2);
     REG("id_aa64mmfr1_el1",0xD5380720u, 0, &e->id_mmfr1);
+    REG("id_aa64mmfr2_el1",0xD5380740u, 0, &e->id_mmfr2);
     REG("lorc_el1",        0, 0xD518A460u, &e->lorc_el1);
     REG("icc_sre_el2",     0xD53CC9A0u, 0xD51CC9A0u, &e->icc_sre_el2);
     REG("ich_hcr_el2",     0, 0xD51CCB00u, &e->ich_hcr_el2);
@@ -345,6 +346,12 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- HVC（hyp-stub 契约）：本机 EL2 固件由模拟器自身充当，
+     *     finalise_el2/HVC_FINALISE 等调用即返回（等价 stub ERET） --- */
+    if ((insn & 0xFFE0001Fu) == 0xD4000002u) {
+        e->pc = next; return 0;
+    }
+
     /* --- MRS / MSR（系统寄存器，寄存器形式） --- */
     if ((insn & 0xFFC00000u) == 0xD5000000u) {
         /* 立即数形式的 PSTATE 字段操作（DAIFSet/DAIFClr）：实测前缀 D503_4xxx */
@@ -396,6 +403,13 @@ static int step(emu64 *e) {
         return 0;
     }
 
+    /* --- BLR（寄存器跳转并链接；BR/RET 见下） --- */
+    if ((insn & 0xFFFFFC00u) == 0xD63F0000u) {
+        uint64_t target = rd_r(e, (insn >> 5) & 31);
+        e->x[30] = next;
+        e->pc = target;
+        return 0;
+    }
     /* --- BR / RET --- */
     if ((insn & 0xFFFFFC00u) == 0xD61F0000u) { e->pc = rd_r(e, (insn >> 5) & 31); return 0; }
     if ((insn & 0xFFFFFC00u) == 0xD65F0000u) { e->pc = rd_r(e, (insn >> 5) & 31); return 0; }
@@ -792,6 +806,16 @@ static int step(emu64 *e) {
         rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
         e->pc = next; return 0;
     }
+    /* --- UMULL / SMULL（32×32→64 扩展乘；bit21=L 区分于 MADD/MSUB） --- */
+    if (((insn >> 24) & 0x7F) == 0x1B && ((insn >> 21) & 7) == 5) {
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
+        uint64_t a = rd_r(e, rn) & 0xFFFFFFFFu, b = rd_r(e, rm) & 0xFFFFFFFFu;
+        uint64_t res;
+        if ((insn >> 22) & 1) res = a * b; /* UMULL */
+        else res = (uint64_t)((int64_t)(int32_t)a * (int64_t)(int32_t)b); /* SMULL */
+        rd_w(e, rd, res);
+        e->pc = next; return 0;
+    }
     if (((insn >> 21) & 0xFF) == 0xD6) { /* UDIV / SDIV */
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint64_t a = is64 ? rd_r(e, rn) : (rd_r(e, rn) & 0xFFFFFFFFu);
@@ -842,6 +866,10 @@ static int step(emu64 *e) {
             uint64_t v = rd_r(e, rt);
             if (bytes < 8) v &= (1ull << (8 * bytes)) - 1;
             if (mem_write(e, addr, bytes, v) != 0) return -1;
+        } else if (opc == 2 && size == 2) { /* LDRSW：符号扩展字加载 */
+            uint64_t v = 0;
+            if (mem_read(e, addr, 4, &v) != 0) return -1;
+            rd_w(e, rt, (uint64_t)(int64_t)(int32_t)v);
         } else if (opc == 2 && size == 3) {
             /* PRFM：预取提示，无缓存模型，当作空操作（编码 size=11 opc=10） */
         } else {
