@@ -152,6 +152,34 @@ static void test_muldiv(void) {
     CHECK(emu64_reg(e, 3) == 200, "udiv 1400/7");
     CHECK(emu64_reg(e, 4) == 0, "udiv 除零得 0");
     emu64_free(e);
+
+    /* MADD/MSUB 32 位双向（内核 put_dec_full8 的 msub w2,w7,w5,w2=0x1B0588E2 场景）：
+     * 编码 0x1B000000 | Rm<<16 | o0<<15 | Ra<<10 | Rn<<5 | Rd */
+    e = mk();
+    prog m = {0};
+    emit(&m, movz(1, 4, 3, 0));            /* w4=3 */
+    emit(&m, movz(1, 5, 5, 0));            /* w5=5 */
+    emit(&m, movz(1, 6, 100, 0));          /* w6=100 */
+    emit(&m, 0x1B051883u);                 /* madd w3,w4,w5,w6 → 115 */
+    emit(&m, 0x1B059883u);                 /* msub w3,w4,w5,w6 → 100-15=85 */
+    emit_exit(&m);
+    run_prog(e, &m, 1);
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 85,
+          "msub 32 位（madd 覆写后 100-3*5=85）");
+    emu64_free(e);
+
+    /* MADD/MSUB 32 位乘积高 32 位必须丢弃（put_dec 十进制取余场景） */
+    e = mk();
+    prog mw = {0};
+    emit(&mw, movz(1, 4, 0x10000, 0));     /* w4=0x10000 */
+    emit(&mw, movz(1, 5, 0x10000, 0));     /* w5=0x10000：乘积低 32 位=0 */
+    emit(&mw, movz(1, 6, 0x1234, 0));      /* w6=0x1234 */
+    emit(&mw, 0x1B059883u);                /* msub w3,w4,w5,w6 → 0x1234-0=0x1234 */
+    emit_exit(&mw);
+    run_prog(e, &mw, 1);
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 0x1234,
+          "msub 32 位乘积高半丢弃（0x10000*0x10000 低 32=0）");
+    emu64_free(e);
 }
 
 /* ---------- 4. 逻辑/移位 ---------- */
@@ -544,6 +572,74 @@ static void test_add_reg_wrap(void) {
     run_prog(e, &d, 1);
     CHECK(emu64_reg(e, 28) == 0x2222ull,
           "csel taken=false 应选 Rm（内核 pgd_addr_end 场景）");
+
+    /* CSINV/CSNEG 32 位双向（内核 put_dec 算链 csinv w19,w19,wzr,ge=0x5A9FA273；
+     * 曾因掩码锁死 bit30（opc 高位）致 CSINV/CSNEG 全组漏匹配） */
+    prog c1 = {0};
+    e = mk();
+    emit(&c1, movz(1, 19, 7, 0));          /* w19=7 */
+    emit(&c1, movz(1, 0, 5, 0));
+    emit(&c1, movz(1, 1, 5, 0));
+    emit(&c1, 0x6B01001Fu);                /* cmp w0,w1：相等 → N=0,V=0 → ge=true */
+    emit(&c1, 0x5A9FA273u);                /* csinv w19,w19,wzr,ge → taken 选 Rn=7 */
+    emit_exit(&c1);
+    run_prog(e, &c1, 1);
+    CHECK((emu64_reg(e, 19) & 0xFFFFFFFF) == 7,
+          "csinv 32 位 taken=true 选 Rn（内核 put_dec 场景）");
+    emu64_free(e);
+
+    prog c2 = {0};
+    e = mk();
+    emit(&c2, movz(1, 2, 0x55, 0));        /* w2=0x55 */
+    emit(&c2, movz(1, 0, 2, 0));
+    emit(&c2, movz(1, 1, 1, 0));
+    emit(&c2, 0x6B01001Fu);                /* cmp w0,w1：2>1 → N=0,V=0 → lt=false */
+    emit(&c2, 0x5A82B029u);                /* csinv w9,w1,w2,lt → not taken → ~w2 */
+    emit(&c2, 0x5A82B428u);                /* csneg w8,w1,w2,lt → not taken → -w2 */
+    emit_exit(&c2);
+    run_prog(e, &c2, 1);
+    printf("  (csinv w9 actual=%llx csneg w8 actual=%llx)\n",
+           (unsigned long long)emu64_reg(e, 9), (unsigned long long)emu64_reg(e, 8));
+    CHECK((emu64_reg(e, 9) & 0xFFFFFFFF) == 0xFFFFFFAAu && (emu64_reg(e, 8) & 0xFFFFFFFF) == 0xFFFFFFABu,
+          "csinv/csneg 32 位 taken=false 取反/求负（~0x55 / -0x55）");
+    emu64_free(e);
+
+    /* CCMN 32 位双向（内核 put_dec 算链 ccmn w11,#8,#0,eq=0x3A480A60；
+     * 曾因组掩码要求 bit30=1 致全组 CCMN 漏匹配报非法指令） */
+    prog c3 = {0};
+    e = mk();
+    emit(&c3, movz(1, 19, 0xFFF8, 0));
+    emit(&c3, movk(1, 19, 0xFFFF, 1));     /* x19 = 0xFFFFFFF8 */
+    emit(&c3, movz(1, 0, 5, 0));
+    emit(&c3, movz(1, 1, 5, 0));
+    emit(&c3, 0xEB01001Fu);                /* cmp x0,x1 → Z=1 → eq=true */
+    emit(&c3, 0x3A480A60u);                /* ccmn w19,#8,#0,eq → 0xFFFFFFF8+8=0 C=1 Z=1 */
+    emit(&c3, 0x9A9F37E2u);                /* cset x2,hs（C=1） → 1 */
+    emit(&c3, 0x9A9F17E3u);                /* cset x3,eq（Z=1） → 1 */
+    emit_exit(&c3);
+    run_prog(e, &c3, 1);
+    printf("  (c3 actual: x2=%llx x3=%llx nzcv=%x)\n",
+           (unsigned long long)emu64_reg(e, 2), (unsigned long long)emu64_reg(e, 3),
+           emu64_nzcv(e));
+    CHECK(emu64_reg(e, 2) == 1 && emu64_reg(e, 3) == 1,
+          "ccmn 32 位 taken=true 按加法置 nzcv（0xFFFFFFF8+8 进位）");
+    emu64_free(e);
+
+    prog c4 = {0};
+    e = mk();
+    emit(&c4, movz(1, 19, 0xFFF8, 0));
+    emit(&c4, movz(1, 0, 5, 0));
+    emit(&c4, movz(1, 1, 6, 0));
+    emit(&c4, 0xEB01001Fu);                /* cmp x0,x1 → 5≠6 → eq=false */
+    emit(&c4, 0x3A480A64u);                /* ccmn w19,#8,#4,eq → not taken → nzcv=4（Z=1） */
+    emit(&c4, 0x9A9F17E4u);                /* cset x4,eq（Z=1） → 1 */
+    emit_exit(&c4);
+    run_prog(e, &c4, 1);
+    printf("  (c4 actual: x4=%llx nzcv=%x)\n",
+           (unsigned long long)emu64_reg(e, 4), emu64_nzcv(e));
+    CHECK(emu64_reg(e, 4) == 1,
+          "ccmn 32 位 taken=false 用立即数 nzcv 覆写标志");
+    emu64_free(e);
     /* 扩展寄存器 ADD/SUB（bit21=1）：内核 vsprintf pointer() 跳表分发链
      * （曾因把 option<<3|imm3 当移位量致 br x6 野跳转，r9 修复）。
      * 编码 clang/vmlinux 实测：add x6,x5,w6,sxth#2 = 0x8B26A8A6 */

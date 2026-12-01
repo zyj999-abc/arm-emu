@@ -21,7 +21,8 @@ def str_off(s: str) -> int:
     return strings_off[s]
 
 def prop(name: str, value: bytes) -> bytes:
-    return struct.pack(">II", FDT_PROP, len(value)) + name.encode() + b"\0" + value
+    # FDT_PROP: tok + val_len + nameoff（指向串表），名字不内联
+    return struct.pack(">II", FDT_PROP, len(value)) + u32(str_off(name)) + value
 
 def pad4(buf: bytes) -> bytes:
     return buf + b"\0" * ((4 - len(buf) % 4) % 4)
@@ -93,13 +94,15 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
 
     strb = pad4(bytes(_strings_buf))
 
-    struct_off = 40          # header(20) + rsvmap(16) + pad(4)
+    struct_off = 40 + 16     # header(10×u32=40) + rsvmap(16)
     strings_off_v = struct_off + len(st)
     total = strings_off_v + len(strb)
     hdr = (u32(FDT_MAGIC) + u32(total) + u32(struct_off) + u32(strings_off_v) +
-           u32(17) + u32(16) + u32(0))          # version 17, last-comp 16, boot cpuid 0
+           u32(40) +                         # off_mem_rsvmap（紧跟 header）
+           u32(17) + u32(16) + u32(0) +      # version 17, last-comp 16, boot cpuid 0
+           u32(len(strb)) + u32(len(st)))    # size_dt_strings, size_dt_struct
     rsv = b"\0" * 16
-    return hdr + rsv + b"\0" * 4 + st + strb
+    return hdr + rsv + st + strb
 
 def main():
     ap = argparse.ArgumentParser()

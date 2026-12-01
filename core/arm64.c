@@ -748,15 +748,20 @@ static int step(emu64 *e) {
                 if (a & (1ull << i)) break;
                 res++;
             }
-        } else if (op6 == 3) {                           /* REV */
+        } else if (op6 == 3 || (op6 == 2 && !is64)) {    /* REV：32 位时该编码落在 REV32 槽（内核 fdt_check_header 实测） */
             for (int i = 0; i < w; i += 8)
                 res |= ((a >> i) & 0xFF) << (w - 8 - i);
-        } else if (op6 == 2) {                           /* REV32 */
-            for (int i = 0; i < w; i += 32)
-                res |= ((a >> i) & 0xFFFF) << (w - 32 - i);
-        } else if (op6 == 1) {                           /* REV16 */
-            for (int i = 0; i < w; i += 16)
-                res |= ((a >> i) & 0xFFFF) << (w - 16 - i);
+        } else if (op6 == 2) {                           /* REV32（64 位）：两个 32 位 lane 各自字节翻转 */
+            for (int lane = 0; lane < 2; lane++) {
+                uint64_t x = (a >> (lane * 32)) & 0xFFFFFFFFu;
+                res |= ((x & 0xFF) << 24 | (x & 0xFF00) << 8 |
+                        (x & 0xFF0000) >> 8 | (x & 0xFF000000) >> 24) << (lane * 32);
+            }
+        } else if (op6 == 1) {                           /* REV16：16 位 lane 内两字节互换 */
+            for (int lane = 0; lane < w / 16; lane++) {
+                uint64_t x = (a >> (lane * 16)) & 0xFFFF;
+                res |= (((x & 0xFF) << 8) | (x >> 8)) << (lane * 16);
+            }
         } else if (op6 == 0) {                           /* RBIT */
             for (int i = 0; i < w; i++)
                 if (a & (1ull << i)) res |= 1ull << (w - 1 - i);
@@ -768,8 +773,10 @@ static int step(emu64 *e) {
     }
 
     /* --- 条件比较：CCMP/CCMN（clang 实测 ccmp x5,#0,#0,eq=0xFA4008A0、
-     *     ccmp x5,x6,#0,eq=0xFA4600A0：bit30=CCMP/CCMN，bit11=立即数/寄存器，nzcv=bits[3:0]） --- */
-    if (((insn >> 24) & 0x7E) == 0x7A && (((insn >> 10) & 1) == 0)) {
+     *     ccmp x5,x6,#0,eq=0xFA4600A0：bit30=CCMP/CCMN，bit11=立即数/寄存器，nzcv=bits[3:0]）
+     * 组识别只锁 bits29-24=111010；bit30 是 CCMN/CCMP 操作位（内核 ccmn w11,#8,#0,eq
+     * =0x3A480960，put_dec 算链），旧掩码 &0x7E 错误地要求 bit30=1 致全组 CCMN 漏匹配 --- */
+    if (((insn >> 24) & 0x3F) == 0x3A && (((insn >> 10) & 1) == 0)) {
         int is_n = ((insn >> 30) & 1) == 0;
         int is_imm = ((insn >> 11) & 1) == 1;
         uint32_t rm = fld(insn, 20, 16);
@@ -785,7 +792,8 @@ static int step(emu64 *e) {
             int carry, ovf;
             if (is_n) {   /* ADDS 语义 */
                 res = a + b;
-                carry = (res < a);
+                /* 32 位时进位是 bit32（64 位加法不回绕，需显式取和的第 32 位） */
+                carry = is64 ? (res < a) : (int)((res >> 32) & 1);
                 ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
             } else {      /* SUBS 语义 */
                 res = a - b;
@@ -823,30 +831,47 @@ static int step(emu64 *e) {
     }
 
     /* --- 条件选择：CSEL/CSINC/CSINV/CSNEG（含 CSET/CSETM/CINV/CNEG 别名） ---
-     * 匹配位：仅锁 bits30-21 的组模式（bits28-24=11010 条件选择组）；
-     * bits11-10 是 op 由下方 switch 分派，bits9-8 属 Rn 字段（Rn=xzr 时=11），
-     * 均不得参与匹配（曾因把 bits9-8 当固定 00 位致 csel x2,xzr,x0,lt 未实现）。 */
-    if ((insn & 0x7FE00000u) == 0x1A800000u) {
-        int op = (insn >> 10) & 3;
+     * 匹配位：固定 bits28-21=11010100，放开 bit31（sf）与 bits30-29（opc）。
+     * clang 实测：csinv w0,w1,w2,lt=0x5A82B020、csneg w1,w1,w2,lt=0x5A82B421——
+     * opc=10（bit30）表示取反类（CSINV/CSNEG），bits11-10=00 直取/01 加一；
+     * 即 CSINV=取反、CSNEG=取反加一（=求负），CSEL/CSINC 不取反。
+     * 内核 csinv w19,w19,wzr,ge（0x5A9FA273，put_dec 算链）实测此前漏匹配
+     * （旧掩码 0x7FE00000 锁死 bit30）。bits9-8 属 Rn 字段不得参与匹配。 */
+    if ((insn & 0x1FE00000u) == 0x1A800000u) {
+        int op = (insn >> 10) & 1;
+        int inv = (insn >> 30) & 1;
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint32_t cond = (insn >> 12) & 0xF;
         int taken = cond_ok(e->nzcv, cond);
         uint64_t b = rd_r(e, rm) & mask;
         uint64_t res;
-        switch (op) {
-            case 0: res = (taken ? rd_r(e, rn) : b) & mask; break;   /* CSEL */
-            case 1: res = taken ? (rd_r(e, rn) & mask) : (b + 1); break; /* CSINC */
-            case 2: res = taken ? (rd_r(e, rn) & mask) : ~b; break;  /* CSINV */
-            default: res = taken ? (rd_r(e, rn) & mask) : (~b + 1); break; /* CSNEG */
-        }
+        if (inv) b = (~b) & mask;        /* CSINV/CSNEG：非 taken 路径先取反 */
+        if (op == 0) res = (taken ? rd_r(e, rn) : b) & mask;        /* CSEL / CSINV */
+        else         res = taken ? (rd_r(e, rn) & mask) : (b + 1);  /* CSINC / CSNEG */
         rd_w(e, rd, res & mask);
+        e->pc = next; return 0;
+    }
+
+    /* --- SMADDL / UMADDL（32×32→64 乘加，64 位结果；clang 实测
+     *     smaddl x6,w20,w25,x3=0x9B390E86、umaddl x7,w20,w25,x3=0x9BB90E87；
+     *     bit23=U（无符号），内核 memblock 区间计算走 smaddl） --- */
+    if ((insn >> 24) == 0x9B && ((insn >> 21) & 7) == 1) {
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
+        uint32_t ra = fld(insn, 14, 10);
+        uint64_t a = rd_r(e, rn) & 0xFFFFFFFFu, b = rd_r(e, rm) & 0xFFFFFFFFu;
+        uint64_t res;
+        if ((insn >> 23) & 1) /* UMADDL：无符号 */
+            res = rd_r(e, ra) + a * b;
+        else                  /* SMADDL：有符号 */
+            res = rd_r(e, ra) + (uint64_t)((int64_t)(int32_t)a * (int64_t)(int32_t)b);
+        rd_w(e, rd, res);
         e->pc = next; return 0;
     }
 
     /* --- MUL / MADD / MSUB / DIV --- */
     if (((insn >> 21) & 0xFF) == 0xD8) {
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
-        uint32_t ra = fld(insn, 15, 10);
+        uint32_t ra = fld(insn, 14, 10);   /* Ra=bits14-10；bit15 是 MSUB op 位 */
         if (ra == 0x1F) { /* MUL */
             uint64_t res = rd_r(e, rn) * rd_r(e, rm);
             rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));

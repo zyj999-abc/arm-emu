@@ -20,6 +20,7 @@ static uint64_t w2_pa = 0x41f70ff8ull, w2_val = ~0ull, w2_prevpc;
 /* 故障前最近指令环形缓冲（pc, insn） */
 static uint64_t rb_pc[64], rb_x30[64];
 static uint32_t rb_in[64];
+static uint64_t va2pa(emu64 *e, uint64_t va);
 static unsigned rb_n;
 static void hook(void *user) {
     emu64 *e = user;
@@ -94,6 +95,15 @@ static void hook(void *user) {
                 (unsigned long long)e->pc, (unsigned long long)emu64_reg(e, 1),
                 (unsigned long long)emu64_reg(e, 0),
                 (unsigned long long)emu64_reg(e, 4));
+    /* put_dec_full8 入口观测：x1=val 应 < 10^8，抓第一个越契约值 */
+    if (e->pc == 0xffff800008cad4c0ull || e->pc == 0x40cad4c0ull) {
+        static int n_f8;
+        uint64_t v = emu64_reg(e, 1);
+        if (n_f8 < 8 && (v >= 100000000ull || n_f8 >= 4))
+            fprintf(stderr, "[pdf8] n=%d val=%llx buf=%llx\n", n_f8,
+                    (unsigned long long)v, (unsigned long long)emu64_reg(e, 0));
+        n_f8++;
+    }
     /* put_dec 入口观测：x0=buf，x1=被打印的 64 位值 */
     if (e->pc == 0xffff800008cad540ull || e->pc == 0x40cad540ull) {
         static int n_pd;
@@ -102,6 +112,75 @@ static void hook(void *user) {
                     (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 1),
                     (unsigned long long)emu64_reg(e, 30), n_pd);
     }
+    /* put_dec_full8 十进制转换算链逐点观测（r11）：umull→mul→msub→ldrh */
+    {
+        static const struct { uint64_t va, pa; const char *tag; } pd8[] = {
+            { 0xffff800008cad4d8ull, 0x40cad4d8ull, "umull"  },
+            { 0xffff800008cad4f8ull, 0x40cad4f8ull, "mul64"  },
+            { 0xffff800008cad4fcull, 0x40cad4fcull, "msub1"  },
+            { 0xffff800008cad504ull, 0x40cad504ull, "ldrh1"  },
+            { 0xffff800008cad508ull, 0x40cad508ull, "mul32"  },
+            { 0xffff800008cad510ull, 0x40cad510ull, "msub2"  },
+            { 0xffff800008cad518ull, 0x40cad518ull, "ldrh2"  },
+        };
+        for (size_t i = 0; i < sizeof(pd8) / sizeof(pd8[0]); i++) {
+            static int ns[sizeof(pd8) / sizeof(pd8[0])];
+            if (e->pc == pd8[i].va || e->pc == pd8[i].pa) {
+                if (ns[i]++ < 2)
+                    fprintf(stderr, "[pd8-%s] x1=%llx x2=%llx x5=%llx x6=%llx x7=%llx\n",
+                            pd8[i].tag,
+                            (unsigned long long)emu64_reg(e, 1),
+                            (unsigned long long)emu64_reg(e, 2),
+                            (unsigned long long)emu64_reg(e, 5),
+                            (unsigned long long)emu64_reg(e, 6),
+                            (unsigned long long)emu64_reg(e, 7));
+            }
+        }
+    }
+    /* fdt_check_header 入口：实测内核经 fixmap 读到的 DTB 头字节 */
+    if (e->pc == 0xffff800008c90c70ull || e->pc == 0x40c90c70ull) {
+        static int n_fch;
+        if (n_fch++ < 3) {
+            uint64_t dtv = emu64_reg(e, 0);
+            uint64_t pa = va2pa((emu64 *)e, dtv) & 0x0000FFFFFFFFFFFFull;
+            fprintf(stderr, "[fdt-chk] va=%llx pa=%llx magic=", (unsigned long long)dtv,
+                    (unsigned long long)pa);
+            if (pa && pa + 8 <= e->memsz)
+                for (int i = 0; i < 8; i++) fprintf(stderr, "%02x", e->mem[pa + i]);
+            fprintf(stderr, " totalsize=%08x\n", pa + 4 <= e->memsz
+                    ? (unsigned)(e->mem[pa+4]<<24 | e->mem[pa+5]<<16 | e->mem[pa+6]<<8 | e->mem[pa+7])
+                    : 0u);
+        }
+    }
+    /* fdt_check_header 内部：magic 实际读到什么 + 走到哪个出口 */
+    if (e->pc == 0xffff800008c90c9cull || e->pc == 0x40c90c9cull)
+        fprintf(stderr, "[fdt-rev1] w3(version)=%llx\n",
+                (unsigned long long)(emu64_reg(e, 3) & 0xFFFFFFFF));
+    if (e->pc == 0xffff800008c90cbcull || e->pc == 0x40c90cbcull)
+        fprintf(stderr, "[fdt-cmp] w2=%llx w0(lastcomp)=%llx nzcv=%x\n",
+                (unsigned long long)(emu64_reg(e, 2) & 0xFFFFFFFF),
+                (unsigned long long)(emu64_reg(e, 0) & 0xFFFFFFFF), e->nzcv);
+    if (e->pc == 0xffff800008c90c8cull || e->pc == 0x40c90c8cull)
+        fprintf(stderr, "[fdt-ldr] x1=%llx w2=%08x\n",
+                (unsigned long long)emu64_reg(e, 1),
+                (unsigned)(emu64_reg(e, 2) & 0xFFFFFFFFu));
+    if (e->pc == 0xffff800008c90c98ull || e->pc == 0x40c90c98ull) {
+        uint64_t pa = va2pa((emu64 *)e, emu64_reg(e, 1)) & 0x0000FFFFFFFFFFFFull;
+        fprintf(stderr, "[fdt-ver] w4raw=%08x mem[0x14..0x1c]=%02x%02x%02x%02x %02x%02x%02x%02x pa=%llx\n",
+                (unsigned)(emu64_reg(e, 4) & 0xFFFFFFFFu),
+                pa && pa + 0x1c <= e->memsz ? e->mem[pa+0x14] : 0, pa ? e->mem[pa+0x15] : 0,
+                pa ? e->mem[pa+0x16] : 0, pa ? e->mem[pa+0x17] : 0,
+                pa ? e->mem[pa+0x18] : 0, pa ? e->mem[pa+0x19] : 0,
+                pa ? e->mem[pa+0x1a] : 0, pa ? e->mem[pa+0x1b] : 0,
+                (unsigned long long)pa);
+    }
+    if (e->pc == 0xffff800008c90d68ull || e->pc == 0x40c90d68ull)
+        fprintf(stderr, "[fdt-ret] SUCCESS w0=0\n");
+    if ((e->pc == 0xffff800008c90d90ull || e->pc == 0x40c90d90ull ||
+         e->pc == 0xffff800008c90d98ull || e->pc == 0x40c90d98ull ||
+         e->pc == 0xffff800008c90da0ull || e->pc == 0x40c90da0ull ||
+         e->pc == 0xffff800008c90da8ull || e->pc == 0x40c90da8ull))
+        fprintf(stderr, "[fdt-fail] pc=%llx\n", (unsigned long long)e->pc);
     /* __strstr 入口观测：kaslr_early 的 cmdline 指针演变 */
     if (e->pc == 0xffff800009667134ull || e->pc == 0x41667134ull)
         fprintf(stderr, "[strstr] x0(hay)=%llx x1(needle)=%llx lr=%llx\n",
@@ -298,6 +377,28 @@ static void walk(emu64 *e, uint64_t va) {
         }
         table = desc & 0x0000FFFFFFFFF000ull;
     }
+}
+
+/* 静默 VA→PA（复用页表遍历逻辑，返回 0 表示失败） */
+static uint64_t va2pa(emu64 *e, uint64_t va) {
+    uint64_t root = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
+    root &= 0xFFFFFFFFF000ull;
+    if (!root) return 0;
+    static const int shifts[4] = {39, 30, 21, 12};
+    uint64_t table = root;
+    for (int lvl = 0; lvl < 4; lvl++) {
+        uint64_t off = table + ((va >> shifts[lvl]) & 0x1FF) * 8;
+        if (off + 8 > e->memsz) return 0;
+        uint64_t desc = 0;
+        for (int i = 0; i < 8; i++) desc |= (uint64_t)e->mem[off + i] << (8 * i);
+        if (!(desc & 1)) return 0;
+        if (lvl == 3 || !(desc & 2)) {
+            int bb = (lvl == 0) ? 12 : shifts[lvl];
+            return (desc & (~0ull << bb) & 0x0000FFFFFFFFFFFFFull) | (va & ((1ull << bb) - 1));
+        }
+        table = desc & 0x0000FFFFFFFFF000ull;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
