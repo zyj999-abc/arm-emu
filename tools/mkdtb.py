@@ -29,7 +29,7 @@ def pad4(buf: bytes) -> bytes:
 def u32(v): return struct.pack(">I", v)
 def u64(v): return struct.pack(">QQ", 0, v)  # address-cells=2: hi lo（基址 < 4G 时 hi=0）
 
-def build(mem_size: int, bootargs: str) -> bytes:
+def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     strings.clear(); strings_off.clear(); _strings_buf.clear()
     st = b""
 
@@ -40,10 +40,11 @@ def build(mem_size: int, bootargs: str) -> bytes:
     st += prop("#size-cells", u32(2))
     st += prop("interrupt-parent", u32(1))  # phandle 1 = /soc/intc
 
-    # /memory@0
-    st += u32(FDT_BEGIN_NODE) + b"memory@0\0"
+    # /memory@<base>（真机惯例：DRAM 从 0x40000000 起，内核装载基址依赖此约定）
+    st += u32(FDT_BEGIN_NODE) + ("memory@%x\0" % mem_base).encode()
     st += prop("device_type", b"memory\0")
-    st += prop("reg", u32(0) + u32(0) + u32(0) + u32(mem_size))
+    st += prop("reg", u32(mem_base >> 32) + u32(mem_base & 0xFFFFFFFF)
+               + u32(mem_size >> 32) + u32(mem_size & 0xFFFFFFFF))
     st += u32(FDT_END_NODE)
 
     # /chosen

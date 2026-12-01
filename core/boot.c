@@ -16,6 +16,10 @@
 
 #define ARM64_IMAGE_MAGIC   0x644D5241u   /* "ARM\x64" 小端 u32 */
 #define ARMEMU_DTB_ALIGN    4096
+/* 真机惯例：内核装载在 DRAM 基址 0x40000000（QEMU virt 同此值）。
+ * 内核自建页表/线性映射的 __pa 计算依赖该基址（曾因装载在 PA 0
+ * 致 TTBR1/init_pg_dir 指针整体偏低 0x40000000、fixmap 遍历失败）。 */
+#define ARMEMU_PHYS_BASE    0x40000000ull
 
 int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *out) {
     if (!img || !out) return -1;
@@ -31,7 +35,7 @@ int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *
     }
     out->text_offset = text_offset;
     out->image_size  = image_size ? image_size : size;
-    out->entry       = text_offset;   /* 平坦 RAM 基址 0 */
+    out->entry       = ARMEMU_PHYS_BASE + text_offset;   /* 装载在 DRAM 基址 */
     return 0;
 }
 
@@ -56,12 +60,13 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
         info.entry += (uint64_t)(off * 4) + 4;
     }
 
-    /* Image 装载到 RAM 基址 + text_offset */
-    memcpy(e->mem + info.text_offset, img, size);
+    /* Image 装载到 DRAM 基址 + text_offset */
+    if (ARMEMU_PHYS_BASE + info.text_offset + size > e->memsz) return -1;
+    memcpy(e->mem + ARMEMU_PHYS_BASE + info.text_offset, img, size);
 
     /* DTB 放在 Image 之后第一个 4K 对齐处 */
-    uint64_t dtb_addr = ((info.text_offset + size + ARMEMU_DTB_ALIGN - 1)
-                         & ~(uint64_t)(ARMEMU_DTB_ALIGN - 1));
+    uint64_t dtb_addr = ((ARMEMU_PHYS_BASE + info.text_offset + size
+                          + ARMEMU_DTB_ALIGN - 1) & ~(uint64_t)(ARMEMU_DTB_ALIGN - 1));
     if (dtb_addr + dtb_size > e->memsz) return -1;
     memcpy(e->mem + dtb_addr, dtb, dtb_size);
 

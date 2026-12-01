@@ -144,9 +144,51 @@ void emu64_on_output(emu64 *e, armemu_output_fn cb, void *user) { e->out_cb = cb
  * PA=text_offset（平坦模型为 0），故 PA = VA - 0xFFFF8000_0800_0000。
  * 注意不能写成 VA & 0x7FFFFFFF：那会保留 VA 低 32 位里的 0x08000000 位，
  * 使所有内核 VA 访存偏高 128MB（曾致 head.S 的 RELA 重定位写入全部丢失）。 */
+static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr);
+
+/* L3.2-B 客户机页表遍历（VMSA 简化模型）：SCTLR_EL1.M=1 后内核已启用自身页表，
+ * 访问 vmemmap/线性映射等非恒等 VA 区间必须真实遍历 TTBR 指向的页表。
+ * 4K granule、4 级（PGD→PUD→PMD→PTE），块描述符按所在级折算输出 PA。 */
+static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
+    if (pa + 8 > e->memsz || (pa & 7)) return -1;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
+    *out = v;
+    return 0;
+}
+
+static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
+    /* 48-bit VA：va[63:48] 全 1 → TTBR1（内核空间），否则 TTBR0（用户空间） */
+    uint64_t root = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
+    root &= 0xFFFFFFFFF000ull;             /* BADDR：bits[47:1]，4K 粒度取 bits[47:12] */
+    if (!root) return -1;
+    static const int shifts[4] = {39, 30, 21, 12};
+    uint64_t table = root;
+    for (int lvl = 0; lvl < 4; lvl++) {
+        uint64_t desc;
+        if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc))
+            return -1;
+        if (!(desc & 1)) return -1;        /* 无效项 */
+        if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
+            int block_bits = (lvl == 3) ? 12 : shifts[lvl + 1];
+            uint64_t outmask = ~0ull << block_bits;
+            *pa_out = (desc & outmask & 0x000FFFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
+            return 0;
+        }
+        table = desc & 0x000FFFFFFFFF000ull;  /* 下级表 PA */
+    }
+    return -1;
+}
+
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
+    if (e->sctlr_el1 & 1) {                /* MMU 已开：优先走客户机页表 */
+        uint64_t pa;
+        if (mmu_walk(e, addr, &pa) == 0) return pa;
+        /* 遍历失败：回落旧恒等规则（便于渐进排错），仍失败则按访存越界上报 */
+    }
+    /* 内核链接 VA 基址 0xFFFF8000_0800_0000 对应 DRAM 基址 0x4000_0000（见 boot.c） */
     if (addr >= 0xFFFF800008000000ull && addr < 0xFFFF800008000000ull + e->memsz)
-        return addr - 0xFFFF800008000000ull;
+        return addr - 0xFFFF800008000000ull + 0x40000000ull;
     if (addr >= 0xFFFF800000000000ull) addr &= 0x7FFFFFFFull;
     return addr;
 }

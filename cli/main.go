@@ -71,7 +71,7 @@ func bootCmd(args []string) {
 	path := args[0]
 	dtbPath, maxInsns := "", uint64(200_000_000)
 	traceEvery := uint64(0)
-	memsize := uint64(256 << 20)
+	memsize := uint64(1 << 30) + uint64(64<<20) /* DRAM 基址 0x40000000 + Image/DTB 空间 */
 	for i := 1; i < len(args); i++ {
 		switch args[i] {
 		case "--dtb":
