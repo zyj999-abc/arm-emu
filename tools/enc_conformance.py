@@ -61,6 +61,12 @@ CORPUS = [
     "mrs x15, cntvct_el0",
     "mrs x0, daif",
     "msr daif, x0",
+    "mrs x20, midr_el1",
+    "mrs x21, mpidr_el1",
+    "mrs x22, id_aa64mmfr0_el1",
+    "mrs x23, id_aa64pfr0_el1",
+    "mrs x24, id_aa64isar0_el1",
+    "mrs x25, ctr_el0",
     "msr daifset, #2",
     "msr daifclr, #2",
     "eret_placeholder_ignored",  # 占位：eret 无标签依赖，直接单测

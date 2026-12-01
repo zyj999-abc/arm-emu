@@ -51,6 +51,9 @@ struct emu64 {
     uint64_t hcr_el2, sctlr_el2, vttbr_el2, cnthctl_el2;
     uint64_t elr_el[4], spsr_el[4];
 
+    /* 只读标识/定时器寄存器（合理默认值，供内核早期探测） */
+    uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
+
     struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
     int nregions;
 

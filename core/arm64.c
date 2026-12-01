@@ -55,6 +55,18 @@ emu64 *emu64_new(size_t mem_size) {
     REG("spsr_el1",    0xD5384000u, 0,            &e->spsr_el[1]);
     REG("elr_el2",     0xD53C4020u, 0xD51C4020u, &e->elr_el[2]);
     REG("spsr_el2",    0xD53C4000u, 0xD51C4000u, &e->spsr_el[2]);
+    /* 只读标识寄存器（编码为 clang 实测基准；MSR 走非法指令路径） */
+    REG("midr_el1",        0xD5380000u, 0, &e->midr);
+    REG("mpidr_el1",       0xD53800A0u, 0, &e->mpidr);
+    REG("id_aa64pfr0_el1", 0xD5380400u, 0, &e->id_pfr0);
+    REG("id_aa64isar0_el1",0xD5380600u, 0, &e->id_isar0);
+    REG("id_aa64mmfr0_el1",0xD5380700u, 0, &e->id_mmfr0);
+    REG("ctr_el0",         0xD53B0020u, 0, &e->ctr_el0);
+    e->midr = 0x410FD080ull;      /* 伪装 Cortex-A72 系列 */
+    e->mpidr = 0x80000000ull;     /* 单核，bit31=1 */
+    e->id_pfr0 = 0x0000000000001111ull;  /* EL0/EL1/EL2 全 A64，无 EL3 */
+    e->id_isar0 = 0ull;
+    e->id_mmfr0 = 0x0000000000000021ull; /* 4K granule + 36 位物理地址 */
     REG("hcr_el2",     0xD53C1100u, 0xD51C1100u, &e->hcr_el2);
     REG("sctlr_el2",   0xD53C1000u, 0xD51C1000u, &e->sctlr_el2);
     REG("vbar_el2",    0xD53CC000u, 0xD51CC000u, &e->vbar_el2);

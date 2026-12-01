@@ -337,7 +337,10 @@ class RefModel:
         self.sysregs = {"sctlr_el1": 0, "tcr_el1": 0, "ttbr0_el1": 0, "ttbr1_el1": 0,
                         "mair_el1": 0, "vbar_el1": 0, "cntfrq_el0": 0, "cntpct_el0": 0,
                         "cntvct_el0": 0, "sp_el0": 0, "hcr_el2": 0, "sctlr_el2": 0,
-                        "vbar_el2": 0, "vttbr_el2": 0, "cnthctl_el2": 0}
+                        "vbar_el2": 0, "vttbr_el2": 0, "cnthctl_el2": 0,
+                        "midr_el1": 0x410FD080, "mpidr_el1": 0x80000000,
+                        "id_aa64pfr0_el1": 0x1111, "id_aa64isar0_el1": 0,
+                        "id_aa64mmfr0_el1": 0x21, "ctr_el0": 0}
         self.cycles = 0
         self.irq_pending = False
         self.fiq_pending = False
@@ -470,7 +473,14 @@ class RefModel:
                      "currentel": (0xD5384240, None), "hcr_el2": (0xD53C1100, 0xD51C1100),
                      "sctlr_el2": (0xD53C1000, 0xD51C1000), "vbar_el2": (0xD53CC000, 0xD51CC000),
                      "vttbr_el2": (0xD53C2100, 0xD51C2100), "cnthctl_el2": (0xD53CE100, 0xD51CE100),
-                     "daif": (0xD53B4220, 0xD51B4220)}
+                     "daif": (0xD53B4220, 0xD51B4220),
+                     "midr_el1": (0xD5380000, None), "mpidr_el1": (0xD53800A0, None),
+                     "id_aa64pfr0_el1": (0xD5380400, None),
+                     "id_aa64isar0_el1": (0xD5380600, None),
+                     "id_aa64mmfr0_el1": (0xD5380700, None),
+                     "ctr_el0": (0xD53B0020, None),
+                     "elr_el2": (0xD53C4020, 0xD51C4020),
+                     "spsr_el2": (0xD53C4000, 0xD51C4000)}
             hit = None
             for name, (m, ms) in table.items():
                 if pat in (m & 0xFFFFFFE0, (ms & 0xFFFFFFE0) if ms else -1):

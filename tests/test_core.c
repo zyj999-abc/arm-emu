@@ -345,6 +345,34 @@ static void test_ldp_adrp(void) {
     emu64_free(e);
 }
 
+/* ---------- 只读标识寄存器（L3.2） ---------- */
+static void test_ro_sysregs(void) {
+    printf("== test_ro_sysregs\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0xD53800A0u | 1u);            /* mrs x1, mpidr_el1 */
+    emit(&p, 0xD5380000u | 2u);            /* mrs x2, midr_el1 */
+    emit(&p, 0xD5380400u | 3u);            /* mrs x3, id_aa64pfr0_el1 */
+    emit(&p, 0xD5380700u | 4u);            /* mrs x4, id_aa64mmfr0_el1 */
+    emit(&p, 0xD53B0020u | 5u);            /* mrs x5, ctr_el0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x80000000ull, "mpidr_el1 单核默认值");
+    CHECK(emu64_reg(e, 2) == 0x410FD080ull, "midr_el1 默认值");
+    CHECK(emu64_reg(e, 3) == 0x1111ull, "id_aa64pfr0_el1 EL0/1/2 A64");
+    CHECK(emu64_reg(e, 4) == 0x21ull, "id_aa64mmfr0_el1 4K+36bit");
+    emu64_free(e);
+
+    /* 写只读寄存器 → 非法指令 */
+    e = mk();
+    prog q = {0};
+    emit(&q, 0xD53800A0u | 1u);            /* mrs x1, mpidr_el1 */
+    emit(&q, 0xD51800A0u | 1u);            /* msr mpidr_el1, x1 → 非法 */
+    emu64_load(e, q.buf, q.n, ENTRY);
+    CHECK(emu64_run(e, ENTRY, 100) == -1, "msr 只读寄存器报非法");
+    emu64_free(e);
+}
+
 int main(void) {
     test_mov_wide();
     test_flags();
@@ -355,6 +383,7 @@ int main(void) {
     test_call_branch();
     test_semihost();
     test_sysreg();
+    test_ro_sysregs();
     test_illegal();
     test_exception();
     printf("----\nfailures = %d\n", failures);

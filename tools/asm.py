@@ -37,6 +37,10 @@ SYSREGS = {
     "sctlr_el2": (0xD53C1000, 0xD51C1000), "vbar_el2": (0xD53CC000, 0xD51CC000),
     "vttbr_el2": (0xD53C2100, 0xD51C2100), "cnthctl_el2": (0xD53CE100, 0xD51CE100),
     "daif": (0xD53B4220, 0xD51B4220),
+    "midr_el1": (0xD5380000, None), "mpidr_el1": (0xD53800A0, None),
+    "id_aa64pfr0_el1": (0xD5380400, None), "id_aa64isar0_el1": (0xD5380600, None),
+    "id_aa64mmfr0_el1": (0xD5380700, None), "ctr_el0": (0xD53B0020, None),
+    "elr_el2": (0xD53C4020, 0xD51C4020), "spsr_el2": (0xD53C4000, 0xD51C4000),
 }
 
 
