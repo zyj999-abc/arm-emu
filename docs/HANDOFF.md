@@ -44,8 +44,9 @@
   ② 连带修复 r24 别名缺陷：DBGBVR 与 DBGWVR 共用 `dbgregs[48+n]` 同一存储槽，写一个污染另一个；dbgregs 扩到 80，DBGBVR 独立分区 64+n。
   ③ r24 主体（本轮一并提交 `5d26055`）：寄存器偏移访存的偏移宽度由 option 字段决定（UXTX/SXTX 64 位，不得用 sf mask 截断——内核 per-cpu `ldrb w5,[x8,x1]`（x1=tpidr 高 32 位全 1）旧实现截断致 mod_node_state cmpxchg 空转 10.5 亿次）；合法化 option 0/1/4/5（UXTB/UXTH/SXTB/SXTH）；debug 断点四族（DBGBCR/DBGBVR/DBGWVR/DBGWCR 0..15，op0=2/CRn=0）注册，sysregs 容量 128→256；双向单测 test_regoff64（64 位偏移正向 + UXTW 32 位截断反向 + UXTB/SXTB）。
   ④ make check 全绿（单元 failures=0 / 差分 9/9 / 编码 53/53 / fdt_check 双向 / memguard 7/7）；探针 diag_pc24（新增）/diag_hist24（P2 观测点）clang 手动重编。
-  ⑤ 实测：boot-r25.log（100 亿预算后台）续跑，见结束后报告；目标 initramfs unpack / Run /init（L3 收尾，未达成）。途中缺指令/寄存器按「探针→语义缺口→双向单测→boot 回归」同法闭环；未注册系统寄存器由兜底放行并留警告行，注意从日志甄别真缺口。
-  证据：build/boot-r25.log、tests/test_core.c（test_regoff64）、commit `5d26055`。
+  ⑤ 实测链：boot-r25.log（100 亿预算，停点 0xffff8000085e7b94=mpihelp_addmul_1 `adc x0,x4,x3`=0x9A030080 非法指令）→ **ADC/SBC/ADCS/SBCS 进位链补齐（commit `ad004d6`，门=bits28-21==0xD0，opc 分流；门用 0x4D0 域会与 32 位 SBCS 冲突，教训）** → 双向单测 test_adc_sbc（adcs 环绕进位→adc 接力、sbc 借位、32 位形式；同模拟器跨 run_prog 残留 C 需显式 adds 清零）→ **boot-r25c.log（100 亿预算耗尽 rc=1 err=0 正常执行，pc=0xffff8000086a3fb0=quirk_reset_lenovo_thinkpad_p50_nvgpu，drivers/pci/quirks.c:6005）**——内核越过 mod_node_state/vgaarb 深入 PCI quirks 初始化。途中缺指令/寄存器按「探针→语义缺口→双向单测→boot 回归」同法闭环；未注册系统寄存器由兜底放行并留警告行（本预算内零兜底警告），注意从日志甄别真缺口。
+  ⑥ 下轮起点：内核停在 PCI 初始化深水区（quirks），预算耗尽 err=0 正常执行——①直接加大 --max 或分段续跑，目标 initramfs unpack / Run /init（L3 收尾，未达成）；②注意本机实测 100 亿条约 22 分钟、日志有块缓冲（运行中 tail 看不到新行，属正常）；③途中缺指令按同法闭环。
+  证据：build/boot-r25.log、build/boot-r25c.log、build/check-r25.log（全绿）、tests/test_core.c（test_regoff64/test_adc_sbc）、commit `5d26055`/`ad004d6`。
 
 - 2026-12-02 · B 账号（r23）· **🖥️ EXTR 收尾 + BPF 卡点三连根因闭环（32 位 ASR 符号扩展位 + osdlr/oslar 编码 + 寄存器偏移 opc=3）：内核越过 ptp_classifier_init/clear_os_lock/vmstat 推进至 mod_node_state 正常执行（100 亿条时间片耗尽 err=0，无 BUG/非法指令）**。Run /init 未达成。commit `c4644ac`（EXTR）+ `aea2196`（BPF 三连）。
   ① EXTR 收尾（r22 遗留）：imr 位段从 bits21:16 纠正为 bits15:10（内核 link_path_walk 实测 extr x5,x5,x2,#32=0x93C280A5），补 test_extr（extr 拼接 + ROR 别名 extr Rn=Rm，lsb 在 bits15:10——首版手推 ROR 编码 imms=0x3F 错两次，以内核实测为准）。make check 全绿后提交。
