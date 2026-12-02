@@ -1491,6 +1491,39 @@ static void test_ldtr_sttr(void) {
     emu64_free(e);
 }
 
+static void test_simd_ldp_stp(void) {
+    printf("== test_simd_ldp_stp\n");
+    emu64 *e = mk();
+    /* ldp q0,q1,[x1]（0xAD400400，clang 对拍）+ stp q0,q1,[x1,#32]
+     * （0xAD010421）往返：fp 寄存器文件经内存搬运后数据不变 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 4, 0x7788, 0));
+    emit(&p, movk(1, 4, 0x5566, 1));
+    emit(&p, movk(1, 4, 0x3344, 2));
+    emit(&p, movk(1, 4, 0x1122, 3));        /* x4 = 0x1122334455667788 */
+    emit(&p, str_x(4, 1, 0));
+    emit(&p, str_x(4, 1, 8));               /* [x1]..[x1+15] = x4 */
+    emit(&p, movz(1, 5, 0xFF00, 0));
+    emit(&p, movk(1, 5, 0xDDCC, 1));
+    emit(&p, movk(1, 5, 0xBBAA, 2));
+    emit(&p, movk(1, 5, 0x9988, 3));        /* x5 = 0x9988AABBCCDDEEFF */
+    emit(&p, str_x(5, 1, 16));
+    emit(&p, str_x(5, 1, 24));              /* [x1+16]..[x1+31] = x5 */
+    emit(&p, 0xAD400420u);                  /* ldp q0,q1,[x1] */
+    emit(&p, 0xAD010420u);                  /* stp q0,q1,[x1,#32] */
+    emit(&p, ldr_x(7, 1, 32));
+    emit(&p, ldr_x(8, 1, 48));
+    emit(&p, str_x(7, 21, 0));
+    emit(&p, str_x(8, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 7) == 0x1122334455667788ull, "ldp q0/q1 + stp q0/q1：q0 往返");
+    CHECK(emu64_reg(e, 8) == 0x9988BBAADDCCFF00ull, "ldp q0/q1 + stp q0/q1：q1 往返");
+    emu64_free(e);
+}
+
 static void test_bfi_top(void) {
     printf("== test_bfi_top\n");
     emu64 *e = mk();
@@ -1656,6 +1689,7 @@ int main(void) {    test_add_sp_reg();
     test_adc_sbc();
     test_bfi_top();
     test_ldtr_sttr();
+    test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

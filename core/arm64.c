@@ -949,8 +949,51 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- ADR / ADRP（PC 相对页寻址） --- */
+    /* --- LDP / STP（SIMD/FP：V=1；r26）---
+     * 内核 fpsimd_load_state/save_state（fork/信号路径）实测 ldp q0,q1,[x0] /
+     * stp q 同型。opc：00=S(4B) 01=D(8B) 10=Q(16B)，L=bit22 区分存取。
+     * 值存取模拟器内 FP 寄存器文件 fregs[32]（128 位/个）。 --- */
+    if (((insn >> 26) & 1) == 1 && ((insn >> 27) & 7) == 5) {
+        uint32_t opc = (insn >> 30) & 3;
+        int L = (insn >> 22) & 1;
+        int mode = (insn >> 23) & 3;
+        uint32_t rn = fld(insn, 9, 5), rt = insn & 31, rt2 = fld(insn, 14, 10);
+        int sz = (opc == 0) ? 4 : (opc == 1) ? 8 : 16;
+        int64_t imm = sext(fld(insn, 21, 15), 7) * sz;
+        uint64_t addr = base_r(e, rn);
+        if (mode == 3) {
+            addr += imm;
+            base_w(e, rn, addr);
+        } else if (mode == 1) {
+            base_w(e, rn, base_r(e, rn) + imm);
+        } else if (mode == 2) {
+            addr += imm;
+        } else {
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        if (opc == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int ok = 1;
+        for (int i = 0; i < 2 && ok; i++) {
+            uint8_t *freg = e->fregs[i ? rt2 : rt];
+            uint64_t a = addr + (uint64_t)i * (uint64_t)sz;
+            /* 逐 ≤8 字节块搬运（mem_read/mem_write 单次上限 8 字节） */
+            for (int off = 0; off < sz && ok; off += 8) {
+                int chunk = (sz - off) < 8 ? (sz - off) : 8;
+                uint64_t v = 0;
+                if (L) {
+                    ok = mem_read(e, a + off, chunk, &v) == 0;
+                    if (ok) memcpy(freg + off, &v, chunk);
+                } else {
+                    memcpy(&v, freg + off, chunk);
+                    ok = mem_write(e, a + off, chunk, v) == 0;
+                }
+            }
+        }
+        if (!ok) return -1;
+        e->pc = next; return 0;
+    }
     if ((insn & 0x1F000000u) == 0x10000000u) {
+        /* --- ADR / ADRP（PC 相对页寻址） --- */
         uint64_t immlo = fld(insn, 30, 29);
         uint64_t immhi = fld(insn, 23, 5);
         int64_t imm = sext((immhi << 2) | immlo, 21);

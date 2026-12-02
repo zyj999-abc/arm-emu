@@ -58,6 +58,9 @@ struct emu64 {
     uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
     uint64_t vbar_el2;
     uint64_t cntfrq_el0, cntpct_el0, cntvct_el0;
+    /* r26：SIMD/FP 寄存器文件 v0-v31（128 位/个）——内核 fpsimd_save/load_state
+     * 的 LDP/STP q 形式与用户态 NEON 使用；fpcr/fpsr 走 sysreg 表 */
+    uint8_t  fregs[32][16];
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
     uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
     uint64_t sp_el0;
