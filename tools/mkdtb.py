@@ -102,7 +102,29 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += prop("compatible", b"arm,sp804\0arm,primecell\0")
     st += prop("reg", u32(0x0A000000) + u32(0x1000))
     st += prop("interrupts", u32(0) + u32(4) + u32(4))  # IRQ 36
-    st += prop("clocks", u32(24000000))
+    st += prop("clocks", u32(2))           # phandle 2 = /soc/clock24m（r20：原误引 clock-frequency 值 24000000）
+    st += prop("clock-names", b"apb_pclk\0")
+    st += u32(FDT_END_NODE)
+
+    # /soc/clock24m（fixed-clock，SP804 的 clock provider）
+    st += node_open(b"clock24m\0")
+    st += prop("compatible", b"fixed-clock\0")
+    st += prop("#clock-cells", u32(0))
+    st += prop("clock-frequency", u32(24000000))
+    st += prop("phandle", u32(2))
+    st += u32(FDT_END_NODE)
+
+    # /timer（arm64 time_init 必需：architected timer；缺节点 → timer_probe
+    # no matching timers → Kernel panic "Unable to initialise architected timer"，r20 卡点）
+    # PPI 编码 3 元组 <type=1 PPI, hwirq=GIC PPI 号（-16 偏移）, flags>：
+    # 13=sec-phys 14=phys 11=virt 10=hyp-ns；0xf08 = level-low + PPI 语义
+    st += node_open(b"timer\0")
+    st += prop("compatible", b"arm,armv8-timer\0")
+    st += prop("interrupt-parent", u32(1))
+    st += prop("interrupts", u32(1) + u32(13) + u32(0xF08)
+               + u32(1) + u32(14) + u32(0xF08)
+               + u32(1) + u32(11) + u32(0xF08)
+               + u32(1) + u32(10) + u32(0xF08))
     st += u32(FDT_END_NODE)
 
     # /soc/intc（GICv2）
@@ -112,6 +134,7 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += prop("interrupt-controller", b"")
     st += prop("#interrupt-cells", u32(3))
     st += prop("#address-cells", u32(0))
+    st += prop("phandle", u32(1))          # r20：根节点 interrupt-parent=1 的引用目标（原缺失）
     st += u32(FDT_END_NODE)
 
     st += u32(FDT_END_NODE)   # /soc

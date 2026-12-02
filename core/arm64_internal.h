@@ -55,6 +55,8 @@ struct emu64 {
     uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
     uint64_t vbar_el2;
     uint64_t cntfrq_el0, cntpct_el0, cntvct_el0;
+    uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
+    uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
     uint64_t sp_el0;
     uint64_t hcr_el2, sctlr_el2, vttbr_el2, cnthctl_el2;
     uint64_t elr_el[4], spsr_el[4];

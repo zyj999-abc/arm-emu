@@ -55,6 +55,15 @@ emu64 *emu64_new(size_t mem_size) {
     REG("cntfrq_el0",  0xD53BE000u, 0xD51BE000u, &e->cntfrq_el0);
     REG("cntpct_el0",  0xD53BE020u, 0,            &e->cntpct_el0);
     REG("cntvct_el0",  0xD53BE040u, 0,            &e->cntvct_el0);
+    /* architected timer寄存器族（r20：内核 arch_timer 实测编码对拍——
+     * cntp_ctl=0xD53BE220、cntp_cval=0xD53BE240；TVAL 语义未做差值换算前先直存） */
+    REG("cntp_tval_el0", 0xD53BE200u, 0xD51BE200u, &e->cntp_cval);
+    REG("cntp_ctl_el0",  0xD53BE220u, 0xD51BE220u, &e->cntp_ctl);
+    REG("cntp_cval_el0", 0xD53BE240u, 0xD51BE240u, &e->cntp_cval);
+    REG("cntv_tval_el0", 0xD53BE300u, 0xD51BE300u, &e->cntv_cval);
+    REG("cntv_ctl_el0",  0xD53BE320u, 0xD51BE320u, &e->cntv_ctl);
+    REG("cntv_cval_el0", 0xD53BE340u, 0xD51BE340u, &e->cntv_cval);
+    REG("cntkctl_el1",   0xD538E100u, 0xD518E100u, &e->cntkctl_el1); /* arch_counter_set_user_access 实测路径 */
     REG("sp_el0",      0xD5384100u, 0xD5184100u, &e->sp_el0);
     REG("elr_el1",     0xD5384020u, 0xD5184020u, &e->elr_el[1]);
     REG("spsr_el1",    0xD5384000u, 0,            &e->spsr_el[1]);
@@ -1144,13 +1153,17 @@ static int step(emu64 *e) {
             /* 符号扩展加载：LDRSB/LDRSH/LDRSW（内核 vsnprintf 打横幅实测
              * ldrsh x0,[x1,#3]=0x79C00C20，size=01 opc=11；opc=2 目标 32 位，
              * opc=3 目标 64 位） */
+            /* 符号扩展加载：LDRSB/LDRSH/LDRSW。正确映射（capstone 实证）：
+             * opc=2 → Xt（64 位符号扩展，含 LDRSW size=10；size=11 时为 PRFM），
+             * opc=3 → Wt（32 位目标，高 32 位清零）。r12 原实现把两者写反，
+             * 因内核 32 位读回只见低半而未暴露。 */
             uint64_t v = 0;
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             uint64_t ext;                    /* 符号扩展到 64 位 */
             if (size == 0) ext = (uint64_t)(int64_t)(int8_t)v;
             else if (size == 1) ext = (uint64_t)(int64_t)(int16_t)v;
             else ext = (uint64_t)(int64_t)(int32_t)v;
-            if (opc == 2) ext &= 0xFFFFFFFFu; /* 32 位目标：高 32 位清零 */
+            if (opc == 3) ext &= 0xFFFFFFFFu; /* Wt 目标：高 32 位清零 */
             rd_w(e, rt, ext);
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
@@ -1188,14 +1201,15 @@ static int step(emu64 *e) {
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             if (size == 2) v &= 0xFFFFFFFFu;
             rd_w(e, rt, v);
-        } else if (opc == 2) { /* LDRSB/LDRSH/LDRSW：符号扩展，目标 32 位 */
+        } else if (opc == 2 || opc == 3) { /* LDRSB/LDRSH/LDRSW：opc=2→Xt 64 位，opc=3→Wt 32 位 */
             uint64_t v = 0;
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             uint64_t ext;
             if (size == 0) ext = (uint64_t)(int64_t)(int8_t)v;
             else if (size == 1) ext = (uint64_t)(int64_t)(int16_t)v;
             else ext = (uint64_t)(int64_t)(int32_t)v;
-            rd_w(e, rt, ext & 0xFFFFFFFFu);
+            if (opc == 3) ext &= 0xFFFFFFFFu; /* Wt 目标：高 32 位清零 */
+            rd_w(e, rt, ext);
         } else if (opc == 0) {        /* STR */
             uint64_t v = rd_r(e, rt);
             if (bytes == 4) v &= 0xFFFFFFFFu;
@@ -1204,15 +1218,16 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- LDR / STR（imm9：pre/post-index 与 unscaled；mode=10 未实现） --- */
-    if (((insn >> 24) & 0x3F) == 0x38 && ((insn >> 26) & 1) == 0) {
+    /* --- LDR / STR（imm9：pre/post-index 与 unscaled；mode=10 未实现） ---
+     * bit21 必须为 0：bit21=1 的同域编码是 LSE 原子 LDADD/STADD 族，不得被本块吞掉（r17 教训） --- */
+    if (((insn >> 24) & 0x3F) == 0x38 && ((insn >> 26) & 1) == 0 && ((insn >> 21) & 1) == 0) {
         uint32_t size = (insn >> 30) & 3;
         uint32_t opc = (insn >> 22) & 3;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
         int64_t imm9 = sext(fld(insn, 20, 12), 9);
         uint32_t mode = (insn >> 10) & 3;    /* 00=unscaled(LDUR/STUR) 01=post 11=pre */
-        if (size == 1 || mode == 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-        int bytes = (size == 0) ? 1 : (size == 2) ? 4 : 8;
+        if (mode == 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         uint64_t addr = base_r(e, rn);
         if (mode == 3 || mode == 0) addr += imm9; /* pre-index 与 unscaled：基址+偏移 */
         uint64_t v = 0;
@@ -1223,8 +1238,22 @@ static int step(emu64 *e) {
             if (ok) rd_w(e, rt, v);
         } else if (opc == 0) {
             v = rd_r(e, rt);
-            if (bytes == 4) v &= 0xFFFFFFFFu;
+            if (bytes < 8) v &= (1ull << (8 * bytes)) - 1;
             ok = mem_write(e, addr, bytes, v) == 0;
+        } else if (opc == 2 && size == 3) {
+            /* PRFM（imm9）：预取提示，空操作 */
+        } else if (opc == 3 || opc == 2) {
+            /* 符号扩展加载 imm9 形式：LDRSB/LDRSH/LDRSW（内核 jump_label
+             * jump_entry_target 实测 ldrsw x3,[x1,#4]!=0xB8405E43） */
+            ok = mem_read(e, addr, bytes, &v) == 0;
+            if (ok) {
+                uint64_t ext;
+                if (size == 0) ext = (uint64_t)(int64_t)(int8_t)v;
+                else if (size == 1) ext = (uint64_t)(int64_t)(int16_t)v;
+                else ext = (uint64_t)(int64_t)(int32_t)v;
+                if (opc == 3) ext &= 0xFFFFFFFFu; /* Wt 目标：高 32 位清零（opc=2 Xt 保持 64 位符号扩展） */
+                rd_w(e, rt, ext);
+            }
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
