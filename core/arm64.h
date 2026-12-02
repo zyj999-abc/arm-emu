@@ -64,6 +64,16 @@ uint32_t emu64_daif(const emu64 *e);
 /* 每执行一步后的回调（设备模型用来推进定时器、拉高中断线） */
 void    emu64_set_step_hook(emu64 *e, void (*fn)(void *user), void *user);
 
+/* 访存观测 hook（r18 诊断）：每次 mem_read/mem_write 翻译后回调，
+ * walked=1 表示客户机页表遍历（mmu_walk）成功，0 表示 legacy 回落翻译 */
+typedef void (*armemu_mem_hook_fn)(void *user, uint64_t va, uint64_t pa,
+                                   int bytes, uint64_t val, int is_write,
+                                   int walked);
+void    emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user);
+
+/* 诊断：按 mmu_walk 同路径 dump 某VA 的四级描述符（返回 mmu_walk 的结果码） */
+int     armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]);
+
 /* ---- L3 引导协议层（core/boot.c） ---- */
 typedef struct {
     uint64_t text_offset;   /* Image 头 0x08：代码段相对 RAM 基址偏移（2M 对齐） */

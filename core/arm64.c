@@ -241,7 +241,12 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
     return addr;
 }
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
-    addr = mmu_boot_translate(e, addr);
+    uint64_t va = addr;
+    int walked = 0;
+    if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
+    else addr = mmu_boot_translate(e, addr);
+    if (e->mem_hook)
+        e->mem_hook(e->mem_hook_user, va, addr, bytes, 0, 0, walked);
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -256,7 +261,12 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     return 0;
 }
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
-    addr = mmu_boot_translate(e, addr);
+    uint64_t va = addr;
+    int walked = 0;
+    if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
+    else addr = mmu_boot_translate(e, addr);
+    if (e->mem_hook)
+        e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -579,7 +589,10 @@ static int step(emu64 *e) {
     if (((insn >> 24) & 0x1F) == 0x0B) {
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
-        uint64_t a = rd_r(e, rn);
+        /* 寄存器形式：Rn=31 为 SP（S=1 的 ADDS/SUBS 例外，为 XZR）。
+         * 曾用 rd_r(31)=0：内核 aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，
+         * ftrace_init_nop 校验读回 0 → -EINVAL → ftrace_bug（r18 实测） */
+        uint64_t a = s ? rd_r(e, rn) : base_r(e, rn);
         uint64_t b;
         if ((insn >> 21) & 1) {
             /* 扩展寄存器形式：add/sub x6,x5,w6,sxth#2 —— bit21=1，
@@ -617,7 +630,8 @@ static int step(emu64 *e) {
         }
         res &= mask;
         if (s) set_flags(e, res, carry, ovf, is64);
-        rd_w(e, rd, res);
+        if (s) rd_w(e, rd, res);   /* ADDS/SUBS：Rd=31 → XZR */
+        else   base_w(e, rd, res); /* ADD/SUB：Rd=31 → SP */
         e->pc = next; return 0;
     }
     if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数 */
@@ -1279,6 +1293,24 @@ uint64_t emu64_cycles(const emu64 *e) { return e->cycles; }
 uint32_t emu64_daif(const emu64 *e) { return (uint32_t)(e->daif & 0xF); }
 void emu64_set_step_hook(emu64 *e, void (*fn)(void *user), void *user) {
     e->step_hook = fn; e->step_hook_user = user;
+}
+void emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user) {
+    e->mem_hook = fn; e->mem_hook_user = user;
+}
+
+int armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]) {
+    uint64_t table = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
+    static const int shifts[4] = {39, 30, 21, 12};
+    table &= 0xFFFFFFFFF000ull;
+    if (!table) return -1;
+    for (int lvl = 0; lvl < 4; lvl++) {
+        if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc[lvl]))
+            return -1;
+        if (!(desc[lvl] & 1)) return -1;
+        if (lvl == 3 || !(desc[lvl] & 2)) return 0;
+        table = desc[lvl] & 0x0000FFFFFFFFF000ull;
+    }
+    return 0;
 }
 
 /* 对外运行接口 */

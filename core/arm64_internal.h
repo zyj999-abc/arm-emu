@@ -38,6 +38,12 @@ struct emu64 {
     void (*step_hook)(void *user);       /* 每步回调（设备模型计时/中断源） */
     void *step_hook_user;
 
+    /* 访存观测 hook（r18 诊断用，未设置零开销）：va=翻译前 VA，pa=翻译后 PA，
+     * walked=1 表示 mmu_walk 成功、0 表示走了 legacy 回落（探针据此分辨翻译路径） */
+    void (*mem_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
+                     uint64_t val, int is_write, int walked);
+    void *mem_hook_user;
+
     struct sysreg {
         const char *name;
         uint32_t mrs_pat;

@@ -110,6 +110,43 @@ static void test_mov_wide(void) {
     emu64_free(e);
 }
 
+/* ---------- ADD/SUB 寄存器形式 SP 语义（r18 ftrace 卡点根因） ----------
+ * ARMv8：寄存器形式 ADD/SUB（S=0）Rn=31/Rd=31 为 SP；ADDS/SUBS（S=1）为 XZR。
+ * 曾把 Rn=31 当 XZR：内核 aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，
+ * ftrace_init_nop 校验读回 0 → -EINVAL → ftrace_bug（r18 实测） */
+static uint32_t add_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0x8B000000u : 0x0B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t sub_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xCB000000u : 0x4B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static void test_add_sp_reg(void) {
+    printf("== test_add_sp_reg\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* 正向：add x0, sp, x1 读到真实 SP（内核 aarch64_insn_read 的用法） */
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 8, 0));             /* x1 = 8 */
+    emit(&p, add_reg(1, 0, 31, 1));         /* x0 = sp + 8 */
+    emit(&p, str_x(0, 21, 0));
+    /* 反向 1：SUBS（S=1）Rn=31 必须读 XZR 而非 SP：0-8 = -8（若误读 SP=0x8000 结果完全不同） */
+    emit(&p, 0xEB0103C2u);                  /* subs x2, xzr, x1 */
+    emit(&p, str_x(2, 21, 8));
+    /* 反向 2：ADD（S=0）Rd=31 写 SP：sp += 1 */
+    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, add_reg(1, 31, 31, 1));        /* sp = sp + 1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r0, r2;
+    memcpy(&r0, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r2, emu64_mem(e) + 0x8008, 8);
+    CHECK(r0 == 0x8008ull, "add x0,sp,x1 读 SP（非 XZR）");
+    CHECK(r2 == 0xFFFFFFFFFFFFFFF8ull, "SUBS Rn=31 读 XZR（非 SP）");
+    CHECK(emu64_sp(e) == 0x8001ull, "add sp,sp,x1 写 SP（S=0 Rd=31）");
+    emu64_free(e);
+}
+
 /* ---------- 2. 标志位 ---------- */
 static void test_flags(void) {
     printf("== test_flags\n");
@@ -1167,6 +1204,7 @@ static void test_cache_sysregs(void) {
 }
 
 int main(void) {
+    test_add_sp_reg();
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();

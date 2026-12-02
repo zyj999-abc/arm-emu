@@ -194,9 +194,13 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
         if (nb > 0 && emu64_set_bug_table(e, offs, flags, nb) != 0) nb = 0;
     }
 
-    /* DTB 放在 Image 之后第一个 4K 对齐处 */
-    uint64_t dtb_addr = ((ARMEMU_PHYS_BASE + info.text_offset + size
-                          + ARMEMU_DTB_ALIGN - 1) & ~(uint64_t)(ARMEMU_DTB_ALIGN - 1));
+    /* DTB 放在内核真实内存占用之后留足余量。r18 实测：Image 文件尾 ==
+     * __kvm_nvhe_cur（nVHE BSS 起始），__primary_switched 清 nVHE BSS 会把
+     * 按文件尾放置的 DTB 清零 → fixmap_remap_fdt 报 invalid DTB。
+     * image_size（Image 头 0x10）覆盖内核全footprint，另留 16MB 防御后续段。 */
+    uint64_t dtb_addr = ((ARMEMU_PHYS_BASE + info.text_offset + info.image_size
+                          + 0x1000000ull)
+                         & ~(uint64_t)(ARMEMU_DTB_ALIGN - 1));
     if (dtb_addr + dtb_size > e->memsz) return -1;
     memcpy(e->mem + dtb_addr, dtb, dtb_size);
 
