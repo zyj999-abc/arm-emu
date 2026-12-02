@@ -35,6 +35,23 @@
 static const uint8_t uart_pid[8] = {0x11, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t uart_cid[4] = {0x0D, 0xF0, 0x05, 0xB1};
 
+/* 诊断 trace（r30）：ARMEMU_UART_TRACE=1 时输出 UART MMIO 读写流水，
+ * 用于观测内核 tty 层是否写 DR、是否使能 TXIM（探针证据通道） */
+static int uart_trace_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ARMEMU_UART_TRACE") ? 1 : 0;
+    return on;
+}
+static void uart_trace(const char *op, uint64_t off, uint64_t val) {
+    if (!uart_trace_on()) return;
+    if (off == UART_DR)
+        fprintf(stderr, "[uart %s DR] %llx '%c'\n", op, (unsigned long long)off,
+                (val >= 0x20 && val < 0x7F) ? (int)val : '.');
+    else
+        fprintf(stderr, "[uart %s 0x%03llx] %llx\n", op, (unsigned long long)off,
+                (unsigned long long)val);
+}
+
 struct pl011 {
     emu64 *e;
     char   rx[256];
@@ -64,6 +81,7 @@ static int uart_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
                 *val = 0;
             break;
     }
+    uart_trace("rd", off, *val);
     return 0;
 }
 
@@ -74,13 +92,17 @@ static int uart_wr(uint64_t off, int bytes, uint64_t val, void *user) {
         case UART_DR: {
             char s[2] = {(char)val, 0};
             if (u->e->out_cb) u->e->out_cb(s, u->e->out_user);
+            /* r30：TX 中断路径——模型 TX FIFO 立即排空，写 DR 即产生
+             * TXRIS（FIFO 低于阈值）；内核 tty 层等本中断继续发送 */
+            u->ris |= 0x20u;
             break;
         }
         case UART_CR: u->cr = (uint32_t)val; break;
-        case UART_IMSC: u->imsc = (uint32_t)(val & 0xF); break;
-        case UART_ICR: u->ris &= ~(uint32_t)(val & 0xF); break;
+        case UART_IMSC: u->imsc = (uint32_t)(val & 0x7FF); break;
+        case UART_ICR: u->ris &= ~(uint32_t)(val & 0x7FF); break;
         default: break;
     }
+    uart_trace("wr", off, val);
     return 0;
 }
 
@@ -310,10 +332,14 @@ static void machine_step(void *user) {
 
     if ((m->t0.control & TCTRL_IRQENA) && m->t0_ris)
         gic_set_pending(&m->gic, ARMEMU_IRQ_TIMER0);
-    if ((m->uart.rx_head != m->uart.rx_tail) && (m->uart.imsc & 0x1))
-        gic_set_pending(&m->gic, ARMEMU_IRQ_UART0);
-    else if (m->uart.rx_head == m->uart.rx_tail)
-        gic_clear_pending(&m->gic, ARMEMU_IRQ_UART0);
+    /* r30：UART 中断 = RX（有数据且 RXIM）或 TX（TXRIS 且 TXIM），电平语义 */
+    {
+        int uart_irq = 0;
+        if ((m->uart.rx_head != m->uart.rx_tail) && (m->uart.imsc & 0x1)) uart_irq = 1;
+        if ((m->uart.imsc & 0x20) && (m->uart.ris & 0x20)) uart_irq = 1;
+        if (uart_irq) gic_set_pending(&m->gic, ARMEMU_IRQ_UART0);
+        else          gic_clear_pending(&m->gic, ARMEMU_IRQ_UART0);
+    }
 }
 
 armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {

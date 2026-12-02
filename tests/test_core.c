@@ -1797,8 +1797,45 @@ static void test_pl011_pidcid(void) {
     emu64_free(e);
 }
 
+/* r30：PL011 TX 中断路径——写 DR 置 TXRIS(bit5)、TXIM(bit5) 使能后 GIC pending
+ * (IRQ 33) 置位、ICR 写清 TXRIS 并撤销 pending；IMSC 掩码上限 0x7FF */
+static void test_pl011_txirq(void) {
+    printf("== test_pl011_txirq\n");
+    emu64 *e = mk();
+    armemu_machine *m = armemu_machine_default(e);
+    if (!m) { fprintf(stderr, "machine alloc failed\n"); exit(2); }
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x900, 1));           /* x1 = 0x09000000（UART） */
+    emit(&p, 0xD2A10005u);                    /* x5 = 0x08000000（GICD） movz x5,#0x800,lsl#16 */
+    emit(&p, 0x52800402u);                    /* w2 = 0x20 (TXIM) */
+    emit(&p, 0xB9003822u);                    /* str w2,[x1,#0x38] IMSC=TXIM */
+    emit(&p, 0x52800822u);                    /* w2 = 'A' */
+    emit(&p, 0xB9000022u);                    /* str w2,[x1,#0x00] DR → TXRIS */
+    emit(&p, 0xB9403C23u);                    /* ldr w3,[x1,#0x3C] RIS */
+    emit(&p, 0xB9404024u);                    /* ldr w4,[x1,#0x40] MIS */
+    emit(&p, 0xB94204A6u);                    /* ldr w6,[x5,#0x204] GICD pending[1] */
+    emit(&p, 0x52800402u);                    /* w2 = 0x20 */
+    emit(&p, 0xB9004422u);                    /* str w2,[x1,#0x44] ICR 清 TX */
+    emit(&p, 0xB9403C29u);                    /* ldr w9,[x1,#0x3C] RIS 回读 */
+    emit(&p, 0xB94204AAu);                    /* ldr w10,[x5,#0x204] pending 回读 */
+    emit(&p, 0x52810002u);                    /* w2 = 0x800（越界位，反向） */
+    emit(&p, 0xB9003822u);                    /* str w2,[x1,#0x38] IMSC 越界写 */
+    emit(&p, 0xB9403827u);                    /* ldr w7,[x1,#0x38] IMSC 回读 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 3) == 0x20u, "写 DR 后 TXRIS(bit5) 置位");
+    CHECK(emu64_reg(e, 4) == 0x20u, "TXIM 使能后 MIS = 0x20");
+    CHECK(emu64_reg(e, 6) == 0x2u, "GIC pending[1] bit1 = IRQ33 置位");
+    CHECK(emu64_reg(e, 9) == 0u, "ICR 写清 TXRIS");
+    CHECK(emu64_reg(e, 10) == 0u, "ICR 清后 GIC pending 撤销（电平语义）");
+    CHECK(emu64_reg(e, 7) == 0u, "IMSC 写 0x800 越界位被掩（读回 0，不得保存）");
+    armemu_machine_free(m);
+    emu64_free(e);
+}
+
 int main(void) {    test_add_sp_reg();
     test_pl011_pidcid();
+    test_pl011_txirq();
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();
