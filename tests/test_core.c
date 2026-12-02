@@ -1460,6 +1460,37 @@ static void test_regoff64(void) {
 /* r25：ADC/SBC 进位链（内核 mpihelp_addmul_1 实测 adc x0,x4,x3=0x9A030080，
  * 大数乘法进位链，缺失即非法指令停机）。覆盖：ADCS 产生进位→ADC 接力、
  * SBC 借位（C=0 时再借 1）、32 位 ADCS 不污染高 32 位。目标寄存器避开 x0。 */
+static void test_ldtr_sttr(void) {
+    printf("== test_ldtr_sttr\n");
+    emu64 *e = mk();
+    /* STTR x3,[x6]（0xF80008C3，clang 对拍）：存 64 位到 [x6]，内存可读回 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 6, 0x8100, 0));        /* x6 = 0x8100 */
+    emit(&p, movz(1, 3, 0xBEEF, 0));
+    emit(&p, movk(1, 3, 0xCAFE, 1));        /* x3 = 0xCAFEBEEF */
+    emit(&p, 0xF80008C3u);                  /* sttr x3,[x6] */
+    emit(&p, ldr_x(5, 6, 0));               /* x5 = [x6] */
+    emit(&p, str_x(5, 21, 0));
+    /* LDTR x5,[x7]（0xF84008E5）：从 [x7] 载入 */
+    emit(&p, movz(1, 7, 0x8100, 0));        /* x7 = 0x8100（同址读回） */
+    emit(&p, 0xF84008E5u);                  /* ldtr x5,[x7] */
+    emit(&p, str_x(5, 21, 8));
+    /* STTR w4,[x8]（0xB8000904）：32 位存储，高 32 位不写入 */
+    emit(&p, movz(1, 8, 0x8108, 0));
+    emit(&p, movz(1, 4, 0x1234, 0));
+    emit(&p, movk(1, 4, 0x5678, 1));        /* x4 = 0x56781234 */
+    emit(&p, 0xB8000904u);                  /* sttr w4,[x8] */
+    emit(&p, ldr_x(6, 8, 0));               /* x6 = [x8]（高 32 位为 0） */
+    emit(&p, str_x(6, 21, 16));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0xCAFEBEEFull, "sttr x3,[x6]：64 位存储可读回");
+    CHECK(emu64_reg(e, 5) == 0xCAFEBEEFull, "ldtr x5,[x7]：同址载入一致");
+    CHECK(emu64_reg(e, 6) == 0x56781234ull, "sttr w4,[x8]：32 位存储高 32 位清零");
+    emu64_free(e);
+}
+
 static void test_bfi_top(void) {
     printf("== test_bfi_top\n");
     emu64 *e = mk();
@@ -1624,6 +1655,7 @@ int main(void) {    test_add_sp_reg();
     test_regoff64();
     test_adc_sbc();
     test_bfi_top();
+    test_ldtr_sttr();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

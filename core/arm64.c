@@ -1336,11 +1336,10 @@ static int step(emu64 *e) {
         uint32_t opc = (insn >> 22) & 3;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
         int64_t imm9 = sext(fld(insn, 20, 12), 9);
-        uint32_t mode = (insn >> 10) & 3;    /* 00=unscaled(LDUR/STUR) 01=post 11=pre */
-        if (mode == 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        uint32_t mode = (insn >> 10) & 3;    /* 00=unscaled(LDUR/STUR) 01=post 10=LDTR/STTR 11=pre */
         int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         uint64_t addr = base_r(e, rn);
-        if (mode == 3 || mode == 0) addr += imm9; /* pre-index 与 unscaled：基址+偏移 */
+        if (mode == 3 || mode == 0 || mode == 2) addr += imm9; /* pre/unscaled/LDTR-STTR：基址+偏移（mode=2 无写回，r26） */
         uint64_t v = 0;
         int ok = 1;
         if (opc == 1) {
