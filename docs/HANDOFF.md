@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r17：LSE 原子族 CAS/CASP/LDXP/STXP 闭环，内核越过 SLUB 空转推进到 ftrace 初始化；新卡点=ftrace 文本补丁写入未生效 → ftrace_bug）
+> 最近更新：2026-12-02（A 账号 r21：DC ZVA/TVAL/tpidrro/contextidr 四连修复，内核越过 prepare_lsm/LSM 全家推进到 VFS link_path_walk；新卡点=link_path_walk err=3 毒指针 x22）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,15 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · A 账号（r21）· **🖥️ 四连根因闭环（arch timer TVAL 差值语义 + DC ZVA 缺失 + tpidrro_el0 MSR 缺失 + contextidr_el1 编码错误）：内核越过 prepare_lsm/LSM 全家 → SMP up → VFS 路径解析推进**。未达成 L3 收尾（Run /init）。
+  ① 新卡点定位与修复链（探针 tools/diag_lsm21.c：mem hook 盯毒值写入 + step hook 抓毒值消费指令 + 故障时寄存器/页表 dump + 目标地址访问历史）：prepare_lsm 毒指针 x19=0x430372b44363b6b7 是 **SLUB set_freepointer 写入的 freelist 编码指针**（pc=0xffff80000836acf8，写 VA 0xffff00000256dac0），被 ordered_lsm_init 的 kcalloc 数组首元素读走——即 kmalloc 清零未生效。
+  ② 根因 1（core/arm64.c）：内核 memset 零填充大路径（size≥0x80 且 dczid DZP=0）用 **DC ZVA**（vmlinux 实测编码 0xD50B7420|Rt，mem 中 `dc zva,x8`@0x8c8e82c），r20 把 DC/IC/TLBI 族全当 NOP → kcalloc 数组从未清零，残留 freelist 编码值成毒指针。修复：DC ZVA 按 dczid BS=4 → 64B 对齐块写零（走 mmu_walk 翻译）。双向单测 test_dc_zva（块内清零/块外保留）。
+  ③ 根因 2：arch timer **TVAL 直存语义**（HANDOFF 上轮怀疑方向之一，实测非本轮毒指针直接来源但确为语义缺口）：CNTP/CNTV_TVAL 是 32 位有符号倒计时，r20 直存 CVAL 使读写出错。修复：读=CVAL−计数器、写=CVAL=计数器+(int32)TVAL；双向单测并入 test_arch_timer（正/负倒计时 + cntv 路径，注意 mrs 执行时计数器再走 1 tick 的边界）。
+  ④ 修复后内核越过 LSM 全家：**landlock/Yama/AppArmor/TOMOYO initialized、LSM support for eBPF active → Mount-cache**（boot-r21c/d）。随即新卡点 tls_thread_switch：①`msr tpidrro_el0` 只注册了 MRS（msr_pat=0）→ 补 MSR 编码 0xD51BD060；②`msr contextidr_el1` 注册编码错（0xD518D100，CRm=1/op2=0）→ 内核实测字节 0xD518D020（CRn=13,CRm=0,op2=1）纠正。双向单 test_tpidrro/test_contextidr。
+  ⑤ 修复后内核大幅推进（boot-r21e）：**smp: Brought up 1 node, 1 CPU → SMP: Total of 1 processors activated → CPU: All CPU(s) started at EL2 → alternatives: applying system-wide alternatives**，停于 VFS 路径解析。
+  ⑥ **下轮起点（新卡点）**：pc=0xffff8000083be000 = link_path_walk（fs/namei.c:2310），err=3 数据访存故障，停机指令 `ldrb w0,[x22]`——x22 为毒指针，形态同本轮（上游数据污染）。建议：①复用 tools/diag_lsm21.c 探针法（step hook 抓 x22 首次变毒值的指令 + mem hook 盯毒值写入方 + addr2line 回溯）；②注意 VFS/dentry/slab 路径与 DC ZVA 清零语义强相关，若再次出现"清零未生效"类毒值，优先核对该分配路径的 memset/memcpy 大小编分支；③内核已进 init 空间挂载前段，目标 initramfs unpack / Run /init（L3 收尾，未达成）。
+  证据：build/boot-r21.log（复现 r20f）、build/diag-r21*.log（诊断链 a–f）、build/boot-r21b/c/d/e.log（回归链）、tools/diag_lsm21.c、tests/test_core.c（test_dc_zva/test_tpidrro/test_contextidr + test_arch_timer 扩展）。
+
 - 2026-12-02 · A 账号（r20）· **🖥️ LDRSW imm9 形式缺失 + 符号扩展加载 opc 语义反转纠偏 + DTB timer 三缺陷闭环 + architected timer 寄存器族补齐；内核越过 RCU/IRQ → timer init → Calibrating delay → LSM 初始化推进**。未达成 L3 收尾（Run /init）。
   ① 新卡点定位：100 亿条 boot（build/boot-r20.log）在 NR_IRQS 后 err=1 快速停机，addr2line=jump_entry_target（jump_label 补丁路径），capstone 反汇编停点指令=`ldrsw x3,[x1,#4]!`（0xB8804C23，vmlinux 文件字节）——LDRSW/LDRSB/LDRSH 的 imm9 pre/post/unscaled 形式全部缺失（r12 只补了 imm12 与寄存器偏移形式）。
   ② 修复（core/arm64.c imm9 块）：补 opc=2/3 符号扩展加载分支与 PRFM 空操作；**imm9 门加 bit21==0 约束**——LSE 原子 LDADD 族（如 0xB8E10041）与 imm9 同域（bits29:24=0x38、V=0），bit21=1，不加约束会被新分支静默错执行成普通加载（r17 教训，反向单测覆盖）。

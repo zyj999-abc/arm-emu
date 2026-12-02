@@ -1295,10 +1295,89 @@ static void test_arch_timer(void) {
     CHECK(emu64_reg(e, 3) == 0, "cntp_ctl_el0 清 ENABLE（shutdown 路径）");
     CHECK(emu64_reg(e, 4) == 3, "cntkctl_el1 读写回环");
     emu64_free(e);
+
+    /* r21：TVAL 差值语义双向单测——读 = CVAL - 计数器当前值，写 = CVAL = 计数器 + (int32)TVAL */
+    emu64 *t = mk();
+    prog p2 = {0};
+    emit(&p2, movz(1, 0, 100, 0));          /* x0 = 100 */
+    emit(&p2, 0xD51BE200u);                 /* msr cntp_tval_el0, x0 → cval = cnt+100 */
+    emit(&p2, 0xD53BE200u | 1u);            /* mrs x1, cntp_tval_el0 → (0,100] */
+    emit(&p2, 0xD53BE240u | 2u);            /* mrs x2, cntp_cval_el0 → 绝对到期值 */
+    emit(&p2, movz(1, 0, 0xFC18, 0));       /* x0 低 32 位 = -1000 */
+    emit(&p2, movk(1, 0, 0xFFFF, 1));       /* 高 16 位补齐 → 低 32 位 = 0xFFFFFC18 */
+    emit(&p2, 0xD51BE200u);                 /* msr cntp_tval_el0, x0 → cval = cnt-1000 */
+    emit(&p2, 0xD53BE200u | 3u);            /* mrs x3, cntp_tval_el0 → 负倒计时 */
+    emit(&p2, movz(1, 0, 50, 0));           /* x0 = 50 */
+    emit(&p2, 0xD51BE300u);                 /* msr cntv_tval_el0, x0 */
+    emit(&p2, 0xD53BE300u | 5u);            /* mrs x5, cntv_tval_el0 → (0,50] */
+    emit_exit(&p2);
+    run_prog(t, &p2, 1);
+    CHECK(emu64_reg(t, 1) > 0 && emu64_reg(t, 1) <= 100, "cntp_tval 读出差值（正倒计时）");
+    CHECK(emu64_reg(t, 2) > emu64_reg(t, 1), "cntp_cval 为绝对到期值，大于 TVAL 读数");
+    int64_t neg = (int64_t)emu64_reg(t, 3);
+    CHECK(neg >= -1010 && neg <= -985, "cntp_tval 负倒计时（写 TVAL 下移 CVAL）");
+    CHECK(emu64_reg(t, 5) > 0 && emu64_reg(t, 5) <= 50, "cntv_tval 读出差值");
+    emu64_free(t);
 }
 
-int main(void) {
-    test_add_sp_reg();
+/* r21：DC ZVA（0xD50B7420|Rt）——内核 memset 零填充大路径实测语义。
+ * 正向：64B 对齐块内数据被清零；反向：块外相邻数据不受影响。 */
+static void test_dc_zva(void) {
+    printf("== test_dc_zva\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    for (int i = 0; i < 0x80; i++) mem[0x8000 + i] = 0xA5;   /* 两个 64B 块填毒 */
+    emit(&p, movz(1, 1, 0x8010, 0));        /* x1 = 0x8010（第一块内未对齐地址） */
+    emit(&p, 0xD50B7420u | 1u);             /* dc zva, x1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    int z = 1, nz = 1;
+    for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0) z = 0;      /* 正向：块内清零 */
+    for (int i = 0x40; i < 0x80; i++) if (mem[0x8000 + i] != 0xA5) nz = 0; /* 反向：块外保留 */
+    CHECK(z, "dc zva 清零目标 64B 块（含未对齐首地址）");
+    CHECK(nz, "dc zva 不波及相邻块");
+    emu64_free(e);
+}
+
+/* r21：tpidrro_el0 写回环（tls_thread_switch 的 msr tpidrro_el0, xzr 路径） */
+static void test_tpidrro(void) {
+    printf("== test_tpidrro\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0xBEEF, 0));
+    emit(&p, movk(1, 0, 0x1234, 1));
+    emit(&p, 0xD51BD060u);                  /* msr tpidrro_el0, x0 */
+    emit(&p, 0xD53BD060u | 2u);             /* mrs x2, tpidrro_el0 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, 0xD51BD060u);                  /* msr tpidrro_el0, xzr（内核实测清零路径） */
+    emit(&p, 0xD53BD060u | 3u);             /* mrs x3, tpidrro_el0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x1234BEEFull, "tpidrro_el0 写读回环");
+    CHECK(emu64_reg(e, 3) == 0, "tpidrro_el0 清零（tls_thread_switch 路径）");
+    emu64_free(e);
+}
+
+/* r21：contextidr_el1 编码纠偏（内核 tls_thread_switch 实测 msr=0xD518D020） */
+static void test_contextidr(void) {
+    printf("== test_contextidr\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x77, 0));
+    emit(&p, 0xD518D020u);                  /* msr contextidr_el1, x0（vmlinux 实测） */
+    emit(&p, 0xD538D020u | 2u);             /* mrs x2, contextidr_el1 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, 0xD518D020u);                  /* msr contextidr_el1, xzr */
+    emit(&p, 0xD538D020u | 3u);             /* mrs x3, contextidr_el1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x77, "contextidr_el1 写读回环（内核实测编码）");
+    CHECK(emu64_reg(e, 3) == 0, "contextidr_el1 清零");
+    emu64_free(e);
+}
+
+int main(void) {    test_add_sp_reg();
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();
@@ -1319,6 +1398,9 @@ int main(void) {
     test_lse_atomic();
     test_cache_sysregs();
     test_exception();
+    test_dc_zva();
+    test_tpidrro();
+    test_contextidr();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

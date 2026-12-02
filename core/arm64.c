@@ -113,8 +113,10 @@ emu64 *emu64_new(size_t mem_size) {
     /* __primary_switched / CPU 恢复路径（编码取自 build/Image 反汇编实测） */
     REG("tpidr_el1",       0xD538D080u, 0xD518D080u, &e->tpidr_el1);
     REG("tpidr_el0",       0xD53BD040u, 0xD51BD040u, &e->tpidr_el0);
-    REG("tpidrro_el0",     0xD53BD060u, 0,           &e->tpidrro_el0);
-    REG("contextidr_el1",  0xD538D100u, 0xD518D100u, &e->contextidr_el1);
+    REG("tpidrro_el0",     0xD53BD060u, 0xD51BD060u, &e->tpidrro_el0);
+    /* contextidr_el1：内核 tls_thread_switch 实测编码 msr=0xD518D020（CRn=13,CRm=0,op2=1，
+     * r21 前误注册为 CRm=1/op2=0 的 0xD518D100 → MSR 非法指令停机） */
+    REG("contextidr_el1",  0xD538D020u, 0xD518D020u, &e->contextidr_el1);
     REG("osdlr_el1",       0xD5381C20u, 0xD5181C20u, &e->osdlr_el1);
     REG("oslar_el1",       0, 0xD5181C00u,           &e->oslar_el1);
     REG("apiakeylo_el1",   0, 0xD5182100u, &e->apiakeylo_el1);
@@ -458,6 +460,24 @@ static int step(emu64 *e) {
         /* AT/DC/IC/TLBI 系统维护指令（op0=01, L=0）：模型无 MMU/Cache 副作用，nop 语义。
          * clang 实测：dc civac=0xD50B7E21、tlbi vmalle1=0xD508871F、at s1e1r=0xD5087802 */
         if (((insn >> 21) & 1) == 0 && ((insn >> 19) & 3) == 1) {
+            /* DC ZVA（编码 0xD50B7420|Rt，内核 memset 零填充大路径实测）：
+             * 按 VA 清零 dczid 声明的 cache 行（BS=4 → 2^(4+2)=64 字节）。r20 的
+             * nop 语义使内核 kcalloc/memset 的清零静默失效，残留 SLUB freelist
+             * 编码值成为 prepare_lsm 毒指针（diag-r21f 链实测）。 */
+            if ((insn & 0xFFFFFFE0u) == 0xD50B7420u) {
+                uint64_t zva = rd_r(e, insn & 31) & ~63ull;
+                for (int i = 0; i < 64; i++) {
+                    uint64_t dst = zva + i;
+                    uint64_t pa;
+                    if (e->sctlr_el1 & 1) {
+                        if (mmu_walk(e, dst, &pa) != 0)
+                            pa = mmu_boot_translate(e, dst);
+                    } else {
+                        pa = mmu_boot_translate(e, dst);
+                    }
+                    if (pa < e->memsz) e->mem[pa] = 0;
+                }
+            }
             e->pc = next; return 0;
         }
         int is_mrs = (insn >> 21) & 1;
@@ -469,6 +489,21 @@ static int step(emu64 *e) {
         if (found < 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int rt = insn & 31;
         uint64_t *slot = e->sysregs[found].storage;
+        /* TVAL 差值语义（r21）：CNTP/CNTV_TVAL 是 32 位有符号倒计时，
+         * 读 = CVAL - 计数器当前值；写 = CVAL = 计数器当前值 + (int32)TVAL。
+         * r20 的直存会把内核写入的倒计时当成绝对 CVAL 暴露（反之亦然），
+         * 定时事件沿到期时间链污染下游数据结构（prepare_lsm 毒指针主线）。
+         * clang 实测编码：cntp_tval=0xD53BE200/0xD51BE200、cntv_tval=0xD53BE300/0xD51BE300 */
+        uint32_t tval_msr = e->sysregs[found].msr_pat;
+        if (tval_msr == 0xD51BE200u || tval_msr == 0xD51BE300u) {
+            uint64_t cnt = (tval_msr == 0xD51BE200u) ? e->cntpct_el0 : e->cntvct_el0;
+            if (is_mrs) {
+                rd_w(e, rt, (uint64_t)(int64_t)(int32_t)(uint32_t)(*slot - cnt));
+            } else {
+                *slot = cnt + (uint64_t)(int64_t)sext(rd_r(e, rt) & 0xFFFFFFFFu, 32);
+            }
+            e->pc = next; return 0;
+        }
         if (is_mrs) {
             if (slot == NULL) rd_w(e, rt, (uint64_t)e->el << 2);  /* CurrentEL */
             else             rd_w(e, rt, *slot);
