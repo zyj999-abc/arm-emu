@@ -1460,6 +1460,48 @@ static void test_regoff64(void) {
 /* r25：ADC/SBC 进位链（内核 mpihelp_addmul_1 实测 adc x0,x4,x3=0x9A030080，
  * 大数乘法进位链，缺失即非法指令停机）。覆盖：ADCS 产生进位→ADC 接力、
  * SBC 借位（C=0 时再借 1）、32 位 ADCS 不污染高 32 位。目标寄存器避开 x0。 */
+static void test_bfi_top(void) {
+    printf("== test_bfi_top\n");
+    emu64 *e = mk();
+    /* 用例 1（内核实测形态，r26）：bfi x2,x1,#48,#16 = BFM x2,x1,#16,#15
+     * （TTBR1 ASID 插入）：dst=0x41653000, src=2 → 0x20041653000，
+     * 域外位必须保留。旧实现 ims+1==imr 误判为 LSL 致域外位清零。 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 2, 0x3000, 0));
+    emit(&p, movk(1, 2, 0x4165, 1));        /* x2 = 0x41653000 */
+    emit(&p, movz(1, 1, 2, 0));             /* x1 = 2 */
+    emit(&p, 0xB3503C22u);                  /* bfi x2,x1,#48,#16 */
+    emit(&p, str_x(2, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x2000041653000ull, "bfi x2,x1,#48,#16：域外位保留");
+
+    /* 用例 2：64 位 LSL #48（UBFIZ 形式 UBFM #16,#15）*/
+    prog q = {0};
+    emit(&q, movz(1, 21, 0x8000, 0));
+    emit(&q, movz(1, 1, 0x1234, 0));
+    emit(&q, 0xD3503C22u);                  /* lsl x2,x1,#48 */
+    emit(&q, str_x(2, 21, 0));
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 2) == (0x1234ull << 48), "lsl x2,x1,#48（UBFIZ 形式）");
+
+    /* 用例 3（反向回归）：LSR #16 = UBFM #16,#63（imms==w-1 不得误判为 LSL）*/
+    prog r = {0};
+    emit(&r, movz(1, 21, 0x8000, 0));
+    emit(&r, movz(1, 2, 0xDEF0, 0));
+    emit(&r, movk(1, 2, 0x9ABC, 1));
+    emit(&r, movk(1, 2, 0x5678, 2));
+    emit(&r, movk(1, 2, 0x1234, 3));        /* x2 = 0x123456789ABCDEF0 */
+    emit(&r, 0xD350FC42u);                  /* ubfm x2,x2,#16,#63 = LSR #16 */
+    emit(&r, str_x(2, 21, 0));
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    CHECK(emu64_reg(e, 2) == 0x123456789ABCDEF0ull >> 16, "ubfm x2,x2,#16,#63 = LSR #16");
+    emu64_free(e);
+}
+
 static void test_adc_sbc(void) {
     printf("== test_adc_sbc\n");
     emu64 *e = mk();
@@ -1581,6 +1623,7 @@ int main(void) {    test_add_sp_reg();
     test_ldrsb_regoff_wt();
     test_regoff64();
     test_adc_sbc();
+    test_bfi_top();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }
