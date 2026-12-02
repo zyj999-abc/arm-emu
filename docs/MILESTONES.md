@@ -13,7 +13,7 @@
 | M2 · L3.2-A 指令/系统寄存器补齐 | ✅ | 2026-12-01 | `milestone-l3.2a` |
 | M3 · **L3.2-B 真实内核横幅** | ✅ | 2026-12-02 05:38 | `milestone-l3.2b-banner` |
 | M4 · 内核语义深挖（r4–r23） | ✅ 批次 | 2026-12-02 | `milestone-r4-r23` |
-| M5 · L3 收尾（Run /init） | 🔄 在途 | — | 达成后补 |
+| M5 · L3 收尾（Run /init） | 🔄 接近达成 | — | 达成后补 |
 
 ## M0 · L1 AArch64 解释内核 + L2 设备模型
 - C 内核 + Python 独立参考模型 + clang 官方编码对拍，三实现互为基准；差分 9/9、编码 53/53、单元 failures=0。
@@ -36,8 +36,10 @@
 一路把真机语义逐层抠平，代表性闭环：CSEL taken 缺失、ADD/SUB SP(Rn=31) 三种形式、EXTR 移位量位段、ASR 32 位符号扩展、REV32/16 lane、LSE 原子族(CASP/CAS/LDXP/STXP)、DC ZVA、arch timer(TVAL 差值语义)寄存器族、`__bug_table` BUG/WARN 分流、arch timer/DTB 契约缺陷等；每处均带双向单测入库。
 - 内核推进轨迹：EL2 finalise → sched_clock → KASLR → DTB 解析 → memblock/NUMA/vmemmap → percpu → ftrace → RCU/IRQ → LSM → SMP up → VFS link_path_walk → BPF JIT → vmstat，至 `mod_node_state` 正常执行（err=0）。
 
-## M5 · L3 收尾（在途）
+## M5 · L3 收尾（接近达成）
 - 目标：initramfs unpack / `Run /init`，达成即 L3 收尾；随后转入 L3.5（语义单源+代码生成器、最小 JIT）与 L4（Android arm64 用户空间）。
+- r27 进展（2026-12-02）：EL0 缺页同步异常注入（FAR/ESR_EL1 + take_sync_abort）+ initrd 装载（/chosen 回填）落地；闭环 SPSR_EL1 MSR 缺失根因（msr spsr_el1 被兜底忽略致 ERET 落回 EL1）+ FPCR/FPSR 双向注册；实测内核已 Run /init → kernel_execve → ERET 进 EL0，init 首指令（pc=0x1000000）SIGILL——用户进程 pgd 为空是最后一个语义缺口。
+- 差的最后一步：修复用户 pgd 拷贝/切换路径 → init 真正跑起来（串口出现 Run /init + init 输出）→ M5 ✅ + tag `milestone-l3-userland`。
 
 ## 工程纪律（沿用）
 三实现互为基准；「理论上能跑」不算完成，必须有本机可复现实测；每修一处补双向单测（taken true/false、sf 0/1）；改 C 必重编 libarmemu.so 与 CLI 与探针；所有改动限定项目目录内。

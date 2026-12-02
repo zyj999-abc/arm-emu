@@ -12,13 +12,20 @@ package main
 #include "../core/machine.h"
 
 // —— semihosting 输出捕获 shim（避免从 Go 反向回调 C 的复杂度）——
+// r27：环形缓冲保留**尾部** 8KB——启动日志前 8KB 恒为横幅/早期初始化，
+// 截断后看不到末尾的 Run /init 等关键行（boot-r27a/b 实测教训）。
 static char g_cap[8192];
 static size_t g_len = 0;
 
 static void armemu_cap_cb(const char *s, void *user) {
     (void)user;
     size_t n = strlen(s);
-    if (g_len + n >= sizeof(g_cap) - 1) return;
+    if (n >= sizeof(g_cap) - 1) { s += n - (sizeof(g_cap) - 1); n = sizeof(g_cap) - 1; }
+    if (g_len + n >= sizeof(g_cap)) {
+        size_t keep = (g_len > n) ? g_len - n : 0;
+        memmove(g_cap, g_cap + keep, g_len - keep);
+        g_len -= keep;
+    }
     memcpy(g_cap + g_len, s, n);
     g_len += n;
     g_cap[g_len] = 0;

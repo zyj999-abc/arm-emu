@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（A 账号 r25：收尾 r24 未提交改动——寄存器偏移宽度按 option 决定 + debug 寄存器四族注册 + MRS/MSR 未注册兜底（读 0/写忽略+警告），make check 全绿并提交 `5d26055`；100 亿预算 boot 续跑中，向 initramfs unpack / Run /init 推进）
+> 最近更新：2026-12-02（B 账号 r27：EL0 缺页同步异常注入 + initrd 装载提交（ab18727）；闭环 SPSR_EL1 MSR 缺失根因——msr spsr_el1 被兜底忽略致 ERET 落回 EL1（167d81e）；实测内核已 Run /init 并 execve 进 EL0（pc=0x1000000），init 首指令即 SIGILL——用户 pgd 空为下一缺口）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,15 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r27）· **🖥️ EL0 缺页同步异常注入 + initrd 装载提交；闭环 SPSR_EL1 MSR 缺失（msr spsr_el1 被兜底忽略致 ERET 落回 EL1）；实测内核已 Run /init 并 execve 进 EL0——init 首指令 SIGILL（用户 pgd 空），为下一缺口**。Run /init 内核侧达成，用户态程序执行未跑通（1 条指令后 SIGILL），M5 未标注达成。
+  ① r26 遗留收尾提交（`ab18727`）：EL0 同步异常注入全套（far_el1/esr_el1 注册、take_sync_abort 助手 EC=0x20/0x24+FSC=0x05+FAR=故障 VA、取指与 mem_read/mem_write 的 EL0 中止注入返回 -2、emu64_run 见 abort_injected 从异常向量续跑、ERET 允许回落 EL0）；armemu_boot_setup_initrd（initrd 放 DTB 后 2MB 对齐处，原地回填 /chosen linux,initrd-start/end u64 BE）；CLI `--initrd`；mkdtb /chosen 占位属性；用户态 init 构建链 tools/init.S+mkinitelf.py+mkinitramfs.py。
+  ② test_el0_fault 修复：手写 `str x4,[x6]` 编码 0xF9000384 实为 Rn=28（x28），修正为 0xF90000C4（0xF9000000|6<<5|4）——教训：访存类单测编码必须以 Rn/Rt 位段对拍为准。
+  ③ **新根因闭环（`167d81e`）**：boot 后仍到不了用户态——r26l 探针残留 3 条未注册系统寄存器（capstone 解码）：`msr spsr_el1`（0xD5184000，只注册过 MRS、MSR=0）、`msr fpsr`（0xD51B4420）、`mrs fpcr`（0xD53B4400）。**msr spsr_el1 被兜底忽略 → 内核 ERET 进用户态前写的 SPSR（EL0t）丢失，ERET 读到残留 SPSR 落回 EL1**（r26l 实测 pc=0x1001000 el=1 err=1 的根因）。补 spsr_el1 MSR 侧 + FPCR/FPSR 双向注册（fpcr 0xD53B4400/0xD51B4400，fpsr 0xD53B4420/0xD51B4420），双向单测 test_spsr_eret_el0（内核标准序列 msr spsr_el1(EL0t)+msr elr_el1+eret → 落 EL0/目标 PC；FPCR/FPSR 写读回环）。make check 全绿（170 ok / failures=0）。
+  ④ 实测链：①boot-r27a/b（CLI，300 亿预算）耗尽于 vgaarb（0.771s 虚拟时间）——注意 CLI 捕获缓冲为"满即丢"8KB 前缀，日志尾部被吞，已改为保留尾部（cli/main.go，本轮未跑完整 CLI 回归）；②**diag_r26e 探针（64MB memsz，300 亿）经 VFS mount → rootfs（initrd）unpack → Run /init → kernel_execve → ERET 进 EL0**，最终 "Attempted to kill init! exitcode=0x4"（SIGILL）；③diag_r27 探针（EL0 PC 环形记录）实证：**init 在 EL0 只执行了 pc=0x1000000 一条指令即 SIGILL**——用户页取指中止被异常注入路径正确送达内核 do_page_fault，内核建不出映射（用户 pgd 空）→ SIGILL → panic kill-init → mdelay 自旋至预算耗尽。
+  ⑤ **下一缺口（接棒起点）**：用户进程 pgd 为空（r26l 实证 pgd[0..7]=0，而映射内核 pgd 的 43fe8088 处有指向 0x43011000 的 PTE）——怀疑内核把 swapper_pgdir 拷贝到新 mm->pgd 的循环（pgd_init/memcpy 或 copy_pgd 路径）中有指令被模拟器静默错执行/漏执行，或 context switch 的 TTBR0_EL1 写入（ASID<<48|pgd）处理有缺（r26i2 曾实测 msr ttbr1 x2=0x2000000000000 的怪值）。建议：①探针盯 pgd 分配返回与拷贝循环每条指令的源/目标（tools/diag_r27.c 的 EL0 环形记录可复用）；②对照 vmlinux 反汇编 pgd_init/mm_copy_pgd 逐条核对；③修完按「探针→语义缺口→双向单测→boot 回归」闭环；④CLI boot 与探针同预算推进深度不同（300 亿时 vgaarb vs kill-init），待查（疑与 memsz/捕获有关），CLI 验证 Run /init 串口行需换尾部捕获后重跑。
+  证据：build/check-r27b.log（全绿）、build/diag-r27b.log（kill-init exitcode=4）、build/diag-r27d.log（EL0 PC=0x1000000 单条）、build/boot-r27a/b.log、tests/test_core.c（test_el0_fault/test_spsr_eret_el0）、tools/diag_r27.c、commit `ab18727`/`167d81e`。
+
+
 - 2026-12-02 · A 账号（r25）· **🖥️ r24 收尾：寄存器偏移宽度纠偏 + debug 寄存器四族 + MRS/MSR 未注册兜底提交；100 亿预算 boot 续跑**。
   ① r24 遗留编译错误闭环：MRS/MSR 兜底块 `if (found < 0)` 只开了头注释即中断，`slot` 声明悬空。补完：未注册编码 MRS 读 0（rd_w(rt,0)）/ MSR 写忽略，各打一行 `[armemu] mrs/msr unregistered sysreg pat=0x…` 警告后继续——内核启动探测 PMU/勘误寄存器不再停机（r24 停点 0xffff800008067a0c 的 MRS S3_1_C0_C0_7 即此类）。
   ② 连带修复 r24 别名缺陷：DBGBVR 与 DBGWVR 共用 `dbgregs[48+n]` 同一存储槽，写一个污染另一个；dbgregs 扩到 80，DBGBVR 独立分区 64+n。
