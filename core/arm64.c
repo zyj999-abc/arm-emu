@@ -589,10 +589,17 @@ static int step(emu64 *e) {
     if (((insn >> 24) & 0x1F) == 0x0B) {
         int op = (insn >> 30) & 1, s = (insn >> 29) & 1;
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
-        /* 寄存器形式：Rn=31 为 SP（S=1 的 ADDS/SUBS 例外，为 XZR）。
-         * 曾用 rd_r(31)=0：内核 aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，
-         * ftrace_init_nop 校验读回 0 → -EINVAL → ftrace_bug（r18 实测） */
-        uint64_t a = s ? rd_r(e, rn) : base_r(e, rn);
+        /* SP 语义按形式区分（ARM ARM，r19 实测闭环）：
+         *  - 移位寄存器形式（bit21=0）：Rn=31/Rd=31 一律 XZR —— neg x26,x26
+         *    = SUB x26,XZR,x26，若 Rn=31 误读 SP 则得 SP-0x1000 垃圾掩码，
+         *    内核 memblock_find_in_range_node 候选地址恒非法 → 分配失败 panic（r19 实测）；
+         *  - 扩展寄存器形式（bit21=1）：Rn=31 为 SP。曾用 rd_r(31)=0：内核
+         *    aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，ftrace_init_nop 校验
+         *    读回 0 → -EINVAL → ftrace_bug（r18 实测）；
+         *  - 立即数形式：Rn=31 为 SP（下一段分支）。
+         * S=1（ADDS/SUBS/CMP/CMN）时 Rd=31 一律 XZR。 */
+        int ext = (insn >> 21) & 1;
+        uint64_t a = (s || !ext) ? rd_r(e, rn) : base_r(e, rn);
         uint64_t b;
         if ((insn >> 21) & 1) {
             /* 扩展寄存器形式：add/sub x6,x5,w6,sxth#2 —— bit21=1，
@@ -631,7 +638,8 @@ static int step(emu64 *e) {
         res &= mask;
         if (s) set_flags(e, res, carry, ovf, is64);
         if (s) rd_w(e, rd, res);   /* ADDS/SUBS：Rd=31 → XZR */
-        else   base_w(e, rd, res); /* ADD/SUB：Rd=31 → SP */
+        else if (ext) base_w(e, rd, res); /* 扩展形式 ADD/SUB：Rd=31 → SP */
+        else   rd_w(e, rd, res);   /* 移位寄存器形式：Rd=31 → XZR（丢弃） */
         e->pc = next; return 0;
     }
     if (((insn >> 23) & 0x3F) == 0x22) { /* ADD/SUB 立即数 */

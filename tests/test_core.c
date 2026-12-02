@@ -128,14 +128,14 @@ static void test_add_sp_reg(void) {
     emu64_set_sp(e, 0x8000);
     emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
     emit(&p, movz(1, 1, 8, 0));             /* x1 = 8 */
-    emit(&p, add_reg(1, 0, 31, 1));         /* x0 = sp + 8 */
+    emit(&p, 0x8B2163E0u);                  /* add x0, sp, x1（扩展形式，=内核 aarch64_insn_read 实际编码 0x8B2263E0 同型） */
     emit(&p, str_x(0, 21, 0));
     /* 反向 1：SUBS（S=1）Rn=31 必须读 XZR 而非 SP：0-8 = -8（若误读 SP=0x8000 结果完全不同） */
     emit(&p, 0xEB0103C2u);                  /* subs x2, xzr, x1 */
     emit(&p, str_x(2, 21, 8));
     /* 反向 2：ADD（S=0）Rd=31 写 SP：sp += 1 */
     emit(&p, movz(1, 1, 1, 0));
-    emit(&p, add_reg(1, 31, 31, 1));        /* sp = sp + 1 */
+    emit(&p, 0x8B2163FFu);                  /* add sp, sp, x1（扩展形式 Rd=31 写 SP） */
     emit_exit(&p);
     run_prog(e, &p, 1);
     uint64_t r0, r2;
@@ -144,6 +144,29 @@ static void test_add_sp_reg(void) {
     CHECK(r0 == 0x8008ull, "add x0,sp,x1 读 SP（非 XZR）");
     CHECK(r2 == 0xFFFFFFFFFFFFFFF8ull, "SUBS Rn=31 读 XZR（非 SP）");
     CHECK(emu64_sp(e) == 0x8001ull, "add sp,sp,x1 写 SP（S=0 Rd=31）");
+    emu64_free(e);
+
+    /* r19：移位寄存器形式（bit21=0）Rn=31 必须读 XZR（非 SP）。
+     * 内核 memblock_find_in_range_node 的 neg x26,x26 被误读成 SP-0x1000，
+     * 候选地址 and 垃圾掩码恒非法 → memblock_phys_alloc 失败 → paging_init panic。 */
+    e = mk(); p.n = 0;
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x1234, 0));        /* x1 = 0x1234 */
+    emit(&p, movz(1, 2, 0x40, 0));          /* x2 = 0x40 */
+    emit(&p, movz(1, 26, 0x77, 0));         /* x26 = 0x77 */
+    emit(&p, 0xCB1A03FAu);                  /* neg x26, x26 = SUB x26, XZR, x26 → 0 - 0x77 = -0x77（若误读 SP 则 = SP-0x77） */
+    emit(&p, str_x(26, 21, 0));
+    emit(&p, 0x8B0203E3u);                  /* add x3, xzr, x2（移位形式 Rn=31） → 0x40（不得为 SP+0x40） */
+    emit(&p, str_x(3, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r26, r3;
+    memcpy(&r26, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r3, emu64_mem(e) + 0x8008, 8);
+    CHECK(r26 == 0xFFFFFFFFFFFFFF89ull, "neg x26,x26（移位形式 Rn=31 读 XZR：0-0x77）");
+    CHECK(r3 == 0x40ull, "add x3,xzr,x2（移位形式 Rn=31 读 XZR，非 SP）");
+    CHECK(emu64_sp(e) == 0x8000ull, "移位形式 Rn=31/Rd=31 不触碰 SP");
     emu64_free(e);
 }
 
@@ -1082,9 +1105,10 @@ static void test_bug_table(void) {
         uint32_t offs[64]; uint16_t flags[64];
         int n = armemu_bug_table_scan(img, sizeof img, offs, flags, 64);
         CHECK(n == 40, "扫描命中 40 个表项");
-        CHECK(n > 0 && offs[0] == tbl && flags[0] == 0x1u, "表首为 WARN 表项");
-        CHECK(n > 0 && offs[19] == tbl + 19 * 12 && flags[19] == 0x1u, "WARN/BUG 边界前 flags=1");
-        CHECK(n > 0 && offs[20] == tbl + 20 * 12 && flags[20] == 0x0u, "BUG 表项 flags=0");
+        /* r19：扫描存储 brk 落点地址（表项偏移+disp），非表项自身偏移 */
+        CHECK(n > 0 && offs[0] == 0x100u && flags[0] == 0x1u, "表首为 WARN 表项（brk 落点地址）");
+        CHECK(n > 0 && offs[19] == 0x100u + 19 * 4 && flags[19] == 0x1u, "WARN/BUG 边界前 flags=1");
+        CHECK(n > 0 && offs[20] == 0x100u + 20 * 4 && flags[20] == 0x0u, "BUG 表项 flags=0");
         /* 表尾必须有全零结束项 —— 去掉后拒绝 */
         for (int k = 0; k < 12; k++) img[tbl + 40 * 12 + k] = 0xAA;
         CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
@@ -1106,7 +1130,7 @@ static void test_bug_table(void) {
         uint32_t offs[64]; uint16_t flags[64];
         CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 40,
               "基线表可命中");
-        img[tbl + 10 * 12 + 10] = 0xFF; /* flags 越界 */
+        img[tbl + 10 * 12 + 10] = 0xFF; img[tbl + 10 * 12 + 11] = 0xFF; /* flags 越界（>0x0FFF，含 TAINT 高位域外） */
         CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
               "flags 越界的表被拒绝");
         img[tbl + 10 * 12 + 10] = 0x1;

@@ -91,7 +91,9 @@ static uint16_t le16img(const uint8_t *p) {
 }
 
 /* 表项 off 处是否为合法 bug_entry：位移必须指向镜像内的 brk #0x800，
- * flags 值域受限（0..0xF），line 不限 */
+ * flags 值域受限（低 4 位为语义位；r19 实测内核 WARN 表项可含
+ * BUGFLAG_TAINT(1<<8) 高位（如 0x0909），超 0xF 属合法——r16 的过严校验
+ * 曾把真实 __bug_table 切成 <32 项的碎片致整表识别失败、全部 brk 误判致命） */
 static int bug_entry_valid(const uint8_t *img, size_t size, size_t off) {
     if (off + 12 > size) return 0;
     int64_t disp = (int32_t)le32img(img + off);
@@ -99,7 +101,7 @@ static int bug_entry_valid(const uint8_t *img, size_t size, size_t off) {
     if (bug_off < 0 || bug_off + 4 > (int64_t)size) return 0;
     if (le32img(img + (size_t)bug_off) != ARM64_BRK_800) return 0;
     uint16_t flags = le16img(img + off + 10);
-    if (flags > 0xF) return 0;
+    if (flags > 0x0FFF) return 0;
     return 1;
 }
 
@@ -125,8 +127,12 @@ int armemu_bug_table_scan(const uint8_t *img, size_t size,
 
     int n = 0;
     for (size_t i = 0; i < best_n && n < max_entries; i++, n++) {
-        off_out[n]   = (uint32_t)(best + i * 12);
-        flags_out[n] = le16img(img + best + i * 12 + 10);
+        size_t ent = best + i * 12;
+        /* � brk 落点地址（表项偏移 + bug_addr_disp），而非表项自身偏移——
+         * bug_lookup 以陷阱处 pc 比对；r19 实测真实表项 disp≠0，r16 单测
+         * disp=0 掩盖了此缺陷（致 WARN 全部误判致命 BUG 停机） */
+        off_out[n]   = (uint32_t)((int64_t)ent + (int32_t)le32img(img + ent));
+        flags_out[n] = le16img(img + ent + 10);
     }
     return n;
 }
