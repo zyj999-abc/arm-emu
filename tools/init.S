@@ -6,6 +6,17 @@
     .text
     .globl _start
 _start:
+    /* 内核 console_on_rootfs() 只把 /dev/console 打开为 fd0；
+     * dup3(0,1,0)/dup3(0,2,0) 补齐 stdio 后 write(1) 才有去处（r29 实测：
+     * 直接 write(1) 得 EBADF，串口无输出） */
+    mov     x0, #0
+    mov     x1, #1
+    mov     w8, #24          /* __NR_dup3 */
+    svc     #0
+    mov     x0, #0
+    mov     x1, #2
+    mov     w8, #24          /* __NR_dup3 */
+    svc     #0
     /* write(1, msg, msglen) */
     mov     x0, #1
     adr     x1, msg
