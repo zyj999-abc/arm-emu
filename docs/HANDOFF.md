@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r27：EL0 缺页同步异常注入 + initrd 装载提交（ab18727）；闭环 SPSR_EL1 MSR 缺失根因——msr spsr_el1 被兜底忽略致 ERET 落回 EL1（167d81e）；实测内核已 Run /init 并 execve 进 EL0（pc=0x1000000），init 首指令即 SIGILL——用户 pgd 空为下一缺口）
+> 最近更新：2026-12-03（B 账号 r28：FAR_EL1/ESR_EL1 注册编码纠偏 e7878ae——init 在 EL0 完整执行，pause 循环存活；r29 进行中：CLI boot 取串口 Run /init 证据，正式标注 M5）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,12 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · B 账号（r28）· **🖥️ init 首指令 SIGILL 根因闭环：FAR_EL1/ESR_EL1 注册编码纠偏（commit `e7878ae`）——init 在 EL0 完整执行 mov/adr/mov/mov/svc(write)，内核缺页处理→ERET 回用户→pause 循环挂起，rc=1 err=0（init 存活），本质里程碑达成**。
+  ① 根因：r26 注册 far_el1=0xD5388600 / esr_el1=0xD5388280 位段错放（CRn 应在 bits15:12）——FAR_EL1=S3_0_C6_C0_0=0xD5386000、ESR_EL1=S3_0_C5_C2_0=0xD5385200。EL0 缺页注入后内核 mrs ESR_EL1 落兜底读 0 → EC=0 → el0t_64_sync default → el0_undef → SIGILL → kill-init panic（diag_r28 探针内核 PC 环形流实证）。排除 r27 两嫌疑：用户 pgd 非空（pgd[511] 已拷入）、TTBR0 写入正常。
+  ② 双向单测 test_esr_far_encoding（内核实测编码读写回环 + 旧错误编码不得别名）。make check 全绿。
+  ③ 接棒点：CLI 串口的 `Run /init` 证据行与 init write 实际输出待取（探针不捕获 UART，需 CLI boot 验证；bootargs 已含 console=ttyAMA0，/dev/console 已在 cpio）。
+  证据：tools/diag_r28.c、tests/test_core.c（test_esr_far_encoding）、commit `e7878ae`。
+
 - 2026-12-02 · B 账号（r27）· **🖥️ EL0 缺页同步异常注入 + initrd 装载提交；闭环 SPSR_EL1 MSR 缺失（msr spsr_el1 被兜底忽略致 ERET 落回 EL1）；实测内核已 Run /init 并 execve 进 EL0——init 首指令 SIGILL（用户 pgd 空），为下一缺口**。Run /init 内核侧达成，用户态程序执行未跑通（1 条指令后 SIGILL），M5 未标注达成。
   ① r26 遗留收尾提交（`ab18727`）：EL0 同步异常注入全套（far_el1/esr_el1 注册、take_sync_abort 助手 EC=0x20/0x24+FSC=0x05+FAR=故障 VA、取指与 mem_read/mem_write 的 EL0 中止注入返回 -2、emu64_run 见 abort_injected 从异常向量续跑、ERET 允许回落 EL0）；armemu_boot_setup_initrd（initrd 放 DTB 后 2MB 对齐处，原地回填 /chosen linux,initrd-start/end u64 BE）；CLI `--initrd`；mkdtb /chosen 占位属性；用户态 init 构建链 tools/init.S+mkinitelf.py+mkinitramfs.py。
   ② test_el0_fault 修复：手写 `str x4,[x6]` 编码 0xF9000384 实为 Rn=28（x28），修正为 0xF90000C4（0xF9000000|6<<5|4）——教训：访存类单测编码必须以 Rn/Rt 位段对拍为准。
