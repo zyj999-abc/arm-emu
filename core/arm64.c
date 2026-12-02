@@ -56,9 +56,11 @@ emu64 *emu64_new(size_t mem_size) {
     REG("mair_el1",    0xD538A200u, 0xD518A200u, &e->mair_el1);
     REG("vbar_el1",    0xD538C000u, 0xD518C000u, &e->vbar_el1);
     REG("cntfrq_el0",  0xD53BE000u, 0xD51BE000u, &e->cntfrq_el0);
-    /* r26：EL0 页错误注入所需——内核缺页处理读 FAR_EL1/ESR_EL1 */
-    REG("far_el1",     0xD5388600u, 0xD5188600u, &e->far_el1);
-    REG("esr_el1",     0xD5388280u, 0xD5188280u, &e->esr_el1);
+    /* r28 纠偏：FAR_EL1=S3_0_C6_C0_0=0xD5386000、ESR_EL1=S3_0_C5_C2_0=0xD5385200
+     * （r26 注册成 0xD5388600/0xD5388280 → 内核读 ESR 得 0 → EC=0 → el0_undef
+     * → init 首指令 SIGILL）。位段：CRn=bits15:12，CRm=bits11:8。 */
+    REG("far_el1",     0xD5386000u, 0xD5186000u, &e->far_el1);
+    REG("esr_el1",     0xD5385200u, 0xD5185200u, &e->esr_el1);
     REG("cntpct_el0",  0xD53BE020u, 0,            &e->cntpct_el0);
     REG("cntvct_el0",  0xD53BE040u, 0,            &e->cntvct_el0);
     /* architected timer寄存器族（r20：内核 arch_timer 实测编码对拍——

@@ -1565,6 +1565,37 @@ static void test_el0_fault(void) {
     emu64_free(e);
 }
 
+static void test_esr_far_encoding(void) {
+    printf("== test_esr_far_encoding\n");
+    /* r28 根因：r26 把 FAR_EL1 注册成 0xD5388600、ESR_EL1 注册成 0xD5388280
+     * （CRn 位段错放），内核 mrs ESR_EL1（0xD5385200）兜底读 0 → EC=0 →
+     * el0t_64_sync default → el0_undef → init 首指令 SIGILL。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x1234, 0));
+    emit(&p, 0xD5185200u | 1u);             /* msr esr_el1, x1（S3_0_C5_C2_0，Rt=1） */
+    emit(&p, 0xD5385200u | 2u);             /* mrs x2, esr_el1（内核实测编码） */
+    emit(&p, movz(1, 1, 0x5678, 0));
+    emit(&p, 0xD5186000u | 1u);             /* msr far_el1, x1（S3_0_C6_C0_0，Rt=1） */
+    emit(&p, 0xD5386000u | 3u);             /* mrs x3, far_el1（内核实测编码） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x1234ull, "ESR_EL1 内核编码 0xD5385200 读写回环");
+    CHECK(emu64_reg(e, 3) == 0x5678ull, "FAR_EL1 内核编码 0xD5386000 读写回环");
+    emu64_free(e);
+
+    /* 反向：旧错误编码不得再别名到 FAR/ESR（0xD5388600/0xD5388280 非法或兜底） */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 1, 0xAB, 0));
+    emit(&q, 0xD5185200u | 1u);             /* msr esr_el1, x1 */
+    emit(&q, 0xD5388280u | 2u);             /* mrs x2, <旧错误编码> */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 2) != 0xABull, "旧错误 ESR 编码不得别名 ESR_EL1");
+    emu64_free(e);
+}
+
 static void test_spsr_eret_el0(void) {
     printf("== test_spsr_eret_el0\n");
     emu64 *e = mk();
@@ -1773,6 +1804,7 @@ int main(void) {    test_add_sp_reg();
     test_bfi_top();
     test_ldtr_sttr();
     test_el0_fault();
+    test_esr_far_encoding();
     test_spsr_eret_el0();
     test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);
