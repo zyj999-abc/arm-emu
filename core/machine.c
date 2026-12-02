@@ -25,6 +25,15 @@
 #define UART_RIS  0x3C
 #define UART_MIS  0x40
 #define UART_ICR  0x44
+/* PrimeCell 外设 ID / 组件 ID（r29）：amba 总线枚举时从 0xFE0..0xFFF 读 periphid，
+ * 读到 0 则 amba_device_add 静默失败 → pl011 驱动不 probe → ttyAMA0 不注册 →
+ * /dev/console(5:1) 打不开 → init 的 write 无处可写（r29 实测根因链）。
+ * PL011 标准值：periphid=0x00041011，cid=0xB105F00D。 */
+#define UART_PID0 0xFE0
+#define UART_CID0 0xFF0
+
+static const uint8_t uart_pid[8] = {0x11, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+static const uint8_t uart_cid[4] = {0x0D, 0xF0, 0x05, 0xB1};
 
 struct pl011 {
     emu64 *e;
@@ -46,7 +55,14 @@ static int uart_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
         case UART_IMSC: *val = u->imsc; break;
         case UART_RIS: *val = u->ris; break;
         case UART_MIS: *val = u->ris & u->imsc; break;
-        default: *val = 0; break;
+        default:
+            if (off >= UART_PID0 && off < UART_CID0 && (off & 3) == 0)
+                *val = uart_pid[(off - UART_PID0) >> 2];
+            else if (off >= UART_CID0 && off <= UART_CID0 + 0xC && (off & 3) == 0)
+                *val = uart_cid[(off - UART_CID0) >> 2];
+            else
+                *val = 0;
+            break;
     }
     return 0;
 }

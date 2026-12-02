@@ -1,6 +1,7 @@
 /* test_core.c — arm64 内核单元测试（手工编码，编码公式均与 clang aarch64 基准一致） */
 #include "../core/arm64.h"
 #include "../core/arm64_internal.h"
+#include "../core/machine.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1772,7 +1773,32 @@ static void test_mvn_asr32(void) {
     emu64_free(e);
 }
 
+/* r29：PL011 PrimeCell PID/CID 寄存器——amba 总线枚举读 0xFE0..0xFFF，
+ * 读 0 则 amba_device_add 静默失败 → pl011 不 probe → ttyAMA0 不注册 →
+ * /dev/console 打不开 → init write 无输出（r29 CLI boot 实测根因链） */
+static void test_pl011_pidcid(void) {
+    printf("== test_pl011_pidcid\n");
+    emu64 *e = mk();
+    armemu_machine *m = armemu_machine_default(e);
+    if (!m) { fprintf(stderr, "machine alloc failed\n"); exit(2); }
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x900, 1));           /* x1 = 0x09000000（UART 基址，0x900<<16） */
+    emit(&p, 0xB94FE022u);                    /* ldr w2,[x1,#0xFE0]  PID0=0x11 */
+    emit(&p, 0xB94FE425u);                    /* ldr w5,[x1,#0xFE4]  PID1=0x10（rt≠x1：w1 会覆写基址） */
+    emit(&p, 0xB94FF023u);                    /* ldr w3,[x1,#0xFF0]  CID0=0x0D */
+    emit(&p, 0xB94FD024u);                    /* ldr w4,[x1,#0xFD0]  非ID区=0（反向） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x11u, "PL011 PID0 (0xFE0) = 0x11");
+    CHECK(emu64_reg(e, 5) == 0x10u, "PL011 PID1 (0xFE4) = 0x10");
+    CHECK(emu64_reg(e, 3) == 0x0Du, "PL011 CID0 (0xFF0) = 0x0D");
+    CHECK(emu64_reg(e, 4) == 0u, "非 ID 区 (0xFD0) 读 0（不得别名）");
+    armemu_machine_free(m);
+    emu64_free(e);
+}
+
 int main(void) {    test_add_sp_reg();
+    test_pl011_pidcid();
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();

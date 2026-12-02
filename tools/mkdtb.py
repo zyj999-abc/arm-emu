@@ -97,6 +97,10 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += prop("compatible", b"arm,pl011\0arm,primecell\0")
     st += prop("reg", u32(0x09000000) + u32(0x1000))
     st += prop("interrupts", u32(0) + u32(1) + u32(4))  # GIC SPI 1 (IRQ 33), level-high
+    # r29：pl011 驱动 devm_clk_get(NULL) 需要 apb_pclk —— 无 clocks 属性时 probe
+    # 静默 defer，ttyAMA0 永不注册 → /dev/console 打不开 → init write 无输出。
+    st += prop("clocks", u32(2))           # phandle 2 = /soc/clock24m
+    st += prop("clock-names", b"apb_pclk\0")
     st += prop("clock-frequency", u32(24000000))
     st += prop("status", b"okay\0")
     st += u32(FDT_END_NODE)
