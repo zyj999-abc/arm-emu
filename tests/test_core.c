@@ -1377,6 +1377,35 @@ static void test_contextidr(void) {
     emu64_free(e);
 }
 
+/* r23：EXTR 移位量纠偏（lsb 在 bits15:10，旧实现误取 bits21:16=Rm/N 域；
+ * 内核 link_path_walk 实测 extr x5,x5,x2,#32 = 0x93C280A5） */
+static void test_extr(void) {
+    printf("== test_extr\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 5, 0xDEF0, 0));
+    emit(&p, movk(1, 5, 0x9ABC, 1));
+    emit(&p, movk(1, 5, 0x5678, 2));
+    emit(&p, movk(1, 5, 0x1234, 3));        /* x5 = 0x123456789ABCDEF0 */
+    emit(&p, movz(1, 2, 0x4321, 0));
+    emit(&p, movk(1, 2, 0x0FED, 1));
+    emit(&p, movk(1, 2, 0xBA98, 2));
+    emit(&p, movk(1, 2, 0x7654, 3));        /* x2 = 0x7654BA98_0FED4321 */
+    emit(&p, 0x93C280A5u);                  /* extr x5,x5,x2,#32 */
+    emit(&p, movz(1, 1, 0xCAF8, 0));
+    emit(&p, movk(1, 1, 0xDEAD, 1));
+    emit(&p, movk(1, 1, 0xBEEF, 2));
+    emit(&p, movk(1, 1, 0x2233, 3));        /* x1 = 0x2233BEEF_DEADCAF8 */
+    emit(&p, 0x93C14024u);                  /* ror x4,x1,#16 = extr x4,x1,x1,#16（Rm=Rn=1, lsb=16） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0x9ABCDEF07654BA98ull,
+          "extr #32 拼接取位（Rn 高段/Rm 低段）");
+    CHECK(emu64_reg(e, 4) == 0xCAF82233BEEFDEADull,
+          "ror 别名（extr Rn=Rm, lsb=16）右旋 16");
+    emu64_free(e);
+}
+
 int main(void) {    test_add_sp_reg();
     test_mov_wide();
     test_add_reg_wrap();
@@ -1401,6 +1430,7 @@ int main(void) {    test_add_sp_reg();
     test_dc_zva();
     test_tpidrro();
     test_contextidr();
+    test_extr();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

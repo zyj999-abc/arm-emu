@@ -841,7 +841,9 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
     if (((insn >> 23) & 0x3F) == 0x27) { /* EXTR（ROR 立即数变体：Rn=Rm） */
-        uint32_t imr = fld(insn, 21, 16);
+        /* 内核 link_path_walk 实测 0x93C280A5（extr x5,x5,x2,#32）：
+         * lsb 编码在 bits15:10（与 BFM 族 immr 同位），bits21:16 是 Rm/N 域。 */
+        uint32_t imr = fld(insn, 15, 10);
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint64_t hi = rd_r(e, rn), lo = rd_r(e, rm);
         uint64_t res;
