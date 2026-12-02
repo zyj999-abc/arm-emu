@@ -1457,6 +1457,43 @@ static void test_regoff64(void) {
     emu64_free(e);
 }
 
+/* r25：ADC/SBC 进位链（内核 mpihelp_addmul_1 实测 adc x0,x4,x3=0x9A030080，
+ * 大数乘法进位链，缺失即非法指令停机）。覆盖：ADCS 产生进位→ADC 接力、
+ * SBC 借位（C=0 时再借 1）、32 位 ADCS 不污染高 32 位。目标寄存器避开 x0。 */
+static void test_adc_sbc(void) {
+    printf("== test_adc_sbc\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0xFFFF, 0));
+    emit(&p, movk(1, 1, 0xFFFF, 1));
+    emit(&p, movk(1, 1, 0xFFFF, 2));
+    emit(&p, movk(1, 1, 0xFFFF, 3));        /* x1 = 0xFFFFFFFFFFFFFFFF */
+    emit(&p, movz(1, 2, 1, 0));             /* x2 = 1 */
+    emit(&p, 0xBA020023u);                  /* adcs x3,x1,x2：环绕 res=0，C=1 */
+    emit(&p, 0x9A030042u);                  /* adc x2,x2,x3 → x2 = 1+0+C(1) = 2 */
+    emit(&p, movz(1, 6, 5, 0));             /* x6 = 5（movz 不影响标志） */
+    emit(&p, movz(1, 7, 2, 0));             /* x7 = 2 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 3) == 0, "adcs x3,x1,x2：环绕 res=0");
+    CHECK(emu64_reg(e, 2) == 2, "adc 接力：1+0+C(1)=2");
+
+    /* SBC：C=0 时借 1。先 adds 清 C（上一段残留 C=1），再 adcs/sbc/32 位形式 */
+    prog q = {0};
+    emit(&q, 0xB1000012u);                  /* adds x18,xzr,#0：清 C */
+    emit(&q, movz(1, 1, 5, 0));
+    emit(&q, movz(1, 2, 2, 0));
+    emit(&q, 0xBA020031u);                  /* adcs x17,x1,x2：7，C=0 */
+    emit(&q, 0xDA02002Fu);                  /* sbc x15,x1,x2 → 5-2-1 = 2 */
+    emit(&q, 0x3A020028u);                  /* adcs w8,w1,w2 → 7（32 位），C=0 */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 17) == 7, "adcs x17,x1,x2：7（C=0）");
+    CHECK(emu64_reg(e, 15) == 2, "sbc x15,x1,x2：5-2-借位(1)=2");
+    CHECK(emu64_reg(e, 8) == 7, "adcs w8：32 位形式结果 7");
+    emu64_free(e);
+}
+
 static void test_extr(void) {
     printf("== test_extr\n");
     emu64 *e = mk();
@@ -1543,6 +1580,7 @@ int main(void) {    test_add_sp_reg();
     test_mvn_asr32();
     test_ldrsb_regoff_wt();
     test_regoff64();
+    test_adc_sbc();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

@@ -770,6 +770,30 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- ADC/SBC（进位链，寄存器形式）：mpihelp_addmul_1 实测 adc x0,x4,x3
+     *    （0x9A030080）；编码 sf|opc(2)|11010000|00000|Rn|Rd，opc 0/1=ADC(S) 2/3=SBC(S) --- */
+    if (((insn >> 21) & 0xFF) == 0xD0) {
+        int opc = (insn >> 29) & 3;
+        uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
+        uint64_t a = rd_r(e, rn), b = rd_r(e, rm), res;
+        int cin = (e->nzcv >> 1) & 1, carry, ovf;
+        if (!is64) a &= 0xFFFFFFFFu, b &= 0xFFFFFFFFu;
+        if (opc < 2) {                              /* ADC(S)：带进位加 */
+            res = a + b + cin;
+            carry = (res < a) || (cin && res == a);
+            ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+        } else {                                    /* SBC(S)：带借位减（借位=进位取反） */
+            uint64_t sub = b + (uint64_t)(cin ^ 1);
+            res = a - sub;
+            carry = a >= sub;
+            ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
+        }
+        res &= mask;
+        if (opc & 1) set_flags(e, res, carry, ovf, is64);
+        rd_w(e, rd, res);
+        e->pc = next; return 0;
+    }
+
     /* --- 逻辑运算（移位寄存器） --- */
     if (((insn >> 24) & 0x1F) == 0x0A) {
         int opc = (insn >> 29) & 3;
