@@ -72,7 +72,12 @@ emu64 *emu64_new(size_t mem_size) {
     REG("cntkctl_el1",   0xD538E100u, 0xD518E100u, &e->cntkctl_el1); /* arch_counter_set_user_access 实测路径 */
     REG("sp_el0",      0xD5384100u, 0xD5184100u, &e->sp_el0);
     REG("elr_el1",     0xD5384020u, 0xD5184020u, &e->elr_el[1]);
-    REG("spsr_el1",    0xD5384000u, 0,            &e->spsr_el[1]);
+    REG("spsr_el1",    0xD5384000u, 0xD5184000u, &e->spsr_el[1]);
+    /* r27：FP 控制寄存器读写两侧——内核上下文切换进出用户态必写，
+     * 旧版只认 MRS 甚至全缺（msr spsr_el1 被忽略 → ERET 用残留 SPSR
+     * 落回 EL1 而非 EL0，r26l 实测）。编码 capstone 对拍。 */
+    REG("fpcr",        0xD53B4400u, 0xD51B4400u, &e->fpcr);
+    REG("fpsr",        0xD53B4420u, 0xD51B4420u, &e->fpsr);
     REG("elr_el2",     0xD53C4020u, 0xD51C4020u, &e->elr_el[2]);
     REG("spsr_el2",    0xD53C4000u, 0xD51C4000u, &e->spsr_el[2]);
     /* 只读标识寄存器（编码为 clang 实测基准；MSR 走非法指令路径） */

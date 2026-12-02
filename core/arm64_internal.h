@@ -68,6 +68,8 @@ struct emu64 {
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
     uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
     uint64_t sp_el0;
+    /* r27：FP 状态控制寄存器——内核上下文切换进出用户态保存/恢复 */
+    uint64_t fpcr, fpsr;
     uint64_t hcr_el2, sctlr_el2, vttbr_el2, cnthctl_el2;
     uint64_t elr_el[4], spsr_el[4];
 
