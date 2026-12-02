@@ -1,5 +1,8 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
+> 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
+> 当前状态：**L3.2-B 已达成**——真实 Debian arm64 内核串口输出 `Linux version 6.1.0-50-arm64`；正在收尾 L3（Run /init）。
+
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。
 **不从零重写已有 OS/框架镜像**（Android、Linux 内核是生态产物），
