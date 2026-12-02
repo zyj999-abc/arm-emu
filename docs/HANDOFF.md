@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（B 账号 r23：EXTR 位段收尾 + BPF JIT imm=-39 误报三连根因闭环（32 位 ASR 符号扩展/osdlr-oslar 编码/寄存器偏移 opc=3），内核越过 ptp_classifier_init/clear_os_lock/vmstat 推进至 mod_node_state 正常执行（时间片耗尽 err=0）；下轮加大 --max 向 Run /init 推进）
+> 最近更新：2026-12-02（A 账号 r25：收尾 r24 未提交改动——寄存器偏移宽度按 option 决定 + debug 寄存器四族注册 + MRS/MSR 未注册兜底（读 0/写忽略+警告），make check 全绿并提交 `5d26055`；100 亿预算 boot 续跑中，向 initramfs unpack / Run /init 推进）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,14 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · A 账号（r25）· **🖥️ r24 收尾：寄存器偏移宽度纠偏 + debug 寄存器四族 + MRS/MSR 未注册兜底提交；100 亿预算 boot 续跑**。
+  ① r24 遗留编译错误闭环：MRS/MSR 兜底块 `if (found < 0)` 只开了头注释即中断，`slot` 声明悬空。补完：未注册编码 MRS 读 0（rd_w(rt,0)）/ MSR 写忽略，各打一行 `[armemu] mrs/msr unregistered sysreg pat=0x…` 警告后继续——内核启动探测 PMU/勘误寄存器不再停机（r24 停点 0xffff800008067a0c 的 MRS S3_1_C0_C0_7 即此类）。
+  ② 连带修复 r24 别名缺陷：DBGBVR 与 DBGWVR 共用 `dbgregs[48+n]` 同一存储槽，写一个污染另一个；dbgregs 扩到 80，DBGBVR 独立分区 64+n。
+  ③ r24 主体（本轮一并提交 `5d26055`）：寄存器偏移访存的偏移宽度由 option 字段决定（UXTX/SXTX 64 位，不得用 sf mask 截断——内核 per-cpu `ldrb w5,[x8,x1]`（x1=tpidr 高 32 位全 1）旧实现截断致 mod_node_state cmpxchg 空转 10.5 亿次）；合法化 option 0/1/4/5（UXTB/UXTH/SXTB/SXTH）；debug 断点四族（DBGBCR/DBGBVR/DBGWVR/DBGWCR 0..15，op0=2/CRn=0）注册，sysregs 容量 128→256；双向单测 test_regoff64（64 位偏移正向 + UXTW 32 位截断反向 + UXTB/SXTB）。
+  ④ make check 全绿（单元 failures=0 / 差分 9/9 / 编码 53/53 / fdt_check 双向 / memguard 7/7）；探针 diag_pc24（新增）/diag_hist24（P2 观测点）clang 手动重编。
+  ⑤ 实测：boot-r25.log（100 亿预算后台）续跑，见结束后报告；目标 initramfs unpack / Run /init（L3 收尾，未达成）。途中缺指令/寄存器按「探针→语义缺口→双向单测→boot 回归」同法闭环；未注册系统寄存器由兜底放行并留警告行，注意从日志甄别真缺口。
+  证据：build/boot-r25.log、tests/test_core.c（test_regoff64）、commit `5d26055`。
+
 - 2026-12-02 · B 账号（r23）· **🖥️ EXTR 收尾 + BPF 卡点三连根因闭环（32 位 ASR 符号扩展位 + osdlr/oslar 编码 + 寄存器偏移 opc=3）：内核越过 ptp_classifier_init/clear_os_lock/vmstat 推进至 mod_node_state 正常执行（100 亿条时间片耗尽 err=0，无 BUG/非法指令）**。Run /init 未达成。commit `c4644ac`（EXTR）+ `aea2196`（BPF 三连）。
   ① EXTR 收尾（r22 遗留）：imr 位段从 bits21:16 纠正为 bits15:10（内核 link_path_walk 实测 extr x5,x5,x2,#32=0x93C280A5），补 test_extr（extr 拼接 + ROR 别名 extr Rn=Rm，lsb 在 bits15:10——首版手推 ROR 编码 imms=0x3F 错两次，以内核实测为准）。make check 全绿后提交。
   ② BPF 卡点定位（探针 tools/diag_bpf22复用：bpf_convert_filter 循环头尾/JMPOFF 点观测）：内核报 `bpf_jit: [20] imm=-39 out of range` → 反汇编带符号 vmlinux 定位 check_imm 宏（arch/arm64/net/bpf_jit_comp.c）编译形态在 build_body（非 bpf_int_jit_compile）内，负数路径 = `mvn w0,w3,asr #25`（0x2AA367E0 实测）。**数学上 imm=-39 不可能触发**（~(-39)>>25=38>>19/26=0）→ 判定模拟器算错。
