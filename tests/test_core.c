@@ -1416,6 +1416,47 @@ static void test_ldrsb_regoff_wt(void) {
     emu64_free(e);
 }
 
+/* r24：寄存器偏移访存的偏移寄存器宽度纠偏——宽度由 option 字段决定（UXTX/SXTX
+ * 为 64 位），不得用指令 sf 的 mask 截断。内核 per-cpu 路径 ldrb w5,[x8,x1]
+ * （x1=tpidr=0xffff7ffffa791000，32 位加载）旧实现把偏移截成 0xfa791000，
+ * 地址错位 → 与 ldxrb 读值分叉 → mod_node_state cmpxchg 空转 10.5 亿次。
+ * 顺带合法化 option 0/1/4/5（UXTB/UXTH/SXTB/SXTH，旧实现误判非法）。 */
+static void test_regoff64(void) {
+    printf("== test_regoff64\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    mem[0x10000] = 0x5A; mem[0x900FF] = 0x81; mem[0x8FFFF] = 0x66; mem[0x98000] = 0x77;
+    /* x1 = 0xFFFFFFFFFFF80000（高 32 位全 1），x3 = 0x90000 → x3+x1 = 0x10000 */
+    emit(&p, movz(1, 1, 0x0000, 0));
+    emit(&p, movk(1, 1, 0xFFF8, 1));
+    emit(&p, movk(1, 1, 0xFFFF, 2));
+    emit(&p, movk(1, 1, 0xFFFF, 3));
+    emit(&p, movz(1, 3, 0x0000, 0));
+    emit(&p, movk(1, 3, 0x0009, 1));        /* x3 = 0x90000 */
+    emit(&p, 0x38616869u);                  /* ldrb w9,[x3,x1]（UXTX 64 位偏移）→ 0x5A */
+    emit(&p, 0x38E1686Au);                  /* ldrsb x10,[x3,x1] → 0x5A（正字节符号扩展） */
+    emit(&p, movz(1, 4, 0x77, 0));
+    emit(&p, 0x38216864u);                  /* strb w4,[x3,x1] → mem[0x10000]=0x77（覆写 0x5A） */
+    /* 反向：UXTW 仍按 32 位截断（x2 = 0x10008000 → off = 0x8000） */
+    emit(&p, movz(1, 2, 0x8000, 0));
+    emit(&p, movk(1, 2, 0x0001, 2));        /* x2 = 0x10008000（bit32 域） */
+    emit(&p, 0x3862486Bu);                  /* ldrb w11,[x3,x2]（UXTW）→ mem[0x98000]=0x77 */
+    /* UXTB/SXTB 合法化：x2 = 0xFF */
+    emit(&p, movz(1, 2, 0xFF, 0));
+    emit(&p, 0x3862086Cu);                  /* ldrb w12,[x3,x2]（UXTB）→ mem[0x900FF]=0x81 */
+    emit(&p, 0x3862886Du);                  /* ldrb w13,[x3,x2]（SXTB off=-1）→ mem[0x8FFFF]=0x66 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0x5Aull, "ldrb w9,[x3,x1]：64 位偏移寄存器高位不截断（UXTX）");
+    CHECK(emu64_reg(e, 10) == 0x5Aull, "ldrsb x10,[x3,x1]：64 位偏移同上");
+    CHECK(mem[0x10000] == 0x77, "strb w4,[x3,x1]：64 位偏移存储同上");
+    CHECK(emu64_reg(e, 11) == 0x77ull, "ldrb w11,[x3,x2]（UXTW）：32 位截断语义保留");
+    CHECK(emu64_reg(e, 12) == 0x81ull, "ldrb w12,[x3,x2]（UXTB）：零扩展字节偏移合法");
+    CHECK(emu64_reg(e, 13) == 0x66ull, "ldrb w13,[x3,x2]（SXTB）：符号扩展字节偏移合法");
+    emu64_free(e);
+}
+
 static void test_extr(void) {
     printf("== test_extr\n");
     emu64 *e = mk();
@@ -1501,6 +1542,7 @@ int main(void) {    test_add_sp_reg();
     test_extr();
     test_mvn_asr32();
     test_ldrsb_regoff_wt();
+    test_regoff64();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

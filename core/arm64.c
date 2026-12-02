@@ -149,6 +149,24 @@ emu64 *emu64_new(size_t mem_size) {
     REG("cnthctl_el2", 0xD53CE100u, 0xD51CE100u, &e->cnthctl_el2);
     REG("currentel",   0xD5384240u, 0,            NULL);
     REG("daif",        0xD53B4220u, 0xD51B4220u, &e->daif);
+    /* debug 断点寄存器族（r24）：内核 hw-breakpoint reset（write_wb_reg）清
+     * DBGBCR/DBGWVR/DBGWCR 0..15（op0=2,op1=0,CRn=0,CRm=n,op2=5/6/7），
+     * 实测停点编码 msr 0xD51000A2（DBGBCR0）、0xD5100F82（DBGBCR15）。
+     * 全部注册为可读写 0 = 断点禁用，语义安全。 */
+    for (int n = 0; n < 16; n++) {
+        e->sysregs[e->nsysregs++] = (struct sysreg){
+            "dbgbcr", 0xD53800A0u | ((uint32_t)n << 8),
+                      0xD51000A0u | ((uint32_t)n << 8), &e->dbgregs[n * 3] };
+        e->sysregs[e->nsysregs++] = (struct sysreg){
+            "dbgwvr", 0xD53800C0u | ((uint32_t)n << 8),
+                      0xD51000C0u | ((uint32_t)n << 8), &e->dbgregs[48 + n] };
+        e->sysregs[e->nsysregs++] = (struct sysreg){
+            "dbgbvr", 0xD5380080u | ((uint32_t)n << 8),
+                      0xD5100080u | ((uint32_t)n << 8), &e->dbgregs[64 + n] };
+        e->sysregs[e->nsysregs++] = (struct sysreg){
+            "dbgwcr", 0xD53800E0u | ((uint32_t)n << 8),
+                      0xD51000E0u | ((uint32_t)n << 8), &e->dbgregs[n * 3 + 2] };
+    }
 #undef REG
 
     /* ID 空间兜底注册（r16）：内核 __cpuinfo_store_cpu 会遍历读整族 ID 寄存器
@@ -487,13 +505,25 @@ static int step(emu64 *e) {
             e->pc = next; return 0;
         }
         int is_mrs = (insn >> 21) & 1;
+        int rt = insn & 31;
         uint32_t pat = insn & 0xFFFFFFE0u;
         int found = -1;
         for (int i = 0; i < e->nsysregs; i++)
             if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||
                 (e->sysregs[i].msr_pat & 0xFFFFFFE0u) == pat) { found = i; break; }
-        if (found < 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-        int rt = insn & 31;
+        if (found < 0) {
+            /* r24 兜底：未注册系统寄存器不再停机——MRS 读 0（特性不存在），
+             * MSR 写忽略。内核启动路径会探测大量 PMU/debug/勘误寄存器，
+             * 逐轮补注册不可扩展；警告行经 UART 输出保持缺口可见。 */
+            if (is_mrs) {
+                printf("[armemu] mrs x/w%d, unregistered sysreg pat=0x%08x -> 0\n",
+                       rt, pat);
+                rd_w(e, rt, 0);
+            } else {
+                printf("[armemu] msr unregistered sysreg pat=0x%08x -> ignored\n", pat);
+            }
+            e->pc = next; return 0;
+        }
         uint64_t *slot = e->sysregs[found].storage;
         /* TVAL 差值语义（r21）：CNTP/CNTV_TVAL 是 32 位有符号倒计时，
          * 读 = CVAL - 计数器当前值；写 = CVAL = 计数器当前值 + (int32)TVAL。
@@ -1227,15 +1257,26 @@ static int step(emu64 *e) {
         if (opc == 3 && size >= 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         int shamt = (size == 3) ? 3 : (size == 2) ? 2 : (size == 1) ? 1 : 0;
-        uint64_t off = rd_r(e, rm) & mask;
-        if (option == 3) {                       /* LSL */
+        /* 偏移寄存器的宽度由 option 字段决定（UXTX/SXTX 为 64 位），与指令 sf
+         * 无关——32 位加载（ldrb w5,[x8,x1]）若用 sf 的 mask 截断 64 位偏移
+         * （tpidr=0xffff7ffffa791000），地址错位、per-cpu cmpxchg 永不收敛
+         * （r24 mod_node_state 空转 10.5 亿次根因）。 */
+        uint64_t off = rd_r(e, rm);
+        if (option == 3) {                       /* UXTX：64 位 */
             if (sbit) off <<= shamt;
         } else if (option == 2 || option == 6) { /* UXTW / SXTW（32 位宽度） */
             off = (uint32_t)off;
             if (option == 6 && (off & 0x80000000u)) off |= ~0ull << 32; /* 符号扩展 */
             if (sbit) off <<= shamt;
-        } else if (option == 7) {                /* SXTX */
-            if (off >> 63) off |= ~0ull; /* 64 位已符号，无操作 */
+        } else if (option == 7) {                /* SXTX：64 位已符号 */
+            if (sbit) off <<= shamt;
+        } else if (option == 0 || option == 4) { /* UXTB / SXTB */
+            off = (uint8_t)off;
+            if (option == 4 && (off & 0x80u)) off |= ~0ull << 8;
+            if (sbit) off <<= shamt;
+        } else if (option == 1 || option == 5) { /* UXTH / SXTH */
+            off = (uint16_t)off;
+            if (option == 5 && (off & 0x8000u)) off |= ~0ull << 16;
             if (sbit) off <<= shamt;
         } else {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;

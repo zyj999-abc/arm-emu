@@ -49,8 +49,11 @@ struct emu64 {
         uint32_t mrs_pat;
         uint32_t msr_pat;
         uint64_t *storage;
-    } sysregs[128];
+    } sysregs[256];
     int nsysregs;
+    /* r24：debug 断点寄存器族（DBGBCR/DBGBVR/DBGWVR/DBGWCR 0..15，内核
+     * hw-breakpoint reset 路径 write_wb_reg 清零全组，未注册即非法指令停机） */
+    uint64_t dbgregs[80];
 
     uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
     uint64_t vbar_el2;

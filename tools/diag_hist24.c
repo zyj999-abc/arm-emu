@@ -22,25 +22,19 @@ static unsigned long long fin[64];
 static unsigned long long lrs[16], lrcnt[16];
 static unsigned long long total, region_total, iter;
 static unsigned long long entry_n, b64_n, taken_n, e68_n, ret_n;
-static uint64_t a1;
+static uint64_t a1, rva[8];
+static unsigned long long rcnt[8];
+static unsigned p2;
 static uint64_t ring[RING];
 static unsigned ring_i;
 
 static void memhook(void *user, uint64_t va, uint64_t pa, int bytes,
                     uint64_t val, int is_write, int walked) {
-    (void)user; (void)bytes; (void)val; (void)is_write;
-    if ((va >= 0xffff000003fa4f00ull && va < 0xffff000003fa4f20ull) ||
-        (va >= 0xffff000003fac790ull && va < 0xffff000003fac7a0ull)) {
-        static unsigned long long wn, rn2;
-        if (is_write) {
-            wn++;
-            if (wn < 20 || wn % 1000000ull == 0)
-                printf("[mem-W] va=%llx pa=%llx val=%llx n=%llu\n",
-                       (unsigned long long)va, (unsigned long long)pa,
-                       (unsigned long long)val, (unsigned long long)wn);
-        } else {
-            printf("[mem-R] va=%llx pa=%llx\n",
-                   (unsigned long long)va, (unsigned long long)pa);
+    (void)user; (void)bytes; (void)val; (void)walked; (void)pa;
+    if (!is_write) {
+        for (int k = 0; k < 8; k++) {
+            if (rva[k] == va) { rcnt[k]++; break; }
+            if (rcnt[k] == 0) { rva[k] = va; rcnt[k] = 1; break; }
         }
     }
 }
@@ -94,6 +88,22 @@ static void hook(void *user) {
         printf("[PASS] e7c addr=%llx\n", (unsigned long long)e->x[4]);
     if (pc == 0xffff8000082e6e90ull && iter < 5) /* ldxrb 后（已 and） */
         printf("[PASS] e90 w0=%llx\n", (unsigned long long)e->x[0]);
+    if (pc == 0xffff8000082e6e08ull) {          /* ldrb w5,[x8,x1] 前 */
+        if (taken_n >= 1 && p2 < 4)
+            printf("[P2.%llu] e08 x8=%llx x1=%llx addr=%llx\n", p2,
+                   (unsigned long long)e->x[8], (unsigned long long)e->x[1],
+                   (unsigned long long)(e->x[8] + e->x[1]));
+    }
+    if (pc == 0xffff8000082e6e0cull && taken_n >= 1 && p2 < 4)
+        printf("[P2.%llu] e0c w5=%llx\n", p2, (unsigned long long)e->x[5]);
+    if (pc == 0xffff8000082e6e44ull && taken_n >= 1 && p2 < 4)
+        printf("[P2.%llu] e44 x8=%llx x4=%llx addr=%llx\n", p2,
+               (unsigned long long)e->x[8], (unsigned long long)e->x[4],
+               (unsigned long long)(e->x[8] + e->x[4]));
+    if (pc == 0xffff8000082e6e90ull && taken_n >= 1 && p2 < 4) {
+        p2++;
+        printf("[P2.%llu] e90 w0=%llx\n", p2, (unsigned long long)e->x[0]);
+    }
     if (pc == 0xffff8000082e6e08ull && iter < 5)
         printf("[it%llu] e08: x8=%llx x1(tpidr)=%llx addr=%llx\n", iter,
                (unsigned long long)e->x[8], (unsigned long long)e->x[1],
@@ -156,6 +166,11 @@ int main(int argc, char **argv) {
            (unsigned long long)entry_n, (unsigned long long)b64_n,
            (unsigned long long)taken_n, (unsigned long long)e68_n,
            (unsigned long long)ret_n);
+    printf("== top read VAs:\n");
+    for (int k = 0; k < 8; k++)
+        if (rcnt[k])
+            printf("  va=%llx n=%llu\n", (unsigned long long)rva[k],
+                   (unsigned long long)rcnt[k]);
     printf("== runtime bytes 0x82e6dc0..0x82e6f00 (PA off 0x2e6dc0):\n");
     {
         uint64_t off0 = 0x402e6dc0;
