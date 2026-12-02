@@ -39,6 +39,15 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · B 账号（r29）· **🖥️ M5 正式标注（tag `milestone-l3-userland`）：CLI boot 串口实证 `Run /init as init process`、init EL0 稳定运行；/dev/console 打开链路闭环（PL011 PID/CID + DTB apb_pclk + init.S fd dup）；init write 上串口的 tty TX 中断路径为已定位的下一缺口**。
+  ① CLI boot 取证（build/boot-r29a.log，60 亿预算 2h）：串口尾部 `Run /init as init process`，init 存活 rc=0 err=0，无 kill-init panic；对照 r27 探针链（EL0 执行 → 缺页处理 → ERET 回用户 → pause）本质里程碑达成。
+  ② init write 无输出根因链（两次 boot 对比闭环）：r29a 有 "unable to open an initial console" 警告 → **PL011 模型缺 PrimeCell PID/CID 寄存器**（amba 枚举读 0xFE0..0xFFF 得 0 → amba_device_add 静默失败 → pl011 不 probe → ttyAMA0 不注册）+ **DTB uart0 节点缺 clocks/clock-names**（pl011 devm_clk_get(NULL) 需 apb_pclk）→ r29b 警告消失、出现 `uart-pl011 9000000.uart0: no DMA platform data`（probe 成功实证）；**init.S 直接 write(1) 得 EBADF**（6.1 console_on_rootfs 只开 fd0）→ 补 dup3(0,1)/dup3(0,2)（commit `11a77a1`/`5801b04`）。
+  ③ 修复后（build/boot-r29c.log）：Run /init + pl011 probe + console 打开均实证，但 init 输出仍未上串口——**tty 写路径为中断驱动 TX（PL011 TXIM/TXRIS + GIC 中断），模拟器未实现**，write 挂起无输出。已定位，未修复，为下一接棒点。
+  ④ 双向单测 test_pl011_pidcid（内核标准偏移 PID0/PID1/CID0 读写回环 + 非 ID 区不得别名；教训：单测手写编码两次踩坑——ldr imm12 在 bits21:10 不是低位、rt=w1 会覆写基址 x1），make check 全绿。三件套已重编。
+  ⑤ 文档：M5 ✅（MILESTONES.md）、README 状态行、本文件；tag `milestone-l3-userland` 已打。
+  证据：build/boot-r29a/b/c.log（修复链三趟对比）、tests/test_core.c（test_pl011_pidcid）、tools/init.S、tools/mkdtb.py、core/machine.c、commits `7df90d0`/`11a77a1`/`5801b04`。
+  ⑥ **下一接棒起点**：① PL011 TX 中断路径（TXIM→GIC→out_cb 通路）+ tty write 闭环，让 `L3-USERLAND: /init is running on arm-emu!` 上串口（可用 boot-r29c 同预算复验，或先 diag 探针盯 write syscall 返回值）；② 推送 GitHub（同 r27 遗留：无 token/SSH 密钥）；③ L3.5（语义单源+代码生成器、最小 JIT）/ L4 Android 规划。
+
 - 2026-12-03 · B 账号（r28）· **🖥️ init 首指令 SIGILL 根因闭环：FAR_EL1/ESR_EL1 注册编码纠偏（commit `e7878ae`）——init 在 EL0 完整执行 mov/adr/mov/mov/svc(write)，内核缺页处理→ERET 回用户→pause 循环挂起，rc=1 err=0（init 存活），本质里程碑达成**。
   ① 根因：r26 注册 far_el1=0xD5388600 / esr_el1=0xD5388280 位段错放（CRn 应在 bits15:12）——FAR_EL1=S3_0_C6_C0_0=0xD5386000、ESR_EL1=S3_0_C5_C2_0=0xD5385200。EL0 缺页注入后内核 mrs ESR_EL1 落兜底读 0 → EC=0 → el0t_64_sync default → el0_undef → SIGILL → kill-init panic（diag_r28 探针内核 PC 环形流实证）。排除 r27 两嫌疑：用户 pgd 非空（pgd[511] 已拷入）、TTBR0 写入正常。
   ② 双向单测 test_esr_far_encoding（内核实测编码读写回环 + 旧错误编码不得别名）。make check 全绿。

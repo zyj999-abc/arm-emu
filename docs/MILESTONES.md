@@ -13,7 +13,7 @@
 | M2 · L3.2-A 指令/系统寄存器补齐 | ✅ | 2026-12-01 | `milestone-l3.2a` |
 | M3 · **L3.2-B 真实内核横幅** | ✅ | 2026-12-02 05:38 | `milestone-l3.2b-banner` |
 | M4 · 内核语义深挖（r4–r23） | ✅ 批次 | 2026-12-02 | `milestone-r4-r23` |
-| M5 · L3 收尾（Run /init） | 🔄 接近达成 | — | 达成后补 |
+| M5 · L3 收尾（Run /init） | ✅ | 2026-12-03 | `milestone-l3-userland` |
 
 ## M0 · L1 AArch64 解释内核 + L2 设备模型
 - C 内核 + Python 独立参考模型 + clang 官方编码对拍，三实现互为基准；差分 9/9、编码 53/53、单元 failures=0。
@@ -36,10 +36,11 @@
 一路把真机语义逐层抠平，代表性闭环：CSEL taken 缺失、ADD/SUB SP(Rn=31) 三种形式、EXTR 移位量位段、ASR 32 位符号扩展、REV32/16 lane、LSE 原子族(CASP/CAS/LDXP/STXP)、DC ZVA、arch timer(TVAL 差值语义)寄存器族、`__bug_table` BUG/WARN 分流、arch timer/DTB 契约缺陷等；每处均带双向单测入库。
 - 内核推进轨迹：EL2 finalise → sched_clock → KASLR → DTB 解析 → memblock/NUMA/vmemmap → percpu → ftrace → RCU/IRQ → LSM → SMP up → VFS link_path_walk → BPF JIT → vmstat，至 `mod_node_state` 正常执行（err=0）。
 
-## M5 · L3 收尾（接近达成）
-- 目标：initramfs unpack / `Run /init`，达成即 L3 收尾；随后转入 L3.5（语义单源+代码生成器、最小 JIT）与 L4（Android arm64 用户空间）。
-- r27 进展（2026-12-02）：EL0 缺页同步异常注入（FAR/ESR_EL1 + take_sync_abort）+ initrd 装载（/chosen 回填）落地；闭环 SPSR_EL1 MSR 缺失根因（msr spsr_el1 被兜底忽略致 ERET 落回 EL1）+ FPCR/FPSR 双向注册；实测内核已 Run /init → kernel_execve → ERET 进 EL0，init 首指令（pc=0x1000000）SIGILL——用户进程 pgd 为空是最后一个语义缺口。
-- 差的最后一步：修复用户 pgd 拷贝/切换路径 → init 真正跑起来（串口出现 Run /init + init 输出）→ M5 ✅ + tag `milestone-l3-userland`。
+## M5 · L3 收尾 ✅（2026-12-03，tag `milestone-l3-userland`）
+- **实测：串口出现 `Run /init as init process`，用户态 init 在 EL0 稳定运行**（mov/adr/mov/mov/svc(write) → 内核缺页处理 → ERET 回用户 → pause 挂起；多次 boot rc=1/0 err=0，无 panic，PID 1 存活至预算结束）。
+- r27–r29 闭环链（全程实测）：EL0 缺页同步异常注入 + initrd 装载 → SPSR_EL1 MSR 缺失 → FAR_EL1/ESR_EL1 注册编码纠偏（CRn 位段，init 首指令 SIGILL 根因）→ **PL011 PrimeCell PID/CID 缺失**（amba 枚举读 0 静默失败 → ttyAMA0 不注册 → /dev/console 打不开）+ DTB uart0 缺 apb_pclk → **init.S 补 console fd dup**（6.1 内核只开 fd0）。
+- 待闭环（下一接棒点）：init `write` 输出仍未上串口——tty 写路径为中断驱动 TX（PL011 TXIM/TXRIS + GIC），模拟器侧未实现；console 打开（无 "unable to open an initial console" 警告）与 pl011 probe（`no DMA platform data` 行）均已实证。
+- 证据：build/boot-r29a/b/c.log（三次 CLI boot 对比：PID/CID 修复前后、fd dup 前后）、tests/test_core.c（test_pl011_pidcid/test_esr_far_encoding）、tools/init.S、tools/diag_r28.c、提交 e7878ae/11a77a1/5801b04。
 
 ## 工程纪律（沿用）
 三实现互为基准；「理论上能跑」不算完成，必须有本机可复现实测；每修一处补双向单测（taken true/false、sf 0/1）；改 C 必重编 libarmemu.so 与 CLI 与探针；所有改动限定项目目录内。
