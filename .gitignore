@@ -1,0 +1,9 @@
+build/
+__pycache__/
+*.o
+*.bin
+opt/tcg_proto/difftest
+opt/tcg_proto/bench
+*.so
+*.dtb
+tools/kernel-db/

@@ -1,0 +1,251 @@
+// armemu-cli — arm-emu 的命令行前端（Go 层）
+//
+// 语言分工：CPU 内核是 C（性能关键、可移植 ABI），本文件是 Go 层的
+// 加载/编排/输出；两者通过 cgo 直接链接同一个共享库，零序列化开销。
+package main
+
+/*
+#cgo LDFLAGS: -L${SRCDIR}/../build -larmemu -Wl,-rpath,${SRCDIR}/../build
+#include <stdlib.h>
+#include <string.h>
+#include "../core/arm64.h"
+#include "../core/machine.h"
+
+// —— semihosting 输出捕获 shim（避免从 Go 反向回调 C 的复杂度）——
+// r27：环形缓冲保留**尾部** 8KB——启动日志前 8KB 恒为横幅/早期初始化，
+// 截断后看不到末尾的 Run /init 等关键行（boot-r27a/b 实测教训）。
+static char g_cap[8192];
+static size_t g_len = 0;
+
+static void armemu_cap_cb(const char *s, void *user) {
+    (void)user;
+    size_t n = strlen(s);
+    if (n >= sizeof(g_cap) - 1) { s += n - (sizeof(g_cap) - 1); n = sizeof(g_cap) - 1; }
+    if (g_len + n >= sizeof(g_cap)) {
+        size_t keep = (g_len > n) ? g_len - n : 0;
+        memmove(g_cap, g_cap + keep, g_len - keep);
+        g_len -= keep;
+    }
+    memcpy(g_cap + g_len, s, n);
+    g_len += n;
+    g_cap[g_len] = 0;
+}
+
+static void armemu_setup_capture(emu64 *e) { emu64_on_output(e, armemu_cap_cb, NULL); }
+static const char *armemu_get_capture(void) { return g_cap; }
+static void armemu_reset_capture(void) { g_len = 0; g_cap[0] = 0; }
+*/
+import "C"
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+	"unsafe"
+)
+
+type result struct {
+	RC   int              `json:"rc"`
+	PC   uint64           `json:"pc"`
+	NZCV uint32           `json:"nzcv"`
+	Regs map[string]uint64 `json:"regs,omitempty"`
+	Out  string           `json:"out"`
+	Err  int              `json:"err"`
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `用法:
+  armemu run <binary> [--base 0x1000] [--mem 1048576] [--max 1000000] [--regs]
+    binary  原始机器码文件（如 tools/programs/*.asm 经 asm.py 汇编产物）
+  --regs   额外打印所有寄存器
+  armemu boot <Image> [--dtb build/board.dtb] [--initrd build/initramfs.cpio] [--max 200000000] [--trace 10000]
+    Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）
+    --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）`)
+	os.Exit(2)
+}
+
+func parseU64(s string) uint64 {
+	v, err := strconv.ParseUint(s, 0, 64)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "参数解析失败:", s)
+		usage()
+	}
+	return v
+}
+
+// bootCmd — L3.2：装载真实 arm64 Linux Image + DTB 并启动
+func bootCmd(args []string) {
+	path := args[0]
+	dtbPath, maxInsns := "", uint64(200_000_000)
+	initrdPath := ""
+	traceEvery := uint64(0)
+	memsize := uint64(1 << 30) + uint64(64<<20) /* DRAM 基址 0x40000000 + Image/DTB 空间 */
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--dtb":
+			i++
+			dtbPath = args[i]
+		case "--initrd":
+			i++
+			initrdPath = args[i]
+		case "--max":
+			i++
+			maxInsns = parseU64(args[i])
+		case "--mem":
+			i++
+			memsize = parseU64(args[i])
+		case "--trace":
+			i++
+			traceEvery = parseU64(args[i])
+		default:
+			usage()
+		}
+	}
+	img, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		os.Exit(1)
+	}
+	var dtb []byte
+	if dtbPath != "" {
+		if dtb, err = os.ReadFile(dtbPath); err != nil {
+			fmt.Fprintln(os.Stderr, "读取 DTB 失败:", err)
+			os.Exit(1)
+		}
+	}
+	var initrd []byte
+	if initrdPath != "" {
+		if initrd, err = os.ReadFile(initrdPath); err != nil {
+			fmt.Fprintln(os.Stderr, "读取 initrd 失败:", err)
+			os.Exit(1)
+		}
+	}
+
+	e := C.emu64_new(C.size_t(memsize))
+	if e == nil {
+		fmt.Fprintln(os.Stderr, "内存分配失败")
+		os.Exit(1)
+	}
+	m := C.armemu_machine_default(e)
+	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+
+	cimg := C.CBytes(img)
+	defer C.free(cimg)
+	var cdtb uintptr
+	if len(dtb) > 0 {
+		cdtb = uintptr(C.CBytes(dtb))
+		defer C.free(unsafe.Pointer(cdtb))
+	}
+
+	C.armemu_reset_capture()
+	C.armemu_setup_capture(e)
+	var entry C.uint64_t
+	var cinitrd uintptr
+	if len(initrd) > 0 {
+		cinitrd = uintptr(C.CBytes(initrd))
+		defer C.free(unsafe.Pointer(cinitrd))
+	}
+	if C.armemu_boot_setup_initrd(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
+		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)),
+		(*C.uint8_t)(unsafe.Pointer(cinitrd)), C.size_t(len(initrd)), &entry) != 0 {
+		fmt.Fprintln(os.Stderr, "Image 头校验失败或内存不足")
+		os.Exit(1)
+	}
+	fmt.Printf("boot: image=%d bytes dtb=%d bytes entry=0x%x el2\n", len(img), len(dtb), uint64(entry))
+	if traceEvery > 0 {
+		C.armemu_trace_every(e, C.uint(traceEvery))
+	}
+	rc := C.emu64_run(e, entry, C.uint64_t(maxInsns))
+	res := result{
+		RC:   int(rc),
+		PC:   uint64(C.emu64_pc(e)),
+		NZCV: uint32(C.emu64_nzcv(e)),
+		Out:  C.GoString(C.armemu_get_capture()),
+		Err:  int(C.emu64_last_error(e)),
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	fmt.Print(res.Out)
+	if len(res.Out) > 0 && res.Out[len(res.Out)-1] != '\n' {
+		fmt.Println()
+	}
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) >= 2 && args[0] == "boot" {
+		bootCmd(args[1:])
+		return
+	}
+	if len(args) < 2 || args[0] != "run" {
+		usage()
+	}
+	path := args[1]
+	base, memsize, maxInsns := uint64(0x1000), uint64(1<<20), uint64(1_000_000)
+	showRegs := false
+	for i := 2; i < len(args); i++ {
+		switch args[i] {
+		case "--base":
+			i++
+			base = parseU64(args[i])
+		case "--mem":
+			i++
+			memsize = parseU64(args[i])
+		case "--max":
+			i++
+			maxInsns = parseU64(args[i])
+		case "--regs":
+			showRegs = true
+		default:
+			usage()
+		}
+	}
+
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		os.Exit(1)
+	}
+
+	e := C.emu64_new(C.size_t(memsize))
+	if e == nil {
+		fmt.Fprintln(os.Stderr, "内存分配失败")
+		os.Exit(1)
+	}
+	m := C.armemu_machine_default(e)   // 挂载默认设备模型（UART/定时器/GIC）
+	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+
+	cblob := C.CBytes(blob)
+	defer C.free(cblob)
+	if rc := C.emu64_load(e, (*C.uint8_t)(cblob), C.size_t(len(blob)), C.uint64_t(base)); rc != 0 {
+		fmt.Fprintln(os.Stderr, "加载越界")
+		os.Exit(1)
+	}
+
+	C.armemu_reset_capture()
+	C.armemu_setup_capture(e)
+	rc := C.emu64_run(e, C.uint64_t(base), C.uint64_t(maxInsns))
+
+	res := result{
+		RC:   int(rc),
+		PC:   uint64(C.emu64_pc(e)),
+		NZCV: uint32(C.emu64_nzcv(e)),
+		Out:  C.GoString(C.armemu_get_capture()),
+		Err:  int(C.emu64_last_error(e)),
+	}
+	if showRegs {
+		res.Regs = map[string]uint64{}
+		for i := 0; i < 31; i++ {
+			res.Regs[fmt.Sprintf("x%d", i)] = uint64(C.emu64_reg(e, C.int(i)))
+		}
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	if res.Out != "" {
+		fmt.Print(res.Out)
+		if res.Out[len(res.Out)-1] != '\n' {
+			fmt.Println()
+		}
+	}
+}

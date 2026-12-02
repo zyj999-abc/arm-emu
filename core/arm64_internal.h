@@ -1,0 +1,108 @@
+/* arm64_internal.h — 内核私有结构定义（供 device model 复用，非对外 ABI） */
+#ifndef ARM_EMU_ARM64_INTERNAL_H
+#define ARM_EMU_ARM64_INTERNAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "arm64.h"
+
+#define ARMEMU_MAX_MMIO 8
+
+typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
+typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
+
+struct armemu_mmio_region_impl {
+    uint64_t start, end;
+    armemu_mmio_rd_fn rd;
+    armemu_mmio_wr_fn wr;
+    void *user;
+};
+
+struct emu64 {
+    uint64_t x[32];
+    uint64_t pc;
+    uint64_t sp[4];
+    uint8_t  el;                 /* 当前异常级 1..3 */
+    uint32_t nzcv;
+    uint64_t daif;               /* D A I F（bit3..0） */
+    uint8_t *mem;
+    size_t   memsz;
+    int      last_err;
+    uint64_t fault_addr;         /* 最近一次访存/取指越界的地址（诊断用） */
+    int       halted;              /* semihosting SYS_EXIT 置位（与 pc==0 解耦） */
+    uint64_t cycles;             /* 已执行步数（设备计时基准） */
+
+    int irq_pending, fiq_pending;
+
+    void (*step_hook)(void *user);       /* 每步回调（设备模型计时/中断源） */
+    void *step_hook_user;
+
+    /* 访存观测 hook（r18 诊断用，未设置零开销）：va=翻译前 VA，pa=翻译后 PA，
+     * walked=1 表示 mmu_walk 成功、0 表示走了 legacy 回落（探针据此分辨翻译路径） */
+    void (*mem_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
+                     uint64_t val, int is_write, int walked);
+    void *mem_hook_user;
+
+    struct sysreg {
+        const char *name;
+        uint32_t mrs_pat;
+        uint32_t msr_pat;
+        uint64_t *storage;
+    } sysregs[256];
+    int nsysregs;
+    /* r24：debug 断点寄存器族（DBGBCR/DBGBVR/DBGWVR/DBGWCR 0..15，内核
+     * hw-breakpoint reset 路径 write_wb_reg 清零全组，未注册即非法指令停机） */
+    uint64_t dbgregs[80];
+
+    uint64_t sctlr_el1, tcr_el1, ttbr0_el1, ttbr1_el1, mair_el1, vbar_el1;
+    uint64_t vbar_el2;
+    uint64_t cntfrq_el0, cntpct_el0, cntvct_el0;
+    /* r26：SIMD/FP 寄存器文件 v0-v31（128 位/个）——内核 fpsimd_save/load_state
+     * 的 LDP/STP q 形式与用户态 NEON 使用；fpcr/fpsr 走 sysreg 表 */
+    uint8_t  fregs[32][16];
+    /* r26：EL0 同步异常注入（用户页按需分页）——FAR/ESR_EL1 与“已注入”标记
+     * （emu64_run 见 1 则从异常向量续跑而非停机） */
+    uint64_t far_el1, esr_el1;
+    int      abort_injected;
+    uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
+    uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
+    uint64_t sp_el0;
+    /* r27：FP 状态控制寄存器——内核上下文切换进出用户态保存/恢复 */
+    uint64_t fpcr, fpsr;
+    uint64_t hcr_el2, sctlr_el2, vttbr_el2, cnthctl_el2;
+    uint64_t elr_el[4], spsr_el[4];
+
+    /* 只读标识/定时器寄存器（合理默认值，供内核早期探测） */
+    uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
+    uint64_t id_pfr1, id_isar1, id_isar2;
+    /* ID 空间兜底：CRn=0/op1=0 的 (CRm,op2) 组合统一只读注册，值 0 = 无特性 */
+    uint64_t id_space[64];
+    uint64_t revidr_el1;
+    /* cache 属性组（r16）：CLIDR/CCSIDR/CSSELR，__cpuinfo_store_cpu 读 CLIDR 卡点 */
+    uint64_t clidr_el1, ccsidr_el1, csselr_el1;
+    uint64_t cntvoff_el2, id_dfr0, pmcr_el0, pmbidr_el1, pmscr_el2;
+    uint64_t mdcr_el2, id_mmfr1, lorc_el1, icc_sre_el2, ich_hcr_el2;
+    uint64_t id_mmfr2;
+    uint64_t hstr_el2, vpidr_el2, vmpidr_el2, cptr_el2;
+    uint64_t cpacr_el1, mdscr_el1, pmuserenr_el0, amuserenr_el0, tpidr_el2;
+    uint64_t disr_el1, apiakeylo_el1, apiakeyhi_el1;
+    uint64_t dczid_el0;
+    uint64_t tpidr_el1, tpidr_el0, tpidrro_el0, contextidr_el1;
+    uint64_t osdlr_el1, oslar_el1;
+
+    /* __bug_table 缓存（r16）：内核 Image 内嵌 bug_entry 表的镜像，
+     * bug_off = 表项内 bug_addr 的文件偏移（= Image 内偏移，因装载即平铺），
+     * bug_flags = BUGFLAG_* 位（bit0=WARN）。brk #0x800 命中时按语义分流 */
+    uint32_t *bug_off;
+    uint16_t *bug_flags;
+    int       nbug;
+
+    struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
+    int nregions;
+
+    armemu_output_fn out_cb;
+    void *out_user;
+};
+
+#endif

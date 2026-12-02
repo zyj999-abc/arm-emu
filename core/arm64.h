@@ -1,0 +1,139 @@
+/* arm64.h — 从 0 自研 ARM64(AArch64) 解释执行内核对外 C ABI
+ *
+ * 分层定位：本文件属于「指令级仿真层」，是整个模拟器的最底层。
+ * 上层（Go 设备模型 / Python 工具链）通过该 ABI 复用同一份内核，
+ * 保证跨语言行为一致。
+ *
+ * v0.1 支持的指令子集见 docs/ARCHITECTURE.md。
+ */
+#ifndef ARM_EMU_ARM64_H
+#define ARM_EMU_ARM64_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ARMEMU_NREGS 31 /* X0..X30；X31 语义由指令决定（零寄存器/链接寄存器） */
+
+typedef struct emu64 emu64;
+
+/* semihosting 输出回调：客户机通过 SYS_WRITE0 打印字符串时触发 */
+typedef void (*armemu_output_fn)(const char *text, void *user);
+
+/* 构造/析构。mem_size 为平坦客户机内存大小（字节），2 的幂对齐由调用方保证。 */
+emu64  *emu64_new(size_t mem_size);
+void    emu64_free(emu64 *e);
+
+/* 把原始机器码拷贝进客户机内存 addr 处，返回 0 成功，-1 越界。 */
+int     emu64_load(emu64 *e, const uint8_t *code, size_t len, uint64_t addr);
+
+uint8_t *emu64_mem(emu64 *e);                 /* 直接访问客户机内存（MMIO 预留用） */
+size_t   emu64_memsize(const emu64 *e);
+
+/* 运行直到 halt/异常或达到 max_insns。
+ * 返回值：  0 = 正常结束（semihosting SYS_EXIT）
+ *           1 = 达到 max_insns（时间片耗尽，可续跑）
+ *          -1 = 执行异常（非法指令/取指越界等），详情见 errno-like last_error()
+ */
+int     emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns);
+int     emu64_last_error(const emu64 *e);      /* 最近一次错误码 */
+
+uint64_t emu64_reg(const emu64 *e, int i);         /* X0..X30 */
+void     emu64_set_reg(emu64 *e, int i, uint64_t v);
+uint64_t emu64_pc(const emu64 *e);
+void     emu64_set_pc(emu64 *e, uint64_t pc);
+uint64_t emu64_sp(const emu64 *e);
+void     emu64_set_sp(emu64 *e, uint64_t sp);
+uint32_t emu64_nzcv(const emu64 *e);              /* NZCV 标志 */
+
+void    emu64_on_output(emu64 *e, armemu_output_fn cb, void *user);
+
+/* ---- L2 设备模型配套 ---- */
+typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
+typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
+
+int     emu64_add_mmio(emu64 *e, uint64_t start, uint64_t end,
+                        armemu_mmio_rd_fn rd, armemu_mmio_wr_fn wr, void *user);
+int     emu64_raise_irq(emu64 *e);
+int     emu64_raise_fiq(emu64 *e);
+uint64_t emu64_cycles(const emu64 *e);
+uint32_t emu64_daif(const emu64 *e);
+/* 每执行一步后的回调（设备模型用来推进定时器、拉高中断线） */
+void    emu64_set_step_hook(emu64 *e, void (*fn)(void *user), void *user);
+
+/* 访存观测 hook（r18 诊断）：每次 mem_read/mem_write 翻译后回调，
+ * walked=1 表示客户机页表遍历（mmu_walk）成功，0 表示 legacy 回落翻译 */
+typedef void (*armemu_mem_hook_fn)(void *user, uint64_t va, uint64_t pa,
+                                   int bytes, uint64_t val, int is_write,
+                                   int walked);
+void    emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user);
+
+/* 诊断：按 mmu_walk 同路径 dump 某VA 的四级描述符（返回 mmu_walk 的结果码） */
+int     armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]);
+
+/* ---- L3 引导协议层（core/boot.c） ---- */
+typedef struct {
+    uint64_t text_offset;   /* Image 头 0x08：代码段相对 RAM 基址偏移（2M 对齐） */
+    uint64_t image_size;    /* Image 头 0x10：镜像总大小 */
+    uint64_t entry;         /* 装载后入口（平坦 RAM 基址 0：= text_offset） */
+} armemu_image_info;
+
+/* 解析 Image 头；成功返回 0，magic 不符/过小返回 -1 */
+int     armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *out);
+/* 装载 Image + DTB 并设置启动状态（x0=DTB、EL2、DAIF 屏蔽）；
+ * 成功返回 0 并把内核入口写入 *entry，失败返回 -1 */
+int     armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
+                          const uint8_t *dtb, size_t dtb_size, uint64_t *entry);
+/* r26：在 armemu_boot_setup 基础上装载 initramfs（放 DTB 后 2MB 对齐处）并
+ * 回填 DTB /chosen 的 linux,initrd-start/end。initrd 为 NULL/0 时等价
+ * armemu_boot_setup。失败返回 -1 */
+int     armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
+                                 const uint8_t *dtb, size_t dtb_size,
+                                 const uint8_t *initrd, size_t initrd_size,
+                                 uint64_t *entry);
+/* 解析 DTB /memory@* 节点声明的 DRAM 基址与大小（mkdtb 约定：reg=2×u64 BE）；
+ * 找不到返回 -1。boot_setup 用它校验 guest RAM 不超出后备内存（r14 根因防护） */
+int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
+                             uint64_t *base, uint64_t *ramsize);
+
+void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
+
+/* ---- __bug_table（BUG/WARN 分流，r16） ----
+ * arm64 内核的 WARN() 也编译为 brk #0x800 并在 __bug_table 留表项，
+ * 语义为打印后继续执行；BUG() 则致命。模拟器在 boot 装载时扫描
+ * Image 内嵌 __bug_table（12 字节表项：bug_addr_disp/file_disp/line/flags，
+ * 地址为相对表项自身的符号位移，表尾以全零表项结束），brk 命中时查表分流。 */
+#define ARMEMU_BUGFLAG_WARNING  0x1u
+#define ARMEMU_BUGFLAG_ONCE     0x2u
+#define ARMEMU_BUGFLAG_DONE     0x4u
+#define ARMEMU_BUGFLAG_TAINT    0x8u
+
+/* 扫描 Image 内嵌 __bug_table。命中时把各表项的 bug_addr 文件偏移与
+ * flags 分别写入 off_out/flags_out（调用方提供 max_entries 容量的数组），
+ * 返回表项数；未找到表返回 0，参数非法返回 -1。
+ * 判据：连续 ≥32 个合法表项（位移指向镜像内的 brk #0x800、flags 值域合法）
+ * 且表尾为全零表项。 */
+int     armemu_bug_table_scan(const uint8_t *img, size_t size,
+                              uint32_t *off_out, uint16_t *flags_out, int max_entries);
+
+/* 向内核注入 bug 表（文件偏移 + flags 数组，n 为表项数）；内部拷贝。
+ * 成功返回 0，参数非法返回 -1。boot_setup 扫描到表后经此装载；
+ * 也供单测直接构造表项做双向行为验证。 */
+int     emu64_set_bug_table(emu64 *e, const uint32_t *off, const uint16_t *flags, int n);
+
+/* ---- 错误码 ---- */
+enum {
+    ARMEMU_OK = 0,
+    ARMEMU_ERR_ILLEGAL_INSN = 1,   /* 未实现/非法编码 */
+    ARMEMU_ERR_FETCH_FAULT  = 2,   /* 取指越界 */
+    ARMEMU_ERR_MEM_FAULT    = 3,   /* 数据访存越界 */
+    ARMEMU_ERR_BAD_ARG      = 4
+};
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* ARM_EMU_ARM64_H */

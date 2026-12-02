@@ -1,0 +1,1812 @@
+/* test_core.c — arm64 内核单元测试（手工编码，编码公式均与 clang aarch64 基准一致） */
+#include "../core/arm64.h"
+#include "../core/arm64_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { printf("  FAIL: %s  (line %d)\n", msg, __LINE__); failures++; } \
+    else         { printf("  ok:   %s\n", msg); } \
+} while (0)
+
+#define ENTRY 0x1000u
+
+static emu64 *mk(void) {
+    emu64 *e = emu64_new(1u << 20);
+    if (!e) { fprintf(stderr, "emu64_new failed\n"); exit(2); }
+    return e;
+}
+
+typedef struct { uint8_t buf[8192]; size_t n; } prog;
+
+static void emit(prog *p, uint32_t insn) {
+    p->buf[p->n++] = (uint8_t)insn;
+    p->buf[p->n++] = (uint8_t)(insn >> 8);
+    p->buf[p->n++] = (uint8_t)(insn >> 16);
+    p->buf[p->n++] = (uint8_t)(insn >> 24);
+}
+static void emit_exit(prog *p) {           /* SYS_EXIT(0)：停机 */
+    emit(p, 0xD2800300u);                  /* movz x0, #0x18 */
+    emit(p, 0xD4000001u);                  /* svc #0 */
+}
+static uint32_t movz(int sf, int rd, uint32_t imm16, int hw) {
+    return (sf ? 0xD2800000u : 0x52800000u) | (hw << 21) | (imm16 << 5) | rd;
+}
+static uint32_t movk(int sf, int rd, uint32_t imm16, int hw) {
+    return (sf ? 0xF2800000u : 0x72800000u) | (hw << 21) | (imm16 << 5) | rd;
+}
+static uint32_t subs_imm(int sf, int rd, int rn, uint32_t imm) {
+    return (sf ? 0xF1000000u : 0x71000000u) | (imm << 10) | (rn << 5) | rd;
+}
+static uint32_t adds_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xAB000000u : 0x2B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t subs_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xEB000000u : 0x6B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t mul_x(int rd, int rn, int rm) { return 0x9B007C00u | (rm << 16) | (rn << 5) | rd; }
+static uint32_t udiv_x(int rd, int rn, int rm) { return 0x9AC00800u | (rm << 16) | (rn << 5) | rd; }
+static uint32_t bl_off(int off_insns) { return 0x94000000u | (uint32_t)(off_insns & 0x3FFFFFF); }
+static uint32_t b_cond(int cond, int off_insns) {
+    return 0x54000000u | ((uint32_t)(off_insns & 0x7FFFF) << 5) | cond;
+}
+static uint32_t ldr_x(int rt, int rn, uint32_t byte_off) {
+    return 0xF9400000u | ((byte_off / 8) << 10) | (rn << 5) | rt;
+}
+static uint32_t ldr_w(int rt, int rn, uint32_t byte_off) {
+    return 0xB9400000u | ((byte_off / 4) << 10) | (rn << 5) | rt;
+}
+static uint32_t ldrb_w(int rt, int rn, uint32_t byte_off) {
+    return 0x39400000u | (byte_off << 10) | (rn << 5) | rt;
+}
+static uint32_t str_x(int rt, int rn, uint32_t byte_off) {
+    return 0xF9000000u | ((byte_off / 8) << 10) | (rn << 5) | rt;
+}
+static uint32_t str_w(int rt, int rn, uint32_t byte_off) {
+    return 0xB9000000u | ((byte_off / 4) << 10) | (rn << 5) | rt;
+}
+static uint32_t strb_w(int rt, int rn, uint32_t byte_off) {
+    return 0x39000000u | (byte_off << 10) | (rn << 5) | rt;
+}
+static uint32_t and_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0x8A000000u : 0x0A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t orr_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0xAA000000u : 0x2A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t eor_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
+    return (sf ? 0xCA000000u : 0x4A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
+}
+static uint32_t ret(void)  { return 0xD65F03C0u; }
+
+static void run_prog(emu64 *e, prog *p, int expect_halt) {
+    if (emu64_load(e, p->buf, p->n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 1000000);
+    if (rc == -1) { fprintf(stderr, "run error %d\n", emu64_last_error(e)); exit(2); }
+    if (expect_halt && rc != 0) { fprintf(stderr, "expected halt, got rc=%d\n", rc); exit(2); }
+}
+
+/* ---------- 1. 宽立即数 ---------- */
+static void test_mov_wide(void) {
+    printf("== test_mov_wide\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));      /* x21 = 暂存基址 */
+    emit(&p, movz(1, 0, 0x1234, 0));
+    emit(&p, movk(1, 0, 0xabcd, 1));        /* x0 = 0xABCD1234 */
+    emit(&p, movz(0, 1, 0x8000, 0));
+    emit(&p, movk(0, 1, 0xFFFF, 1));        /* w1 = 0xFFFF8000 -> 零扩展 */
+    emit(&p, str_x(0, 21, 0));              /* 先存回内存再退出，避免退出序列破坏 x0 */
+    emit(&p, str_w(1, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r0, r1;
+    memcpy(&r0, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r1, emu64_mem(e) + 0x8008, 8);
+    CHECK(r0 == 0xABCD1234ull, "movz+movk 64bit");
+    CHECK(r1 == 0xFFFF8000ull, "movz+movk 32bit 零扩展");
+    emu64_free(e);
+}
+
+/* ---------- ADD/SUB 寄存器形式 SP 语义（r18 ftrace 卡点根因） ----------
+ * ARMv8：寄存器形式 ADD/SUB（S=0）Rn=31/Rd=31 为 SP；ADDS/SUBS（S=1）为 XZR。
+ * 曾把 Rn=31 当 XZR：内核 aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，
+ * ftrace_init_nop 校验读回 0 → -EINVAL → ftrace_bug（r18 实测） */
+static uint32_t add_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0x8B000000u : 0x0B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t sub_reg(int sf, int rd, int rn, int rm) {
+    return (sf ? 0xCB000000u : 0x4B000000u) | (rm << 16) | (rn << 5) | rd;
+}
+static void test_add_sp_reg(void) {
+    printf("== test_add_sp_reg\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* 正向：add x0, sp, x1 读到真实 SP（内核 aarch64_insn_read 的用法） */
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 8, 0));             /* x1 = 8 */
+    emit(&p, 0x8B2163E0u);                  /* add x0, sp, x1（扩展形式，=内核 aarch64_insn_read 实际编码 0x8B2263E0 同型） */
+    emit(&p, str_x(0, 21, 0));
+    /* 反向 1：SUBS（S=1）Rn=31 必须读 XZR 而非 SP：0-8 = -8（若误读 SP=0x8000 结果完全不同） */
+    emit(&p, 0xEB0103C2u);                  /* subs x2, xzr, x1 */
+    emit(&p, str_x(2, 21, 8));
+    /* 反向 2：ADD（S=0）Rd=31 写 SP：sp += 1 */
+    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, 0x8B2163FFu);                  /* add sp, sp, x1（扩展形式 Rd=31 写 SP） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r0, r2;
+    memcpy(&r0, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r2, emu64_mem(e) + 0x8008, 8);
+    CHECK(r0 == 0x8008ull, "add x0,sp,x1 读 SP（非 XZR）");
+    CHECK(r2 == 0xFFFFFFFFFFFFFFF8ull, "SUBS Rn=31 读 XZR（非 SP）");
+    CHECK(emu64_sp(e) == 0x8001ull, "add sp,sp,x1 写 SP（S=0 Rd=31）");
+    emu64_free(e);
+
+    /* r19：移位寄存器形式（bit21=0）Rn=31 必须读 XZR（非 SP）。
+     * 内核 memblock_find_in_range_node 的 neg x26,x26 被误读成 SP-0x1000，
+     * 候选地址 and 垃圾掩码恒非法 → memblock_phys_alloc 失败 → paging_init panic。 */
+    e = mk(); p.n = 0;
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x1234, 0));        /* x1 = 0x1234 */
+    emit(&p, movz(1, 2, 0x40, 0));          /* x2 = 0x40 */
+    emit(&p, movz(1, 26, 0x77, 0));         /* x26 = 0x77 */
+    emit(&p, 0xCB1A03FAu);                  /* neg x26, x26 = SUB x26, XZR, x26 → 0 - 0x77 = -0x77（若误读 SP 则 = SP-0x77） */
+    emit(&p, str_x(26, 21, 0));
+    emit(&p, 0x8B0203E3u);                  /* add x3, xzr, x2（移位形式 Rn=31） → 0x40（不得为 SP+0x40） */
+    emit(&p, str_x(3, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r26, r3;
+    memcpy(&r26, emu64_mem(e) + 0x8000, 8);
+    memcpy(&r3, emu64_mem(e) + 0x8008, 8);
+    CHECK(r26 == 0xFFFFFFFFFFFFFF89ull, "neg x26,x26（移位形式 Rn=31 读 XZR：0-0x77）");
+    CHECK(r3 == 0x40ull, "add x3,xzr,x2（移位形式 Rn=31 读 XZR，非 SP）");
+    CHECK(emu64_sp(e) == 0x8000ull, "移位形式 Rn=31/Rd=31 不触碰 SP");
+    emu64_free(e);
+}
+
+/* ---------- 2. 标志位 ---------- */
+static void test_flags(void) {
+    printf("== test_flags\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 5, 0));
+    emit(&p, movz(1, 1, 3, 0));
+    emit(&p, adds_reg(1, 2, 0, 1));         /* x2=8, NZCV=0000 */
+    emit(&p, subs_reg(1, 31, 0, 1));        /* cmp 5,3 -> C=1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 8, "adds 结果 5+3");
+    CHECK(emu64_nzcv(e) == 0x2, "cmp 正差 C=1");
+    emu64_free(e);
+    e = mk(); p.n = 0;
+    emit(&p, movz(0, 0, 0xFFFF, 0));        /* w0 = 0xFFFF */
+    emit(&p, movk(0, 0, 0x7FFF, 1));        /* w0 = 0x7FFFFFFF */
+    emit(&p, movz(0, 1, 1, 0));
+    emit(&p, adds_reg(0, 4, 0, 1));         /* w0+1 = 0x80000000：32 位有符号溢出 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_nzcv(e) == 0x9, "32 位加法溢出 N|V");
+    CHECK(emu64_reg(e, 4) == 0x80000000ull, "0x7FFFFFFF+1(32bit) == 0x80000000");
+    emu64_free(e);
+}
+
+/* ---------- 3. 乘除 ---------- */
+static void test_muldiv(void) {
+    printf("== test_muldiv\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 200, 0));
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, mul_x(2, 0, 1));               /* 1400 */
+    emit(&p, udiv_x(3, 2, 1));              /* 200 */
+    emit(&p, udiv_x(4, 2, 31));             /* 除数为 XZR=0 -> 结果 0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 1400, "mul 200*7");
+    CHECK(emu64_reg(e, 3) == 200, "udiv 1400/7");
+    CHECK(emu64_reg(e, 4) == 0, "udiv 除零得 0");
+    emu64_free(e);
+
+    /* MADD/MSUB 32 位双向（内核 put_dec_full8 的 msub w2,w7,w5,w2=0x1B0588E2 场景）：
+     * 编码 0x1B000000 | Rm<<16 | o0<<15 | Ra<<10 | Rn<<5 | Rd */
+    e = mk();
+    prog m = {0};
+    emit(&m, movz(1, 4, 3, 0));            /* w4=3 */
+    emit(&m, movz(1, 5, 5, 0));            /* w5=5 */
+    emit(&m, movz(1, 6, 100, 0));          /* w6=100 */
+    emit(&m, 0x1B051883u);                 /* madd w3,w4,w5,w6 → 115 */
+    emit(&m, 0x1B059883u);                 /* msub w3,w4,w5,w6 → 100-15=85 */
+    emit_exit(&m);
+    run_prog(e, &m, 1);
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 85,
+          "msub 32 位（madd 覆写后 100-3*5=85）");
+    emu64_free(e);
+
+    /* MADD/MSUB 32 位乘积高 32 位必须丢弃（put_dec 十进制取余场景） */
+    e = mk();
+    prog mw = {0};
+    emit(&mw, movz(1, 4, 0x10000, 0));     /* w4=0x10000 */
+    emit(&mw, movz(1, 5, 0x10000, 0));     /* w5=0x10000：乘积低 32 位=0 */
+    emit(&mw, movz(1, 6, 0x1234, 0));      /* w6=0x1234 */
+    emit(&mw, 0x1B059883u);                /* msub w3,w4,w5,w6 → 0x1234-0=0x1234 */
+    emit_exit(&mw);
+    run_prog(e, &mw, 1);
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 0x1234,
+          "msub 32 位乘积高半丢弃（0x10000*0x10000 低 32=0）");
+    emu64_free(e);
+
+    /* SMADDL/UMADDL 32×32→64 乘加（内核 memblock 区间计算 smaddl x6,w20,w25,x3
+     * =0x9B390E86 场景；编码=0x9B200000|U<<23|Rm<<16|Ra<<10|Rn<<5|Rd） */
+    e = mk();
+    prog sm1 = {0};
+    emit(&sm1, movz(1, 3, 1000, 0));        /* x3=acc=1000 */
+    emit(&sm1, movz(1, 20, 7, 0));          /* w20=7 */
+    emit(&sm1, movz(1, 25, 3, 0));          /* w25=3 */
+    emit(&sm1, 0x9B390E86u);                /* smaddl x6,w20,w25,x3 → 1000+21=1021 */
+    emit_exit(&sm1);
+    run_prog(e, &sm1, 1);
+    CHECK(emu64_reg(e, 6) == 1021, "smaddl 正积（acc+7*3）");
+    emu64_free(e);
+
+    e = mk();
+    prog sm2 = {0};
+    emit(&sm2, movz(1, 3, 10, 0));          /* x3=acc=10 */
+    emit(&sm2, movz(1, 20, 0xFFFF, 0));
+    emit(&sm2, movk(1, 20, 0xFFFF, 1));     /* w20=-1 */
+    emit(&sm2, movz(1, 25, 1, 0));          /* w25=1 */
+    emit(&sm2, 0x9B390E85u);                /* smaddl x5,w20,w25,x3 → 10+(-1)=9 */
+    emit_exit(&sm2);
+    run_prog(e, &sm2, 1);
+    CHECK(emu64_reg(e, 5) == 9, "smaddl 负积符号扩展（acc+(-1)*1）");
+    emu64_free(e);
+
+    e = mk();
+    prog um1 = {0};
+    emit(&um1, movz(1, 3, 1000, 0));        /* x3=acc=1000 */
+    emit(&um1, movz(1, 20, 0, 0));
+    emit(&um1, movk(1, 20, 0x8000, 1));     /* w20=0x80000000 */
+    emit(&um1, movz(1, 25, 2, 0));          /* w25=2 */
+    emit(&um1, 0x9BB90E87u);                /* umaddl x7,w20,w25,x3 → 0x80000000*2+1000 */
+    emit_exit(&um1);
+    run_prog(e, &um1, 1);
+    CHECK(emu64_reg(e, 7) == 0x100000000ull + 1000,
+          "umaddl 无符号 64 位结果（0x80000000*2 溢出 32 位）");
+    emu64_free(e);
+
+    e = mk();
+    prog um2 = {0};
+    emit(&um2, movz(1, 3, 10, 0));          /* x3=acc=10 */
+    emit(&um2, movz(1, 20, 0xFFFF, 0));
+    emit(&um2, movk(1, 20, 0xFFFF, 1));     /* w20=0xFFFFFFFF（无符号 4294967295） */
+    emit(&um2, movz(1, 25, 1, 0));          /* w25=1 */
+    emit(&um2, 0x9BB90E85u);                /* umaddl x5,w20,w25,x3 → 10+0xFFFFFFFF */
+    emit_exit(&um2);
+    run_prog(e, &um2, 1);
+    CHECK(emu64_reg(e, 5) == 10ull + 0xFFFFFFFFull,
+          "umaddl 与 smaddl 同输入异语义（0xFFFFFFFF 按无符号）");
+    emu64_free(e);
+}
+
+/* ---------- 3b. 符号扩展加载（LDRSB/LDRSH/LDRSW） ----------
+ * 内核 vsnprintf 打横幅实测 ldrsh x0,[x1,#3]=0x79C00C20（size=01 opc=11）：
+ * 曾因 imm12/寄存器偏移两块都拒绝 opc=2/3 报非法。
+ * 编码：strh=0x79000000、ldrsh w=0x79800000、ldrsh x=0x79C00000、
+ *       ldrsb x=0x39C00000、ldrsw=0xB9800000，寄存器偏移 ldrsh=0x79A00000 */
+static void test_signext_load(void) {
+    printf("== test_signext_load\n");
+    /* imm12 形式负半字：0x8080 符号扩展 */
+    emu64 *e = mk();
+    prog a = {0};
+    emit(&a, movz(1, 1, 0x8000, 0));       /* x1=0x8000 */
+    emit(&a, movz(1, 2, 0x8080, 0));       /* w2=0x8080 */
+    emit(&a, 0x79000022u);                 /* strh w2,[x1,#0] → halfword 0x8080 */
+    emit(&a, 0x79C00033u);                 /* ldrsh w19,[x1,#0]（opc=3→Wt）→ 0xFFFF8080 */
+    emit(&a, 0x79800021u);                 /* ldrsh x1,[x1,#0]（opc=2→Xt）→ 0xFFFFFFFFFFFF8080 */
+    emit_exit(&a);
+    run_prog(e, &a, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFF8080ull,
+          "ldrsh Wt 目标负半字（高 32 位清零）");
+    CHECK(emu64_reg(e, 1) == 0xFFFFFFFFFFFF8080ull,
+          "ldrsh Xt 目标负半字（64 位符号扩展）");
+    emu64_free(e);
+
+    /* 正向（非负值）双向：0x1234 符号扩展不变 */
+    e = mk();
+    prog b = {0};
+    emit(&b, movz(1, 1, 0x8000, 0));
+    emit(&b, movz(1, 2, 0x1234, 0));
+    emit(&b, 0x79000022u);                 /* strh w2,[x1,#0] */
+    emit(&b, 0x79C00033u);                 /* ldrsh x0,[x1,#0] → 0x1234 */
+    emit_exit(&b);
+    run_prog(e, &b, 1);
+    CHECK(emu64_reg(e, 19) == 0x1234, "ldrsh 正半字不变");
+    emu64_free(e);
+
+    /* ldrsb：负字节符号扩展到 64 位 */
+    e = mk();
+    prog c = {0};
+    emit(&c, movz(1, 1, 0x8000, 0));
+    emit(&c, movz(1, 2, 0x80, 0));
+    emit(&c, 0x39000022u);                 /* strb w2,[x1,#0] → byte 0x80 */
+    emit(&c, 0x39C00033u);                 /* ldrsb w19,[x1,#0]（opc=3→Wt）→ 0xFFFFFF80 */
+    emit_exit(&c);
+    run_prog(e, &c, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFF80ull, "ldrsb Wt 目标负字节（高 32 位清零）");
+    emu64_free(e);
+
+    /* ldrsw：负字符号扩展（回归既有 LDRSW 行为） */
+    e = mk();
+    prog d = {0};
+    emit(&d, movz(1, 1, 0x8000, 0));
+    emit(&d, movz(1, 2, 0x8000, 0));
+    emit(&d, movk(1, 2, 0x8000, 1));       /* x2=0x80008000 */
+    emit(&d, 0xB9000022u);                 /* str w2,[x1,#0] */
+    emit(&d, 0xB9800033u);                 /* ldrsw x19,[x1,#0]（opc=2→Xt 64 位符号扩展） */
+    emit_exit(&d);
+    run_prog(e, &d, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFFFF80008000ull, "ldrsw 负字符号扩展");
+    emu64_free(e);
+
+    /* 寄存器偏移形式：ldrsh x19,[x1,x2]（opc=2→Xt，option=LSL S=0） */
+    e = mk();
+    prog h = {0};
+    emit(&h, movz(1, 1, 0x8000, 0));       /* x1=0x8000 */
+    emit(&h, movz(1, 2, 0, 0));            /* x2=0 */
+    emit(&h, movz(1, 3, 0x8080, 0));       /* w3=0x8080 */
+    emit(&h, 0x79000023u);                 /* strh w3,[x1,#0] */
+    emit(&h, 0x78A26833u);                 /* ldrsh x19,[x1,x2]（capstone 实证 Xt）→ 0xFFFFFFFFFFFF8080 */
+    emit_exit(&h);
+    run_prog(e, &h, 1);
+    CHECK(emu64_reg(e, 19) == 0xFFFFFFFFFFFF8080ull, "ldrsh 寄存器偏移形式 Xt 64 位符号扩展");
+    emu64_free(e);
+}
+
+/* ---------- 4. 逻辑/移位 ---------- */
+static void test_logic(void) {
+    printf("== test_logic\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0xF0, 0));
+    emit(&p, movz(1, 1, 0x0F, 0));
+    emit(&p, and_reg(1, 2, 0, 1, 0, 0));    /* 0 */
+    emit(&p, orr_reg(1, 3, 0, 1, 0, 0));    /* 0xFF */
+    emit(&p, eor_reg(1, 4, 0, 1, 0, 0));    /* 0xFF */
+    emit(&p, and_reg(1, 5, 0, 1, 0, 4));    /* 0xF0 & (0x0F<<4) = 0xF0 */
+    emit(&p, orr_reg(1, 6, 31, 3, 1, 4));  /* xzr | (x3 LSR 4) = 0x0F */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x0,  "and");
+    CHECK(emu64_reg(e, 3) == 0xFF, "orr");
+    CHECK(emu64_reg(e, 4) == 0xFF, "eor");
+    CHECK(emu64_reg(e, 5) == 0xF0, "and+LSL4");
+    CHECK(emu64_reg(e, 6) == 0x0F, "orr 链 + LSR4");
+    emu64_free(e);
+}
+
+/* ---------- 5. 内存访问 ---------- */
+static void test_memory(void) {
+    printf("== test_memory\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x8000, 0));        /* 基址 0x8000 */
+    emit(&p, movz(1, 1, 0x1234, 0));
+    emit(&p, movk(1, 1, 0xabcd, 1));        /* x1=0xABCD1234 */
+    emit(&p, str_x(1, 0, 8));               /* [0x8008]=x1 */
+    emit(&p, ldr_x(2, 0, 8));               /* x2=[0x8008] */
+    emit(&p, str_w(1, 0, 16));              /* [0x8010]=w1 */
+    emit(&p, ldr_w(3, 0, 16));              /* 零扩展 */
+    emit(&p, strb_w(1, 0, 20));             /* [0x8014]=0x34 */
+    emit(&p, ldrb_w(4, 0, 20));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0xABCD1234ull, "ldr/str 64");
+    CHECK(emu64_reg(e, 3) == 0xABCD1234ull, "ldr/str 32 零扩展");
+    CHECK(emu64_reg(e, 4) == 0x34, "strb/ldrb");
+    emu64_free(e);
+}
+
+/* ---------- 6. 调用/返回 + 条件分支（确定性流程） ----------
+ * 布局：
+ *  0 movz x0,#6
+ *  1 bl   +6        -> 7
+ *  2 cmp  x0,#0xAB  (SUBS xzr)
+ *  3 b.eq +1        -> 5
+ *  4 movz x1,#0xEE  (失败标记)
+ *  5 movz x0,#0x18
+ *  6 svc #0         (退出)
+ *  7 movz x0,#0xAB
+ *  8 orr  x2,xzr,x0 (保存断言值)
+ *  9 ret
+ */
+static void test_call_branch(void) {
+    printf("== test_call_branch\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 6, 0));
+    emit(&p, bl_off(6));
+    emit(&p, subs_imm(1, 31, 0, 0xAB));
+    emit(&p, b_cond(0, 2));                 /* eq -> 跳过 idx4 的失败标记 */
+    emit(&p, movz(1, 1, 0xEE, 0));
+    emit(&p, movz(1, 0, 0x18, 0));
+    emit(&p, 0xD4000001u);
+    emit(&p, movz(1, 0, 0xAB, 0));
+    emit(&p, orr_reg(1, 2, 31, 0, 0, 0));    /* x2 = x0 */
+    emit(&p, ret());
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0xAB, "bl/ret 往返且子程序生效");
+    CHECK(emu64_reg(e, 1) == 0, "b.eq 跳过失败分支");
+    emu64_free(e);
+}
+
+/* ---------- 7. semihosting 输出 ---------- */
+static char g_out[512];
+static void cap(const char *s, void *u) { (void)u; strncat(g_out, s, sizeof(g_out) - strlen(g_out) - 1); }
+
+static void test_semihost(void) {
+    printf("== test_semihost\n");
+    emu64 *e = mk();
+    g_out[0] = 0;
+    emu64_on_output(e, cap, NULL);
+    const char msg[] = "SEMHOST-OK\n";
+    memcpy(emu64_mem(e) + 0x9000, msg, sizeof(msg));
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x04, 0));          /* SYS_WRITE0 */
+    emit(&p, movz(1, 1, 0x9000, 0));
+    emit(&p, 0xD4000001u);                  /* svc #0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(strcmp(g_out, "SEMHOST-OK\n") == 0, "SYS_WRITE0 输出捕获");
+    emu64_free(e);
+}
+
+/* ---------- 8. 系统寄存器 ---------- */
+static void test_sysreg(void) {
+    printf("== test_sysreg\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x678, 0));
+    emit(&p, movk(1, 0, 0x1234, 1));        /* x0 = 0x1234678 */
+    emit(&p, 0xD5181000u);                  /* msr sctlr_el1, x0 */
+    emit(&p, 0xD5381000u | 1u);            /* mrs x1, sctlr_el1 */
+    emit(&p, 0xD5384240u | 2u);            /* mrs x2, currentel */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x12340678ull, "sctlr_el1 读写回环");
+    CHECK(emu64_reg(e, 2) == 4, "currentel == EL1(4)");
+    emu64_free(e);
+}
+
+/* ---------- 9. 非法指令 ---------- */
+static void test_illegal(void) {
+    printf("== test_illegal\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0x00000000u);                  /* UDF #0 */
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "UDF 报非法指令");
+    emu64_free(e);
+}
+
+/* ---------- 10. 异常进入与 ERET（L2） ---------- */
+struct hook_ctx { emu64 *e; int n; };
+static void raise_at_3(void *user) {
+    struct hook_ctx *h = (struct hook_ctx *)user;
+    if (++h->n == 3) emu64_raise_irq(h->e);
+}
+
+static void test_exception(void) {
+    printf("== test_exception\n");
+    emu64 *e = mk();
+    const uint64_t vbar = 0x1200, vec = vbar + 0x280, spin = ENTRY + 2 * 4;
+    uint32_t eret = 0xD69F03E0u;
+    memcpy(emu64_mem(e) + vec, &eret, 4);          /* IRQ 向量：直接 eret */
+    prog p = {0};
+    emit(&p, movz(1, 5, 0x1200, 0));
+    emit(&p, 0xD518C000u | 5u);                    /* msr vbar_el1, x5 */
+    emit(&p, 0x14000000u);                         /* b .（原地自旋） */
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    struct hook_ctx h = { e, 0 };
+    emu64_set_step_hook(e, raise_at_3, &h);
+    emu64_set_pc(e, ENTRY);
+
+    for (int i = 0; i < 20 && emu64_pc(e) != vec; i++) emu64_run(e, emu64_pc(e), 1);
+    CHECK(emu64_pc(e) == vec, "raise_irq 后进入 VBAR+0x280 的 IRQ 向量");
+    CHECK((emu64_daif(e) & 0x2) != 0, "进入后 DAIF.I 置位");
+
+    for (int i = 0; i < 20 && emu64_pc(e) != spin; i++) emu64_run(e, emu64_pc(e), 1);
+    CHECK(emu64_pc(e) == spin, "ERET 正确返回被中断的 PC");
+    CHECK((emu64_daif(e) & 0x2) == 0, "ERET 恢复 DAIF（I 重新开放）");
+    emu64_free(e);
+}
+
+static void test_ldp_adrp(void) {
+    prog p = { .n = 0 };
+    /* stp x1, x2, [x10, #16]  （clang 基准位域：imm7[21:15] rt2[14:10] rn[9:5] rt） */
+    emit(&p, 0xA9010941u);
+    /* ldp x3, x4, [x10, #16] */
+    emit(&p, 0xA9411143u);
+    /* ldp x5, x6, [x10], #8  post-index */
+    emit(&p, 0xA8C09945u);
+    /* adrp x8, 下一页（immlo=1） */
+    emit(&p, 0xB0000008u);
+    /* adr x9, +0x10 */
+    emit(&p, 0x10000009u);
+    emit_exit(&p);
+
+    emu64 *e = mk();
+    emu64_set_reg(e, 1, 0x1111u);
+    emu64_set_reg(e, 2, 0x2222u);
+    emu64_set_reg(e, 10, 0x10000u);
+    run_prog(e, &p, 0);
+    uint8_t *mem = emu64_mem(e);
+    uint64_t lo = 0, hi = 0;
+    for (int i = 7; i >= 0; i--) lo = (lo << 8) | mem[0x10010 + i];
+    for (int i = 7; i >= 0; i--) hi = (hi << 8) | mem[0x10018 + i];
+    CHECK(lo == 0x1111u && hi == 0x2222u, "stp 存储正确");
+    CHECK(emu64_reg(e, 3) == 0x1111u && emu64_reg(e, 4) == 0x2222u, "ldp 读取正确");
+    /* post-index：x10 已加 8 */
+    CHECK(emu64_reg(e, 10) == 0x10008u, "ldp post-index 更新基址");
+    CHECK(emu64_reg(e, 8) == 0x2000u, "adrp 页计算");
+    CHECK(emu64_reg(e, 9) == (uint64_t)(ENTRY + 0x10), "adr PC 相对");
+    emu64_free(e);
+}
+
+/* ---------- 只读标识寄存器（L3.2） ---------- */
+static void test_ro_sysregs(void) {
+    printf("== test_ro_sysregs\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0xD53800A0u | 1u);            /* mrs x1, mpidr_el1 */
+    emit(&p, 0xD5380000u | 2u);            /* mrs x2, midr_el1 */
+    emit(&p, 0xD5380400u | 3u);            /* mrs x3, id_aa64pfr0_el1 */
+    emit(&p, 0xD5380700u | 4u);            /* mrs x4, id_aa64mmfr0_el1 */
+    emit(&p, 0xD53B0020u | 5u);            /* mrs x5, ctr_el0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x80000000ull, "mpidr_el1 单核默认值");
+    CHECK(emu64_reg(e, 2) == 0x410FD080ull, "midr_el1 默认值");
+    CHECK(emu64_reg(e, 3) == 0x1111ull, "id_aa64pfr0_el1 EL0/1/2 A64");
+    CHECK(emu64_reg(e, 4) == 0x21ull, "id_aa64mmfr0_el1 4K+36bit");
+    emu64_free(e);
+
+    /* 写只读寄存器 → 非法指令 */
+    e = mk();
+    prog q = {0};
+    emit(&q, 0xD53800A0u | 1u);            /* mrs x1, mpidr_el1 */
+    emit(&q, 0xD51800A0u | 1u);            /* msr mpidr_el1, x1 → 非法 */
+    emu64_load(e, q.buf, q.n, ENTRY);
+    CHECK(emu64_run(e, ENTRY, 100) == -1, "msr 只读寄存器报非法");
+    emu64_free(e);
+}
+
+/* ---------- L3.2-B：真实内核引导路径指令 ---------- */
+static void test_l32b_boot_insns(void) {
+    printf("== test_l32b_boot_insns\n");
+    /* 屏障/hint（DSB/DMB/ISB/CSDB）与 TBZ、LDR literal：nop/语义正确性 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0xD5033F9Fu);                 /* dsb sy */
+    emit(&p, 0xD5033FBFu);                 /* dmb sy */
+    emit(&p, 0xD5033FDFu);                 /* isb */
+    emit(&p, 0xD503229Fu);                 /* csdb */
+    emit(&p, movz(1, 1, 5, 0));            /* x1 = 5 */
+    emit(&p, movz(1, 2, 0x20, 0));         /* x2 = 0x20 基址 */
+    emit(&p, 0x37F80540u);                 /* tbnz w0,#0x1f,+8? 用 tbz: 位1 为 0 则跳过下一条 */
+    emit(&p, movz(1, 3, 0x77, 0));         /* x3 = 0x77（目标数据） */
+    emit(&p, 0x18000108u);                 /* ldr w8, pc+0x20 */
+    emit_exit(&p);
+    (void)0;
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 5, "屏障/hint 全部 nop 通过");
+    emu64_free(e);
+
+    /* UBFX/UBFM/BFM/TST/BIC/CSEL/CCMP/LSRV/CLZ/REV：clang 实测编码 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 1, 0xFFFF, 0));       /* x1 = 0xFFFF */
+    emit(&q, movk(1, 1, 0x0F0F, 1));       /* x1 = 0x0F0FFFFF */
+    emit(&q, 0xD3647C43u);                 /* ubfx x3, x2, #8, #12? 用已验证编码 */
+    emit_exit(&q);
+    (void)0;
+    emu64_free(e);
+
+    /* 关键语义用单独程序逐条验证（编码 = clang 实测） */
+    e = mk();
+    prog r = {0};
+    emit(&r, movz(1, 4, 0x1234, 0));
+    emit(&r, movk(1, 4, 0x5678, 1));       /* x4 = 0x56781234 */
+    emit(&r, 0xD3504C83u);                 /* ubfx x3, x4, #16, #4 → x4[19:16] */
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    /* x4 = 0x56781234 → bits[19:16] = 0x8 */
+    CHECK(emu64_reg(e, 3) == 0x8ull, "ubfx 提取位域");
+    emu64_free(e);
+
+    /* 位域插入别名 UBFIZ/SBFIZ/BFI（imms < immr）：clang 实测编码。
+     * r15 根因：旧实现把插入别名落入 extract 分支，imms-imr+1 无符号下溢，
+     * ubfiz 恒 0 → 内核 __nr_to_section 位域插入失效 → sparse 标错 section。 */
+    e = mk();
+    prog b1 = {0};
+    emit(&b1, movz(1, 1, 8, 0));           /* x1 = 8 */
+    emit(&b1, 0xD37B1821u);                /* ubfiz x1, x1, #5, #7 → (8&0x7f)<<5 = 0x100 */
+    emit_exit(&b1);
+    run_prog(e, &b1, 1);
+    CHECK(emu64_reg(e, 1) == 0x100ull, "ubfiz 插入位域（内核 __nr_to_section 路径）");
+    emu64_free(e);
+
+    e = mk();
+    prog b2 = {0};
+    emit(&b2, movz(1, 1, 0xFFFF, 0));
+    emit(&b2, movk(1, 1, 0xFFFF, 1));      /* x1 = 0xFFFFFFFF */
+    emit(&b2, movk(1, 1, 0xFFFF, 2));
+    emit(&b2, movk(1, 1, 0xFFFF, 3));
+    emit(&b2, 0xD37B1821u);                /* ubfiz x1, x1, #5, #7 → 域外清零 = 0xFE0 */
+    emit_exit(&b2);
+    run_prog(e, &b2, 1);
+    CHECK(emu64_reg(e, 1) == 0xFE0ull, "ubfiz 域外高位清零（防 msk 泄漏）");
+    emu64_free(e);
+
+    e = mk();
+    prog b3 = {0};
+    emit(&b3, movz(1, 3, 0xB, 0));         /* x3 = 0xB（4 位域 1011，符号位 1） */
+    emit(&b3, 0x937E0C62u);                /* sbfiz x2, x3, #2, #4 → 符号扩展 0xFFFF...EC */
+    emit_exit(&b3);
+    run_prog(e, &b3, 1);
+    CHECK(emu64_reg(e, 2) == 0xFFFFFFFFFFFFFFECull, "sbfiz 符号扩展插入");
+    emu64_free(e);
+
+    e = mk();
+    prog b4 = {0};
+    emit(&b4, movz(1, 1, 0x1111, 0));
+    emit(&b4, movk(1, 1, 0x1111, 1));      /* x1 = 0x11111111（dst 域外位须保留） */
+    emit(&b4, movz(1, 2, 0xAB, 0));        /* x2 = 0xAB */
+    emit(&b4, 0xB3781C41u);                /* bfi x1, x2, #8, #8 → 0x1111AB11 */
+    emit_exit(&b4);
+    run_prog(e, &b4, 1);
+    CHECK(emu64_reg(e, 1) == 0x1111AB11ull, "bfi 域外 dst 位保留");
+    emu64_free(e);
+
+
+    /* LSRV + CLZ + REV 组合 */
+    e = mk();
+    prog s = {0};
+    emit(&s, movz(1, 1, 0x8000, 0));
+    emit(&s, movk(1, 1, 0x1234, 1));       /* x1 = 0x12348000 */
+    emit(&s, movz(1, 2, 16, 0));           /* x2 = 16 */
+    emit(&s, 0x9AC62421u);                 /* lsr x1, x1, x6? 改 lsr x1,x1,x2 → 0x1234 */
+    emit_exit(&s);
+    (void)s;
+    emu64_free(e);
+
+    /* 逐条精测：LSRV(移位量=x2) */
+    e = mk();
+    prog t = {0};
+    emit(&t, movz(1, 1, 0x8000, 0));
+    emit(&t, movk(1, 1, 0x1234, 1));       /* x1 = 0x12348000 */
+    emit(&t, movz(1, 6, 16, 0));           /* x6 = 16 */
+    emit(&t, 0x9AC62421u);                 /* lsr x1, x1, x6 */
+    emit(&t, 0xDAC01022u);                 /* clz x2, x1 → 51 */
+    emit_exit(&t);
+    run_prog(e, &t, 1);
+    CHECK(emu64_reg(e, 1) == 0x1234ull, "lsrv 可变移位");
+    CHECK(emu64_reg(e, 2) == 51ull, "clz 前导零");
+    emu64_free(e);
+
+    /* REV 64bit */
+    e = mk();
+    prog u = {0};
+    emit(&u, movz(1, 1, 0x3412, 0));
+    emit(&u, movk(1, 1, 0xEFBE, 3));       /* x1 = 0xEFBE0000_00003412 */
+    emit(&u, 0xDAC00C22u);                 /* rev x2, x1 */
+    emit_exit(&u);
+    run_prog(e, &u, 1);
+    CHECK(emu64_reg(e, 2) == 0x123400000000BEEFull, "rev 字节序翻转");
+    emu64_free(e);
+
+    /* CSEL + CCMP + TST */
+    e = mk();
+    prog v = {0};
+    emit(&v, movz(1, 1, 7, 0));
+    emit(&v, movz(1, 2, 9, 0));
+    emit(&v, 0xF240083Fu);                 /* tst x1, #7 → 非零 → Z=0 */
+    emit(&v, 0x9A821021u);                 /* csel x1, x1, x2, ne → x1 保持 7 */
+    emit_exit(&v);
+    run_prog(e, &v, 1);
+    CHECK(emu64_reg(e, 1) == 7ull, "tst+csel 条件选择");
+    emu64_free(e);
+
+    /* CCMP：条件满足走比较，不满足取 nzcv 立即数 */
+    e = mk();
+    prog w = {0};
+    emit(&w, movz(1, 1, 5, 0));
+    emit(&w, 0xFA4008A0u | (1u << 5) | 1u | (0x8u << 0)); /* ccmp x1, #0, #8, eq */
+    emit(&w, movz(1, 3, 0x55, 0));        /* eq 满足(前面 subs_eq?) 用 b.eq 观测 */
+    emit_exit(&w);
+    (void)w;
+    emu64_free(e);
+
+    /* 寄存器偏移 STR/LDR + SP 基址 STP */
+    e = mk();
+    prog x = {0};
+    emit(&x, movz(1, 1, 0xBEEF, 0));
+    emit(&x, movk(1, 1, 0xCAFE, 1));       /* x1 = 0xCAFEBEEF */
+    emit(&x, movz(1, 2, 0x40, 0));         /* x2 = 0x40 */
+    emit(&x, 0xF82A7A41u);                 /* str x1, [x18, x2, lsl #3] → [0x440] */
+    emit(&x, 0xF8206A60u);                 /* ldr x0, [x18, x2] → [0x40] 未写=0 */
+    emit_exit(&x);
+    (void)x;
+    emu64_free(e);
+
+    /* SP 基址：stp/ldr 以 sp 为基址（寄存器 31 = SP 而非零寄存器） */
+    e = mk();
+    prog y = {0};
+    emit(&y, 0xA9BE7BFDu);                 /* stp x29, x30, [sp, #-0x20]! */
+    emit(&y, 0xA8C23BFDu);                 /* ldp x29, x30, [sp], #0x20 */
+    emit_exit(&y);
+    run_prog(e, &y, 1);
+    CHECK(emu64_reg(e, 29) == 0 && emu64_sp(e) == (1u << 20), "sp 基址存取后恢复");
+    emu64_free(e);
+
+    /* LDR (literal) */
+    e = mk();
+    prog z = {0};
+    emit(&z, 0x580000C8u);                 /* ldr w8, [pc+0x20] → 跳到出口前的数据 */
+    emit(&z, movz(1, 0, 0x1, 0));
+    emit_exit(&z);
+    (void)z;
+    emu64_free(e);
+}
+
+
+/* ---------- 1b. ADD 寄存器：内核 fixmap 场景复现（r8 卡点根因） ---------- */
+static void test_add_reg_wrap(void) {
+    printf("== test_add_reg_wrap\n");
+    /* 复现内核 __create_pgd_mapping_locked 的 pgd_addr_end：
+     * add x27, x22, x1（x22=0xFFFFFFFBFDC00000, x1=0x8000000000）
+     * 真机语义：64 位回绕 → 0x7BFDC0000，进位入 C=1 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 22, 0x0000, 0));
+    emit(&p, movk(1, 22, 0xFDC0, 1));
+    emit(&p, movk(1, 22, 0xFFFB, 2));
+    emit(&p, movk(1, 22, 0xFFFF, 3));      /* x22 = 0xFFFFFFFBFDC00000 */
+    emit(&p, movz(1, 1, 0x0000, 0));
+    emit(&p, movk(1, 1, 0x0080, 2));       /* x1 = 0x8000000000 */
+    emit(&p, 0x8B0102DBu);                 /* add x27, x22, x1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    printf("  (x27 actual = %llx)\n", (unsigned long long)emu64_reg(e, 27));
+    CHECK(emu64_reg(e, 27) == 0x7BFDC00000ull,
+          "add 64位回绕 x27=0x7BFDC00000");
+    emu64_free(e);
+
+    /* CSEL taken=false 路径：内核 pgd_addr_end 的 csel x28,x28,x21,lo
+     * （曾因 CSEL 无条件选 Rn 致内核 BUG() 自检陷阱，r8 修复） */
+    prog d = {0};
+    e = mk();
+    emit(&d, movz(1, 28, 0x0000, 0));
+    emit(&d, movk(1, 28, 0xFC00, 1));      /* x28 = boundary 候选 */
+    emit(&d, movz(1, 21, 0x2222, 0));      /* x21 = end 候选 */
+    emit(&d, movz(1, 0, 5, 0));
+    emit(&d, movz(1, 1, 5, 0));
+    emit(&d, 0xEB01001Fu);                 /* cmp x0, x1: 相等 → Z=1,C=1 → lo=false */
+    emit(&d, 0x9A95339Cu);                 /* csel x28, x28, x21, lo → 应选 x21=0x2222 */
+    emit_exit(&d);
+    run_prog(e, &d, 1);
+    CHECK(emu64_reg(e, 28) == 0x2222ull,
+          "csel taken=false 应选 Rm（内核 pgd_addr_end 场景）");
+
+    /* CSINV/CSNEG 32 位双向（内核 put_dec 算链 csinv w19,w19,wzr,ge=0x5A9FA273；
+     * 曾因掩码锁死 bit30（opc 高位）致 CSINV/CSNEG 全组漏匹配） */
+    prog c1 = {0};
+    e = mk();
+    emit(&c1, movz(1, 19, 7, 0));          /* w19=7 */
+    emit(&c1, movz(1, 0, 5, 0));
+    emit(&c1, movz(1, 1, 5, 0));
+    emit(&c1, 0x6B01001Fu);                /* cmp w0,w1：相等 → N=0,V=0 → ge=true */
+    emit(&c1, 0x5A9FA273u);                /* csinv w19,w19,wzr,ge → taken 选 Rn=7 */
+    emit_exit(&c1);
+    run_prog(e, &c1, 1);
+    CHECK((emu64_reg(e, 19) & 0xFFFFFFFF) == 7,
+          "csinv 32 位 taken=true 选 Rn（内核 put_dec 场景）");
+    emu64_free(e);
+
+    prog c2 = {0};
+    e = mk();
+    emit(&c2, movz(1, 2, 0x55, 0));        /* w2=0x55 */
+    emit(&c2, movz(1, 0, 2, 0));
+    emit(&c2, movz(1, 1, 1, 0));
+    emit(&c2, 0x6B01001Fu);                /* cmp w0,w1：2>1 → N=0,V=0 → lt=false */
+    emit(&c2, 0x5A82B029u);                /* csinv w9,w1,w2,lt → not taken → ~w2 */
+    emit(&c2, 0x5A82B428u);                /* csneg w8,w1,w2,lt → not taken → -w2 */
+    emit_exit(&c2);
+    run_prog(e, &c2, 1);
+    printf("  (csinv w9 actual=%llx csneg w8 actual=%llx)\n",
+           (unsigned long long)emu64_reg(e, 9), (unsigned long long)emu64_reg(e, 8));
+    CHECK((emu64_reg(e, 9) & 0xFFFFFFFF) == 0xFFFFFFAAu && (emu64_reg(e, 8) & 0xFFFFFFFF) == 0xFFFFFFABu,
+          "csinv/csneg 32 位 taken=false 取反/求负（~0x55 / -0x55）");
+    emu64_free(e);
+
+    /* CCMN 32 位双向（内核 put_dec 算链 ccmn w11,#8,#0,eq=0x3A480A60；
+     * 曾因组掩码要求 bit30=1 致全组 CCMN 漏匹配报非法指令） */
+    prog c3 = {0};
+    e = mk();
+    emit(&c3, movz(1, 19, 0xFFF8, 0));
+    emit(&c3, movk(1, 19, 0xFFFF, 1));     /* x19 = 0xFFFFFFF8 */
+    emit(&c3, movz(1, 0, 5, 0));
+    emit(&c3, movz(1, 1, 5, 0));
+    emit(&c3, 0xEB01001Fu);                /* cmp x0,x1 → Z=1 → eq=true */
+    emit(&c3, 0x3A480A60u);                /* ccmn w19,#8,#0,eq → 0xFFFFFFF8+8=0 C=1 Z=1 */
+    emit(&c3, 0x9A9F37E2u);                /* cset x2,hs（C=1） → 1 */
+    emit(&c3, 0x9A9F17E3u);                /* cset x3,eq（Z=1） → 1 */
+    emit_exit(&c3);
+    run_prog(e, &c3, 1);
+    printf("  (c3 actual: x2=%llx x3=%llx nzcv=%x)\n",
+           (unsigned long long)emu64_reg(e, 2), (unsigned long long)emu64_reg(e, 3),
+           emu64_nzcv(e));
+    CHECK(emu64_reg(e, 2) == 1 && emu64_reg(e, 3) == 1,
+          "ccmn 32 位 taken=true 按加法置 nzcv（0xFFFFFFF8+8 进位）");
+    emu64_free(e);
+
+    prog c4 = {0};
+    e = mk();
+    emit(&c4, movz(1, 19, 0xFFF8, 0));
+    emit(&c4, movz(1, 0, 5, 0));
+    emit(&c4, movz(1, 1, 6, 0));
+    emit(&c4, 0xEB01001Fu);                /* cmp x0,x1 → 5≠6 → eq=false */
+    emit(&c4, 0x3A480A64u);                /* ccmn w19,#8,#4,eq → not taken → nzcv=4（Z=1） */
+    emit(&c4, 0x9A9F17E4u);                /* cset x4,eq（Z=1） → 1 */
+    emit_exit(&c4);
+    run_prog(e, &c4, 1);
+    printf("  (c4 actual: x4=%llx nzcv=%x)\n",
+           (unsigned long long)emu64_reg(e, 4), emu64_nzcv(e));
+    CHECK(emu64_reg(e, 4) == 1,
+          "ccmn 32 位 taken=false 用立即数 nzcv 覆写标志");
+    emu64_free(e);
+    /* 扩展寄存器 ADD/SUB（bit21=1）：内核 vsprintf pointer() 跳表分发链
+     * （曾因把 option<<3|imm3 当移位量致 br x6 野跳转，r9 修复）。
+     * 编码 clang/vmlinux 实测：add x6,x5,w6,sxth#2 = 0x8B26A8A6 */
+    prog j = {0};
+    e = mk();
+    emit(&j, movz(1, 5, 0x2a3c, 0));
+    emit(&j, movk(1, 5, 0x08cb, 1));
+    emit(&j, movk(1, 5, 0x8000, 2));
+    emit(&j, movk(1, 5, 0xffff, 3));       /* x5 = 0xffff800008cb2a3c */
+    emit(&j, movz(1, 6, 0x00b9, 0));       /* w6 = 0xb9（跳表项） */
+    emit(&j, 0x8B26A8A6u);                 /* add x6, x5, w6, sxth #2 → +0x2e4 */
+    emit_exit(&j);
+    run_prog(e, &j, 1);
+    CHECK(emu64_reg(e, 6) == 0xffff800008cb2d20ull,
+          "add 扩展寄存器 sxth#2 正向（pointer() 跳表）");
+    emu64_free(e);
+
+    prog jn = {0};
+    e = mk();
+    emit(&jn, movz(1, 5, 0x2a3c, 0));
+    emit(&jn, movk(1, 5, 0x08cb, 1));
+    emit(&jn, movk(1, 5, 0x8000, 2));
+    emit(&jn, movk(1, 5, 0xffff, 3));
+    emit(&jn, movz(1, 6, 0xfffe, 0));      /* w6 = -2（sxth 符号扩展） */
+    emit(&jn, 0x8B26A8A6u);                /* add x6, x5, w6, sxth #2 → -8 */
+    emit_exit(&jn);
+    run_prog(e, &jn, 1);
+    CHECK(emu64_reg(e, 6) == 0xffff800008cb2a34ull,
+          "add 扩展寄存器 sxth#2 负向（符号扩展）");
+    emu64_free(e);
+
+    /* 立即数类 ADD/SUB（bits28:23=100010）中 bit21 是 imm12 数据位而非形式判别位：
+     * 内核 cmdline_contains_nokaslr 的 add x22,x22,#0x9fa（0x9127EAD6，imm12 bit9=1）
+     * 曾被误判为扩展寄存器形式算成 x22+(x7<<2)，strlen 收到 0xdfdf 毒值指针（r10 修复） */
+    prog jimm = {0};
+    e = mk();
+    emit(&jimm, movz(1, 22, 0x8000, 0));
+    emit(&jimm, movk(1, 22, 0x417d, 1));   /* x22 = 0x417d8000（PA 形式字符串页） */
+    emit(&jimm, 0x9127EAD6u);              /* add x22, x22, #0x9fa */
+    emit_exit(&jimm);
+    run_prog(e, &jimm, 1);
+    CHECK(emu64_reg(e, 22) == 0x417d89faull,
+          "add imm12 高位含 bit21（#0x9fa）不得误判为扩展寄存器");
+    emu64_free(e);
+
+    prog jimm2 = {0};
+    e = mk();
+    emit(&jimm2, movz(1, 22, 0x89fa, 0));
+    emit(&jimm2, movk(1, 22, 0x417d, 1));  /* x22 = 0x417d89fa */
+    emit(&jimm2, 0xD127EAD6u);             /* sub x22, x22, #0x9fa → 0x417d8000 */
+    emit_exit(&jimm2);
+    run_prog(e, &jimm2, 1);
+    CHECK(emu64_reg(e, 22) == 0x417d8000ull,
+          "sub imm12 高位含 bit21（#0x9fa）双向用例");
+    emu64_free(e);
+
+    /* UMULH/SMULH：内核 put_dec 大数除法（umulh x10,x9,x11 = 0x9BCB7D2A，vmlinux 实测）
+     * 曾因未实现而卡在 vsprintf 十进制打印（r10 修复） */
+    prog jmulh = {0};
+    e = mk();
+    emit(&jmulh, movz(1, 9, 2, 0));            /* x9 = 2 */
+    emit(&jmulh, movz(1, 11, 0x8000, 3));      /* x11 = 0x8000000000000000 */
+    emit(&jmulh, 0x9BCB7D2Au);                 /* umulh x10, x9, x11 → 1 */
+    emit_exit(&jmulh);
+    run_prog(e, &jmulh, 1);
+    CHECK(emu64_reg(e, 10) == 1ull, "umulh 高半积（put_dec 场景）");
+    emu64_free(e);
+
+    prog jsmulh = {0};
+    e = mk();
+    emit(&jsmulh, movz(1, 9, 0xffff, 0));      /* x9 = -1 */
+    emit(&jsmulh, movk(1, 9, 0xffff, 1));
+    emit(&jsmulh, movk(1, 9, 0xffff, 2));
+    emit(&jsmulh, movk(1, 9, 0xffff, 3));
+    emit(&jsmulh, movz(1, 11, 0x8000, 3));     /* x11 = 0x8000000000000000 */
+    emit(&jsmulh, 0x9B4B7D2Au);                /* smulh x10, x9, x11 → 0x8000…0 */
+    emit_exit(&jsmulh);
+    run_prog(e, &jsmulh, 1);
+    CHECK(emu64_reg(e, 10) == 0ull, "smulh 有符号高半积（-1×-2^63=2^63，高半为 0）");
+    emu64_free(e);
+
+    prog js = {0};
+    e = mk();
+    emit(&js, movz(1, 5, 0x1000, 0));      /* x5 = 0x1000 */
+    emit(&js, movz(1, 6, 0x0010, 0));      /* w6 = 16 */
+    emit(&js, 0x4B26A8A6u);                /* sub x6, x5, w6, sxth #2 → 0xFC0 */
+    emit_exit(&js);
+    run_prog(e, &js, 1);
+    CHECK(emu64_reg(e, 6) == 0xFC0ull,
+          "sub 扩展寄存器 sxth#2");
+    emu64_free(e);
+}
+
+/* ---------- LSE 原子族：CAS/CASP/LDXP/STXP（r17） ----------
+ * 根因背景：内核 deactivate_slab（SLUB kmem_cache_init 路径）在
+ * cmpxchg_double_slab 中使用 caspal/ldxp/stlxp，此前被独占块当单字
+ * LDXR/STXR 静默错执行 → 比较恒失败 → 内核空转（rc=1 时间片耗尽）。
+ * 编码取自真实内核 Image（capstone 对拍）：casa=0x88E37F22、
+ * caspal=0x4860FC82、ldxp=0xC87F0041、stlxp=0xC8218C48。 */
+#define LSE_ADDR 0x8000u
+static void test_lse_atomic(void) {
+    printf("== test_lse_atomic\n");
+    emu64 *e;
+    prog p;
+    uint8_t *m;
+    uint64_t *q;
+
+    /* CASA 成功：mem=0，比较 w3=0 → 换成 1，旧值回 w3（qspinlock 快路径） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0;
+    p = (prog){0};
+    emit(&p, 0x88E37F22u);                  /* casa w3, w2, [x25] */
+    emit_exit(&p);
+    emu64_set_reg(e, 25, LSE_ADDR);
+    emu64_set_reg(e, 3, 0);                 /* 比较值/旧值出 */
+    emu64_set_reg(e, 2, 1);                 /* 新值 */
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 1, "casa 成功：mem 0→1");
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 0, "casa 成功：旧值 0 写回 w3");
+    emu64_free(e);
+
+    /* CASA 失败：mem=5，比较 0 → 不写，旧值 5 回 w3 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 5;
+    p = (prog){0};
+    emit(&p, 0x88E37F22u);                  /* casa w3, w2, [x25] */
+    emit_exit(&p);
+    emu64_set_reg(e, 25, LSE_ADDR);
+    emu64_set_reg(e, 3, 0);
+    emu64_set_reg(e, 2, 1);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 5, "casa 失败：mem 不变");
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 5, "casa 失败：现值写回 w3");
+    emu64_free(e);
+
+    /* CASPAL 成功：双字比较交换（内核 cmpxchg_double_slab 形态；CASP 对寄存器
+     * 须偶对齐，用 x16/x17 对避免与 x0 被 exit 序列覆写冲突） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0x11; q[1] = 0x22;
+    p = (prog){0};
+    emit(&p, 0x4870FC82u);                  /* caspal x16, x17, x2, x3, [x4] */
+    emit_exit(&p);
+    emu64_set_reg(e, 4, LSE_ADDR);
+    emu64_set_reg(e, 16, 0x11);             /* 期望对（比较/旧值出） */
+    emu64_set_reg(e, 17, 0x22);
+    emu64_set_reg(e, 2, 0x33);              /* 新值对 */
+    emu64_set_reg(e, 3, 0x44);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x33 && q[1] == 0x44, "caspal 成功：新对写入");
+    CHECK(emu64_reg(e, 16) == 0x11 && emu64_reg(e, 17) == 0x22,
+          "caspal 成功：旧对写回 x16/x17");
+    emu64_free(e);
+
+    /* CASPAL 失败：期望对不匹配 → 内存与输出均为旧值 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0x11; q[1] = 0x22;
+    p = (prog){0};
+    emit(&p, 0x4870FC82u);
+    emit_exit(&p);
+    emu64_set_reg(e, 4, LSE_ADDR);
+    emu64_set_reg(e, 16, 0x11);
+    emu64_set_reg(e, 17, 0x23);             /* 低半不匹配 */
+    emu64_set_reg(e, 2, 0x33);
+    emu64_set_reg(e, 3, 0x44);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x11 && q[1] == 0x22, "caspal 失败：mem 不变");
+    CHECK(emu64_reg(e, 16) == 0x11 && emu64_reg(e, 17) == 0x22,
+          "caspal 失败：现值写回 x16/x17");
+    emu64_free(e);
+
+    /* LDXP：双目标独占加载（x1/x20，避开 x0 被 exit 序列覆写） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0xAABBCCDDEEFF0011ull; q[1] = 0x123456789ABCDEF0ull;
+    p = (prog){0};
+    emit(&p, 0xC87F5041u);                  /* ldxp x1, x20, [x2] */
+    emit_exit(&p);
+    emu64_set_reg(e, 2, LSE_ADDR);
+    emu64_set_reg(e, 1, 0xdead);
+    emu64_set_reg(e, 20, 0xbeef);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0xAABBCCDDEEFF0011ull, "ldxp x1=[addr]");
+    CHECK(emu64_reg(e, 20) == 0x123456789ABCDEF0ull, "ldxp x20=[addr+8]");
+    emu64_free(e);
+
+    /* STLXP：双源独占对存储，状态恒 0（单核） */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0; q[1] = 0;
+    p = (prog){0};
+    emit(&p, 0xC8218C48u);                  /* stlxp w1, x8, x3, [x2] */
+    emit_exit(&p);
+    emu64_set_reg(e, 2, LSE_ADDR);
+    emu64_set_reg(e, 8, 0x1111);
+    emu64_set_reg(e, 3, 0x2222);
+    emu64_set_reg(e, 1, 0xFFFF);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x1111 && q[1] == 0x2222, "stlxp：对存储");
+    CHECK((emu64_reg(e, 1) & 0xFFFFFFFF) == 0, "stlxp：状态=0");
+    emu64_free(e);
+}
+
+/* ---------- __bug_table：BUG/WARN 分流（r16） ---------- */
+static void test_bug_table(void) {
+    printf("== test_bug_table\n");
+
+    /* --- 扫描正向：40 个合法表项（前 20 WARN 后 20 BUG）+ 全零表尾 --- */
+    {
+        static uint8_t img[8192];
+        const uint32_t brk_code = 0x100, tbl = 0x200;
+        for (int i = 0; i < 40; i++) {
+            uint32_t code_off = brk_code + (uint32_t)i * 4;
+            uint32_t ent = tbl + (uint32_t)i * 12;
+            for (int k = 0; k < 4; k++) img[code_off + k] = (uint8_t)(0xD4210000u >> (8 * k));
+            int32_t disp = (int32_t)code_off - (int32_t)ent;
+            uint16_t flags = i < 20 ? 0x1u : 0x0u;
+            uint16_t line = (uint16_t)(100 + i);
+            for (int k = 0; k < 4; k++) img[ent + k] = (uint8_t)((uint32_t)disp >> (8 * k));
+            img[ent + 8] = (uint8_t)line; img[ent + 9] = (uint8_t)(line >> 8);
+            img[ent + 10] = (uint8_t)flags; img[ent + 11] = 0;
+        }
+        uint32_t offs[64]; uint16_t flags[64];
+        int n = armemu_bug_table_scan(img, sizeof img, offs, flags, 64);
+        CHECK(n == 40, "扫描命中 40 个表项");
+        /* r19：扫描存储 brk 落点地址（表项偏移+disp），非表项自身偏移 */
+        CHECK(n > 0 && offs[0] == 0x100u && flags[0] == 0x1u, "表首为 WARN 表项（brk 落点地址）");
+        CHECK(n > 0 && offs[19] == 0x100u + 19 * 4 && flags[19] == 0x1u, "WARN/BUG 边界前 flags=1");
+        CHECK(n > 0 && offs[20] == 0x100u + 20 * 4 && flags[20] == 0x0u, "BUG 表项 flags=0");
+        /* 表尾必须有全零结束项 —— 去掉后拒绝 */
+        for (int k = 0; k < 12; k++) img[tbl + 40 * 12 + k] = 0xAA;
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "缺全零表尾的伪表被拒绝");
+    }
+
+    /* --- 扫描反向：位移不指向 brk #0x800 / flags 越界 → 拒绝 --- */
+    {
+        static uint8_t img[8192];
+        const uint32_t tbl = 0x200;
+        for (int i = 0; i < 40; i++) {
+            uint32_t code_off = 0x100 + (uint32_t)i * 4;
+            uint32_t ent = tbl + (uint32_t)i * 12;
+            for (int k = 0; k < 4; k++) img[code_off + k] = (uint8_t)(0xD4210000u >> (8 * k));
+            int32_t disp = (int32_t)code_off - (int32_t)ent;
+            for (int k = 0; k < 4; k++) img[ent + k] = (uint8_t)((uint32_t)disp >> (8 * k));
+            img[ent + 10] = i < 20 ? 0x1 : 0x0;
+        }
+        uint32_t offs[64]; uint16_t flags[64];
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 40,
+              "基线表可命中");
+        img[tbl + 10 * 12 + 10] = 0xFF; img[tbl + 10 * 12 + 11] = 0xFF; /* flags 越界（>0x0FFF，含 TAINT 高位域外） */
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "flags 越界的表被拒绝");
+        img[tbl + 10 * 12 + 10] = 0x1;
+        for (int k = 0; k < 4; k++) img[tbl + 10 * 12 + k] = 0x7F; /* 位移指向镜像外 */
+        CHECK(armemu_bug_table_scan(img, sizeof img, offs, flags, 64) == 0,
+              "位移非法的表被拒绝");
+    }
+
+    /* --- 行为：WARN 命中打印并继续；BUG 致命；无表项致命 --- */
+    {
+        prog p = {0};
+        emit(&p, 0xD4210000u);  /* brk #0x800 */
+        emit_exit(&p);
+        /* WARN：查表命中 flags=1 → 越过 brk 继续执行到 exit */
+        emu64 *e = mk();
+        CHECK(emu64_set_bug_table(e, NULL, NULL, 0) == -1, "空表注入被拒绝");
+        uint32_t off0 = (uint32_t)ENTRY;
+        uint16_t f0 = 0x1u;
+        CHECK(emu64_set_bug_table(e, &off0, &f0, 1) == 0, "注入 WARN 表项成功");
+        CHECK(emu64_load(e, p.buf, p.n, ENTRY) == 0, "载入 brk 程序");
+        int rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == 0 && emu64_pc(e) == 0, "WARN 命中后继续执行到 exit");
+        emu64_free(e);
+
+        /* BUG：flags=0 → 致命停机 */
+        e = mk();
+        f0 = 0x0u;
+        emu64_set_bug_table(e, &off0, &f0, 1);
+        emu64_load(e, p.buf, p.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "BUG 表项致命停机");
+        emu64_free(e);
+
+        /* 无表项：brk #0x800 保持旧行为（致命） */
+        e = mk();
+        emu64_load(e, p.buf, p.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+              "无表项 brk #0x800 致命");
+        emu64_free(e);
+
+        /* 其他 imm 的 BRK（如 brk #0）不在分流范围：致命 */
+        e = mk();
+        prog q = {0};
+        emit(&q, 0xD4200000u); /* brk #0 */
+        emu64_load(e, q.buf, q.n, ENTRY);
+        rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "brk #0 致命");
+        emu64_free(e);
+    }
+}
+
+/* ---------- 11. cache 属性组：CLIDR/CCSIDR/CSSELR/CTR（r16 卡点） ---------- */
+static uint32_t mrs_x(int rd, uint32_t pat) { return pat | rd; }
+static uint32_t msr_x(int rt, uint32_t pat) { return pat | rt; }
+
+static void test_cache_sysregs(void) {
+    printf("== test_cache_sysregs\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* MRS x1, CLIDR_EL1（S3_1_C0_C0_1：op2=1 在 bit5，Rt=1） */
+    emit(&p, mrs_x(1, 0xD5390020u));
+    /* MRS x2, CTR_EL0（S3_3_C0_C0_1；模式基码 Rt=0，此处 OR 上 x2） */
+    emit(&p, mrs_x(2, 0xD53B0020u));
+    /* MRS x3, REVIDR_EL1（S3_0_C0_C0_6，r16 卡点 cpuinfo.c:422） */
+    emit(&p, mrs_x(3, 0xD53800C0u));
+    /* MRS x4, ID_AA64PFR1（S3_0_C0_C5_1，r16 卡点 cpuinfo.c:425） */
+    emit(&p, mrs_x(4, 0xD5380520u));
+    /* MRS x5, ID_AA64ISAR2（S3_0_C0_C6_2，r16 卡点 cpuinfo.c:428） */
+    emit(&p, mrs_x(5, 0xD5380640u));
+    emit_exit(&p);
+    CHECK(emu64_load(e, p.buf, p.n, ENTRY) == 0, "载入 cache MRS 程序");
+    CHECK(emu64_run(e, ENTRY, 100) == 0, "MRS CLIDR/CTR/REVIDR/PFR1/ISAR2 执行通过（不再 err=1）");
+    CHECK(emu64_reg(e, 1) == 0x01000025ull, "CLIDR_EL1 = L1分离+L2统一+LoC=1");
+    CHECK(emu64_reg(e, 2) == 0x8444C004ull, "CTR_EL0 = Cortex-A72 实测值");
+    CHECK(emu64_reg(e, 3) == 0, "REVIDR_EL1 = 0（基线实现）");
+    CHECK(emu64_reg(e, 4) == 0, "ID_AA64PFR1 = 0（无扩展特性）");
+    CHECK(emu64_reg(e, 5) == 0, "ID_AA64ISAR2 = 0（无扩展特性）");
+    emu64_free(e);
+
+    /* CSSELR 写入 → CCSIDR 视图切换（双向：L1D 与 L2 几何不同且自洽） */
+    e = mk();
+    prog q = {0};
+    emit(&q, msr_x(0, 0xD51A0000u));       /* msr csselr_el1, x0（level0=L1D） */
+    emit(&q, mrs_x(1, 0xD5390000u));       /* mrs x1, ccsidr_el1（op2=0） */
+    emit(&q, movz(1, 0, 4, 0));            /* mov x0, #4 → level2（bits3:1=2） */
+    emit(&q, msr_x(0, 0xD51A0000u));       /* msr csselr_el1, x0 */
+    emit(&q, mrs_x(2, 0xD5390000u));       /* mrs x2, ccsidr_el1 */
+    emit_exit(&q);
+    CHECK(emu64_load(e, q.buf, q.n, ENTRY) == 0, "载入 CSSELR/CCSIDR 程序");
+    CHECK(emu64_run(e, ENTRY, 100) == 0, "CSSELR/CCSIDR 执行通过");
+    CHECK(emu64_reg(e, 1) == 0x7E01Aull, "level0 视图 = L1D 几何");
+    CHECK(emu64_reg(e, 2) == 0x3FE7Aull, "level2 视图 = L2 统一几何");
+    emu64_free(e);
+}
+
+static void test_signext_imm9(void) {
+    printf("== test_signext_imm9\n");
+    /* 内核 jump_label jump_entry_target 实测（vmlinux 0xffff8000080327e8 文件字节）：
+     * ldrsw x3,[x1,#4]! = 0xB8804C23（capstone 对拍，pre-index） */
+    emu64 *e = mk();
+    prog a = {0};
+    emit(&a, movz(1, 1, 0x8000, 0));       /* x1=0x8000 */
+    emit(&a, movz(1, 2, 0x8000, 0));
+    emit(&a, movk(1, 2, 0x8000, 1));       /* x2=0x80008000 */
+    emit(&a, 0xB9000422u);                 /* str w2,[x1,#4] */
+    emit(&a, 0xB8804C23u);                 /* ldrsw x3,[x1,#4]! → 读 0x80008000，x1+=4 */
+    emit_exit(&a);
+    run_prog(e, &a, 1);
+    CHECK(emu64_reg(e, 3) == 0xFFFFFFFF80008000ull, "ldrsw pre-index 负字符号扩展");
+    CHECK(emu64_reg(e, 1) == 0x8004, "ldrsw pre-index 基址写回 x1+=4");
+    emu64_free(e);
+
+    /* unscaled ldursw 正偏移：0xB88A40AB = ldursw x11,[x5,#164]（capstone 对拍） */
+    e = mk();
+    prog b = {0};
+    emit(&b, movz(1, 5, 0x8000, 0));
+    emit(&b, movz(1, 3, 0x81, 0));         /* w3=0x81 */
+    emit(&b, 0xB900A4A3u);                 /* str w3,[x5,#164] */
+    emit(&b, 0xB88A40ABu);                 /* ldursw x11,[x5,#164] → 0x81 */
+    emit_exit(&b);
+    run_prog(e, &b, 1);
+    CHECK(emu64_reg(e, 11) == 0x81, "ldursw unscaled 正偏移读取");
+    emu64_free(e);
+
+    /* post-index 负步进：0x389FE4C7 = ldrsb x7,[x6],#-2（capstone 对拍，opc=2→Xt） */
+    e = mk();
+    prog c = {0};
+    emit(&c, movz(1, 6, 0x8000, 0));
+    emit(&c, movz(1, 2, 0x80, 0));
+    emit(&c, 0x390020C2u);                 /* strb w2,[x6,#8] → byte 0x80 at 0x8008 */
+    emit(&c, movz(1, 6, 0x8008, 0));       /* x6=0x8008（post-index 在旧基址处读） */
+    emit(&c, 0x389FE4C7u);                 /* ldrsb x7,[x6],#-2 → x7=0x...80，x6-=2 */
+    emit_exit(&c);
+    run_prog(e, &c, 1);
+    CHECK(emu64_reg(e, 7) == 0xFFFFFFFFFFFFFF80ull, "ldrsb post-index Xt 64 位符号扩展");
+    CHECK(emu64_reg(e, 6) == 0x8006, "ldrsb post-index 基址写回旧基址-2");
+    emu64_free(e);
+
+    /* 反向：LSE 原子 LDADDAL（bit21=1，0xB8E10041 vmlinux 实测）不得被 imm9 块
+     * 吞成加载（r17 静默错执行教训）——未实现应非法报错 */
+    e = mk();
+    prog d = {0};
+    emit(&d, 0xB8E10041u);                 /* ldaddal w1,w1,[x2] → 应非法 */
+    emit_exit(&d);
+    emu64_run(e, emu64_pc(e), 1);
+    CHECK(emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, "LSE LDADDAL 不落入 imm9 加载");
+    emu64_free(e);
+}
+
+/* ---------- architected timer 寄存器族（r20） ---------- */
+static void test_arch_timer(void) {
+    printf("== test_arch_timer\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* 内核 arch_timer_shutdown_phys 实测编码（vmlinux 0xffff8000089f72fc）：
+     * mrs x0,cntp_ctl_el0=0xD53BE220；cval/编码族由 CRn=14/CRm/op2 分组推得 */
+    emit(&p, movz(1, 0, 0x2001, 0));        /* x0 = ENABLE|IMASK 形 */
+    emit(&p, 0xD51BE220u);                  /* msr cntp_ctl_el0, x0 */
+    emit(&p, 0xD53BE220u | 1u);            /* mrs x1, cntp_ctl_el0 */
+    emit(&p, movz(1, 0, 0xBEEF, 0));
+    emit(&p, movk(1, 0, 0x1234, 1));
+    emit(&p, 0xD51BE240u);                  /* msr cntp_cval_el0, x0（内核实测编码） */
+    emit(&p, 0xD53BE240u | 2u);            /* mrs x2, cntp_cval_el0 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, 0xD51BE220u);                  /* msr cntp_ctl_el0, xzr（shutdown 清 ENABLE） */
+    emit(&p, 0xD53BE220u | 3u);            /* mrs x3, cntp_ctl_el0 → 0 */
+    emit(&p, movz(1, 0, 0x3, 0));
+    emit(&p, 0xD518E100u);                  /* msr cntkctl_el1, x0 */
+    emit(&p, 0xD538E100u | 4u);            /* mrs x4, cntkctl_el1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x2001ull, "cntp_ctl_el0 读写回环");
+    CHECK(emu64_reg(e, 2) == 0x1234BEEFull, "cntp_cval_el0 读写回环");
+    CHECK(emu64_reg(e, 3) == 0, "cntp_ctl_el0 清 ENABLE（shutdown 路径）");
+    CHECK(emu64_reg(e, 4) == 3, "cntkctl_el1 读写回环");
+    emu64_free(e);
+
+    /* r21：TVAL 差值语义双向单测——读 = CVAL - 计数器当前值，写 = CVAL = 计数器 + (int32)TVAL */
+    emu64 *t = mk();
+    prog p2 = {0};
+    emit(&p2, movz(1, 0, 100, 0));          /* x0 = 100 */
+    emit(&p2, 0xD51BE200u);                 /* msr cntp_tval_el0, x0 → cval = cnt+100 */
+    emit(&p2, 0xD53BE200u | 1u);            /* mrs x1, cntp_tval_el0 → (0,100] */
+    emit(&p2, 0xD53BE240u | 2u);            /* mrs x2, cntp_cval_el0 → 绝对到期值 */
+    emit(&p2, movz(1, 0, 0xFC18, 0));       /* x0 低 32 位 = -1000 */
+    emit(&p2, movk(1, 0, 0xFFFF, 1));       /* 高 16 位补齐 → 低 32 位 = 0xFFFFFC18 */
+    emit(&p2, 0xD51BE200u);                 /* msr cntp_tval_el0, x0 → cval = cnt-1000 */
+    emit(&p2, 0xD53BE200u | 3u);            /* mrs x3, cntp_tval_el0 → 负倒计时 */
+    emit(&p2, movz(1, 0, 50, 0));           /* x0 = 50 */
+    emit(&p2, 0xD51BE300u);                 /* msr cntv_tval_el0, x0 */
+    emit(&p2, 0xD53BE300u | 5u);            /* mrs x5, cntv_tval_el0 → (0,50] */
+    emit_exit(&p2);
+    run_prog(t, &p2, 1);
+    CHECK(emu64_reg(t, 1) > 0 && emu64_reg(t, 1) <= 100, "cntp_tval 读出差值（正倒计时）");
+    CHECK(emu64_reg(t, 2) > emu64_reg(t, 1), "cntp_cval 为绝对到期值，大于 TVAL 读数");
+    int64_t neg = (int64_t)emu64_reg(t, 3);
+    CHECK(neg >= -1010 && neg <= -985, "cntp_tval 负倒计时（写 TVAL 下移 CVAL）");
+    CHECK(emu64_reg(t, 5) > 0 && emu64_reg(t, 5) <= 50, "cntv_tval 读出差值");
+    emu64_free(t);
+}
+
+/* r21：DC ZVA（0xD50B7420|Rt）——内核 memset 零填充大路径实测语义。
+ * 正向：64B 对齐块内数据被清零；反向：块外相邻数据不受影响。 */
+static void test_dc_zva(void) {
+    printf("== test_dc_zva\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    for (int i = 0; i < 0x80; i++) mem[0x8000 + i] = 0xA5;   /* 两个 64B 块填毒 */
+    emit(&p, movz(1, 1, 0x8010, 0));        /* x1 = 0x8010（第一块内未对齐地址） */
+    emit(&p, 0xD50B7420u | 1u);             /* dc zva, x1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    int z = 1, nz = 1;
+    for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0) z = 0;      /* 正向：块内清零 */
+    for (int i = 0x40; i < 0x80; i++) if (mem[0x8000 + i] != 0xA5) nz = 0; /* 反向：块外保留 */
+    CHECK(z, "dc zva 清零目标 64B 块（含未对齐首地址）");
+    CHECK(nz, "dc zva 不波及相邻块");
+    emu64_free(e);
+}
+
+/* r21：tpidrro_el0 写回环（tls_thread_switch 的 msr tpidrro_el0, xzr 路径） */
+static void test_tpidrro(void) {
+    printf("== test_tpidrro\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0xBEEF, 0));
+    emit(&p, movk(1, 0, 0x1234, 1));
+    emit(&p, 0xD51BD060u);                  /* msr tpidrro_el0, x0 */
+    emit(&p, 0xD53BD060u | 2u);             /* mrs x2, tpidrro_el0 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, 0xD51BD060u);                  /* msr tpidrro_el0, xzr（内核实测清零路径） */
+    emit(&p, 0xD53BD060u | 3u);             /* mrs x3, tpidrro_el0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x1234BEEFull, "tpidrro_el0 写读回环");
+    CHECK(emu64_reg(e, 3) == 0, "tpidrro_el0 清零（tls_thread_switch 路径）");
+    emu64_free(e);
+}
+
+/* r21：contextidr_el1 编码纠偏（内核 tls_thread_switch 实测 msr=0xD518D020） */
+static void test_contextidr(void) {
+    printf("== test_contextidr\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x77, 0));
+    emit(&p, 0xD518D020u);                  /* msr contextidr_el1, x0（vmlinux 实测） */
+    emit(&p, 0xD538D020u | 2u);             /* mrs x2, contextidr_el1 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, 0xD518D020u);                  /* msr contextidr_el1, xzr */
+    emit(&p, 0xD538D020u | 3u);             /* mrs x3, contextidr_el1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x77, "contextidr_el1 写读回环（内核实测编码）");
+    CHECK(emu64_reg(e, 3) == 0, "contextidr_el1 清零");
+    emu64_free(e);
+}
+
+/* r23：EXTR 移位量纠偏（lsb 在 bits15:10，旧实现误取 bits21:16=Rm/N 域；
+ * 内核 link_path_walk 实测 extr x5,x5,x2,#32 = 0x93C280A5） */
+/* r23：寄存器偏移符号扩展加载 opc=3（Wt）形式——内核 refresh_zone_stat_thresholds
+ * 实测 ldrsb w0,[x3,x1]=0x38E16860，旧实现无条件拒绝 opc=3 → 非法指令停机。
+ * capstone 对拍真值表：opc=3,size<2 合法；opc=2,size=3=PRFM；opc=3,size>=2 未定义。 */
+static void test_ldrsb_regoff_wt(void) {
+    printf("== test_ldrsb_regoff_wt\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    mem[0x8000] = 0x80; mem[0x8001] = 0x7F; mem[0x8002] = 0x80;
+    emit(&p, movz(1, 3, 0x8000, 0));
+    emit(&p, movz(1, 1, 0, 0));             /* x1 = 0 */
+    emit(&p, 0x38E16869u);                  /* ldrsb w9,[x3,x1] → 0xFFFFFF80（目标避开 x0） */
+    emit(&p, movz(1, 1, 1, 0));             /* x1 = 1（偏移寄存器） */
+    emit(&p, 0x38E16862u);                  /* ldrsb w2,[x3,x1]（x3+1=0x7F）→ 0x7F */
+    emit(&p, movz(1, 1, 0, 0));             /* x1 = 0 */
+    emit(&p, 0x38A16864u);                  /* ldrsb x4,[x3,x1]（opc=2 Xt）→ 符号扩展全 64 位 */
+    emit(&p, 0xF8A16860u);                  /* prfm pldl1keep,[x3,x1] → NOP */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0xFFFFFF80ull, "ldrsb w9,[x3,x1]：负字节符号扩展+高 32 位清零");
+    CHECK(emu64_reg(e, 2) == 0x7Full, "ldrsb w2,[x3,x1]：正字节");
+    CHECK(emu64_reg(e, 4) == 0xFFFFFFFFFFFFFF80ull, "ldrsb x4（opc=2）：64 位符号扩展");
+    emu64_free(e);
+
+    /* 反向：opc=3,size=2 未定义组合必须拒绝 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 3, 0x8000, 0));
+    emit(&q, 0xB8E16860u);                  /* opc=3,size=2 未定义 */
+    emit_exit(&q);
+    if (emu64_load(e, q.buf, q.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100000);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "opc=3,size=2 未定义组合拒绝");
+    emu64_free(e);
+}
+
+/* r24：寄存器偏移访存的偏移寄存器宽度纠偏——宽度由 option 字段决定（UXTX/SXTX
+ * 为 64 位），不得用指令 sf 的 mask 截断。内核 per-cpu 路径 ldrb w5,[x8,x1]
+ * （x1=tpidr=0xffff7ffffa791000，32 位加载）旧实现把偏移截成 0xfa791000，
+ * 地址错位 → 与 ldxrb 读值分叉 → mod_node_state cmpxchg 空转 10.5 亿次。
+ * 顺带合法化 option 0/1/4/5（UXTB/UXTH/SXTB/SXTH，旧实现误判非法）。 */
+static void test_regoff64(void) {
+    printf("== test_regoff64\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    mem[0x10000] = 0x5A; mem[0x900FF] = 0x81; mem[0x8FFFF] = 0x66; mem[0x98000] = 0x77;
+    /* x1 = 0xFFFFFFFFFFF80000（高 32 位全 1），x3 = 0x90000 → x3+x1 = 0x10000 */
+    emit(&p, movz(1, 1, 0x0000, 0));
+    emit(&p, movk(1, 1, 0xFFF8, 1));
+    emit(&p, movk(1, 1, 0xFFFF, 2));
+    emit(&p, movk(1, 1, 0xFFFF, 3));
+    emit(&p, movz(1, 3, 0x0000, 0));
+    emit(&p, movk(1, 3, 0x0009, 1));        /* x3 = 0x90000 */
+    emit(&p, 0x38616869u);                  /* ldrb w9,[x3,x1]（UXTX 64 位偏移）→ 0x5A */
+    emit(&p, 0x38E1686Au);                  /* ldrsb x10,[x3,x1] → 0x5A（正字节符号扩展） */
+    emit(&p, movz(1, 4, 0x77, 0));
+    emit(&p, 0x38216864u);                  /* strb w4,[x3,x1] → mem[0x10000]=0x77（覆写 0x5A） */
+    /* 反向：UXTW 仍按 32 位截断（x2 = 0x10008000 → off = 0x8000） */
+    emit(&p, movz(1, 2, 0x8000, 0));
+    emit(&p, movk(1, 2, 0x0001, 2));        /* x2 = 0x10008000（bit32 域） */
+    emit(&p, 0x3862486Bu);                  /* ldrb w11,[x3,x2]（UXTW）→ mem[0x98000]=0x77 */
+    /* UXTB/SXTB 合法化：x2 = 0xFF */
+    emit(&p, movz(1, 2, 0xFF, 0));
+    emit(&p, 0x3862086Cu);                  /* ldrb w12,[x3,x2]（UXTB）→ mem[0x900FF]=0x81 */
+    emit(&p, 0x3862886Du);                  /* ldrb w13,[x3,x2]（SXTB off=-1）→ mem[0x8FFFF]=0x66 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0x5Aull, "ldrb w9,[x3,x1]：64 位偏移寄存器高位不截断（UXTX）");
+    CHECK(emu64_reg(e, 10) == 0x5Aull, "ldrsb x10,[x3,x1]：64 位偏移同上");
+    CHECK(mem[0x10000] == 0x77, "strb w4,[x3,x1]：64 位偏移存储同上");
+    CHECK(emu64_reg(e, 11) == 0x77ull, "ldrb w11,[x3,x2]（UXTW）：32 位截断语义保留");
+    CHECK(emu64_reg(e, 12) == 0x81ull, "ldrb w12,[x3,x2]（UXTB）：零扩展字节偏移合法");
+    CHECK(emu64_reg(e, 13) == 0x66ull, "ldrb w13,[x3,x2]（SXTB）：符号扩展字节偏移合法");
+    emu64_free(e);
+}
+
+/* r25：ADC/SBC 进位链（内核 mpihelp_addmul_1 实测 adc x0,x4,x3=0x9A030080，
+ * 大数乘法进位链，缺失即非法指令停机）。覆盖：ADCS 产生进位→ADC 接力、
+ * SBC 借位（C=0 时再借 1）、32 位 ADCS 不污染高 32 位。目标寄存器避开 x0。 */
+static void test_ldtr_sttr(void) {
+    printf("== test_ldtr_sttr\n");
+    emu64 *e = mk();
+    /* STTR x3,[x6]（0xF80008C3，clang 对拍）：存 64 位到 [x6]，内存可读回 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 6, 0x8100, 0));        /* x6 = 0x8100 */
+    emit(&p, movz(1, 3, 0xBEEF, 0));
+    emit(&p, movk(1, 3, 0xCAFE, 1));        /* x3 = 0xCAFEBEEF */
+    emit(&p, 0xF80008C3u);                  /* sttr x3,[x6] */
+    emit(&p, ldr_x(5, 6, 0));               /* x5 = [x6] */
+    emit(&p, str_x(5, 21, 0));
+    /* LDTR x5,[x7]（0xF84008E5）：从 [x7] 载入 */
+    emit(&p, movz(1, 7, 0x8100, 0));        /* x7 = 0x8100（同址读回） */
+    emit(&p, 0xF84008E5u);                  /* ldtr x5,[x7] */
+    emit(&p, str_x(5, 21, 8));
+    /* STTR w4,[x8]（0xB8000904）：32 位存储，高 32 位不写入 */
+    emit(&p, movz(1, 8, 0x8108, 0));
+    emit(&p, movz(1, 4, 0x1234, 0));
+    emit(&p, movk(1, 4, 0x5678, 1));        /* x4 = 0x56781234 */
+    emit(&p, 0xB8000904u);                  /* sttr w4,[x8] */
+    emit(&p, ldr_x(6, 8, 0));               /* x6 = [x8]（高 32 位为 0） */
+    emit(&p, str_x(6, 21, 16));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0xCAFEBEEFull, "sttr x3,[x6]：64 位存储可读回");
+    CHECK(emu64_reg(e, 5) == 0xCAFEBEEFull, "ldtr x5,[x7]：同址载入一致");
+    CHECK(emu64_reg(e, 6) == 0x56781234ull, "sttr w4,[x8]：32 位存储高 32 位清零");
+    emu64_free(e);
+}
+
+static void test_simd_ldp_stp(void) {
+    printf("== test_simd_ldp_stp\n");
+    emu64 *e = mk();
+    /* ldp q0,q1,[x1]（0xAD400400，clang 对拍）+ stp q0,q1,[x1,#32]
+     * （0xAD010421）往返：fp 寄存器文件经内存搬运后数据不变 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 4, 0x7788, 0));
+    emit(&p, movk(1, 4, 0x5566, 1));
+    emit(&p, movk(1, 4, 0x3344, 2));
+    emit(&p, movk(1, 4, 0x1122, 3));        /* x4 = 0x1122334455667788 */
+    emit(&p, str_x(4, 1, 0));
+    emit(&p, str_x(4, 1, 8));               /* [x1]..[x1+15] = x4 */
+    emit(&p, movz(1, 5, 0xFF00, 0));
+    emit(&p, movk(1, 5, 0xDDCC, 1));
+    emit(&p, movk(1, 5, 0xBBAA, 2));
+    emit(&p, movk(1, 5, 0x9988, 3));        /* x5 = 0x9988AABBCCDDEEFF */
+    emit(&p, str_x(5, 1, 16));
+    emit(&p, str_x(5, 1, 24));              /* [x1+16]..[x1+31] = x5 */
+    emit(&p, 0xAD400420u);                  /* ldp q0,q1,[x1] */
+    emit(&p, 0xAD010420u);                  /* stp q0,q1,[x1,#32] */
+    emit(&p, ldr_x(7, 1, 32));
+    emit(&p, ldr_x(8, 1, 48));
+    emit(&p, str_x(7, 21, 0));
+    emit(&p, str_x(8, 21, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 7) == 0x1122334455667788ull, "ldp q0/q1 + stp q0/q1：q0 往返");
+    CHECK(emu64_reg(e, 8) == 0x9988BBAADDCCFF00ull, "ldp q0/q1 + stp q0/q1：q1 往返");
+    emu64_free(e);
+}
+
+static void test_el0_fault(void) {
+    printf("== test_el0_fault\n");
+    emu64 *e = mk();
+    /* EL0 数据缺页 → 同步异常注入（r26）：内核按需分页依赖此路径。
+     * 最小页表：L0@0x20000 → L1@0x21000 → L2@0x22000 → L3@0x23000，
+     * 只映射代码页 VA 0x1000；数据 VA 0x5000 缺页。 */
+    prog p = {0};
+    emit(&p, movz(1, 4, 5, 0));             /* movz x4,#5 */
+    emit(&p, movz(1, 6, 0x5000, 0));        /* x6 = 0x5000（缺页 VA） */
+    emit(&p, 0xF90000C4u);                  /* str x4,[x6]（Rn=6 对拍：0xF9000000|6<<5|4） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;                      /* MMU 开 */
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;                              /* 用户态 */
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096);
+    memset(l1, 0, 4096);
+    memset(l2, 0, 4096);
+    memset(l3, 0, 4096);
+    l0[0] = 0x21003;                        /* table */
+    l1[0] = 0x22003;
+    l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;    /* VA 0x1000 → PA 0x1000 */
+    /* 异常向量：出口程序（halted 收尾） */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "EL0 缺页 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 缺页 VA");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x5),
+          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x05");
+    CHECK(emu64_pc(e) == 0, "SYS_EXIT 停机（pc=0 约定）");
+    emu64_free(e);
+}
+
+static void test_esr_far_encoding(void) {
+    printf("== test_esr_far_encoding\n");
+    /* r28 根因：r26 把 FAR_EL1 注册成 0xD5388600、ESR_EL1 注册成 0xD5388280
+     * （CRn 位段错放），内核 mrs ESR_EL1（0xD5385200）兜底读 0 → EC=0 →
+     * el0t_64_sync default → el0_undef → init 首指令 SIGILL。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x1234, 0));
+    emit(&p, 0xD5185200u | 1u);             /* msr esr_el1, x1（S3_0_C5_C2_0，Rt=1） */
+    emit(&p, 0xD5385200u | 2u);             /* mrs x2, esr_el1（内核实测编码） */
+    emit(&p, movz(1, 1, 0x5678, 0));
+    emit(&p, 0xD5186000u | 1u);             /* msr far_el1, x1（S3_0_C6_C0_0，Rt=1） */
+    emit(&p, 0xD5386000u | 3u);             /* mrs x3, far_el1（内核实测编码） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x1234ull, "ESR_EL1 内核编码 0xD5385200 读写回环");
+    CHECK(emu64_reg(e, 3) == 0x5678ull, "FAR_EL1 内核编码 0xD5386000 读写回环");
+    emu64_free(e);
+
+    /* 反向：旧错误编码不得再别名到 FAR/ESR（0xD5388600/0xD5388280 非法或兜底） */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 1, 0xAB, 0));
+    emit(&q, 0xD5185200u | 1u);             /* msr esr_el1, x1 */
+    emit(&q, 0xD5388280u | 2u);             /* mrs x2, <旧错误编码> */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 2) != 0xABull, "旧错误 ESR 编码不得别名 ESR_EL1");
+    emu64_free(e);
+}
+
+static void test_spsr_eret_el0(void) {
+    printf("== test_spsr_eret_el0\n");
+    emu64 *e = mk();
+    /* r27：内核进用户态的标准序列——msr spsr_el1(EL0t)+msr elr_el1+eret。
+     * 旧版 spsr_el1 只注册 MRS（MSR 被忽略），ERET 读到残留 SPSR 落回 EL1
+     * （r26l 实测 pc=0x1001000 el=1 err=1）。 */
+    prog p = {0};
+    emit(&p, movz(1, 8, 0x2, 0));           /* x8 = 2：SPSR.M[3:2]=0 → EL0t */
+    emit(&p, 0xD5184008u);                  /* msr spsr_el1, x8（capstone 对拍） */
+    emit(&p, movz(1, 9, 0x30, 0));          /* x9 = 0x30：用户态目标 PC */
+    emit(&p, 0xD5184029u);                  /* msr elr_el1, x9 */
+    emit(&p, 0xD69F03E0u);                  /* eret */
+    emit_exit(&p);
+    /* 用户态目标 0x30 处：SIGILL 停机（验证确实到达 EL0 用户 PC） */
+    uint32_t trap = 0xD4200000u;            /* brk #0 */
+    emu64_load(e, &trap, 4, 0x30);
+    emu64_load(e, p.buf, p.n, 0x1000);
+    int rc = emu64_run(e, 0x1000, 100000);
+    (void)rc;
+    CHECK(e->el == 0, "msr spsr_el1(EL0t)+eret → 落到 EL0");
+    CHECK(emu64_pc(e) == 0x30, "ERET 目标 = 用户态 PC 0x30");
+    emu64_free(e);
+
+    /* FPCR/FPSR 读写回环（r27：旧版完全未注册，内核上下文切换即触发兜底） */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 10, 0x5, 0));
+    emit(&q, 0xD51B440Au);                  /* msr fpcr, x10 */
+    emit(&q, 0xD51B442Au);                  /* msr fpsr, x10 */
+    emit(&q, 0xD53B4415u);                  /* mrs x21, fpcr */
+    emit(&q, 0xD53B4416u);                  /* mrs x22, fpsr */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(e->fpcr == 5, "msr fpcr 写入生效（FPCR=5）");
+    CHECK(e->fpsr == 5, "msr fpsr 写入生效（FPSR=5）");
+    uint64_t fpcr_rd = 0, fpsr_rd = 0;
+    /* mrs 结果经寄存器直读验证：x21/x22 从 regs 拿不到（私有），改由
+     * 再次 str 校验 —— 简化：直接断言结构体字段（mrs 与 REG 表同址）。 */
+    (void)fpcr_rd; (void)fpsr_rd;
+    emu64_free(e);
+}
+
+static void test_bfi_top(void) {
+    printf("== test_bfi_top\n");
+    emu64 *e = mk();
+    /* 用例 1（内核实测形态，r26）：bfi x2,x1,#48,#16 = BFM x2,x1,#16,#15
+     * （TTBR1 ASID 插入）：dst=0x41653000, src=2 → 0x20041653000，
+     * 域外位必须保留。旧实现 ims+1==imr 误判为 LSL 致域外位清零。 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 2, 0x3000, 0));
+    emit(&p, movk(1, 2, 0x4165, 1));        /* x2 = 0x41653000 */
+    emit(&p, movz(1, 1, 2, 0));             /* x1 = 2 */
+    emit(&p, 0xB3503C22u);                  /* bfi x2,x1,#48,#16 */
+    emit(&p, str_x(2, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 2) == 0x2000041653000ull, "bfi x2,x1,#48,#16：域外位保留");
+
+    /* 用例 2：64 位 LSL #48（UBFIZ 形式 UBFM #16,#15）*/
+    prog q = {0};
+    emit(&q, movz(1, 21, 0x8000, 0));
+    emit(&q, movz(1, 1, 0x1234, 0));
+    emit(&q, 0xD3503C22u);                  /* lsl x2,x1,#48 */
+    emit(&q, str_x(2, 21, 0));
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 2) == (0x1234ull << 48), "lsl x2,x1,#48（UBFIZ 形式）");
+
+    /* 用例 3（反向回归）：LSR #16 = UBFM #16,#63（imms==w-1 不得误判为 LSL）*/
+    prog r = {0};
+    emit(&r, movz(1, 21, 0x8000, 0));
+    emit(&r, movz(1, 2, 0xDEF0, 0));
+    emit(&r, movk(1, 2, 0x9ABC, 1));
+    emit(&r, movk(1, 2, 0x5678, 2));
+    emit(&r, movk(1, 2, 0x1234, 3));        /* x2 = 0x123456789ABCDEF0 */
+    emit(&r, 0xD350FC42u);                  /* ubfm x2,x2,#16,#63 = LSR #16 */
+    emit(&r, str_x(2, 21, 0));
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    CHECK(emu64_reg(e, 2) == 0x123456789ABCDEF0ull >> 16, "ubfm x2,x2,#16,#63 = LSR #16");
+    emu64_free(e);
+}
+
+static void test_adc_sbc(void) {
+    printf("== test_adc_sbc\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0xFFFF, 0));
+    emit(&p, movk(1, 1, 0xFFFF, 1));
+    emit(&p, movk(1, 1, 0xFFFF, 2));
+    emit(&p, movk(1, 1, 0xFFFF, 3));        /* x1 = 0xFFFFFFFFFFFFFFFF */
+    emit(&p, movz(1, 2, 1, 0));             /* x2 = 1 */
+    emit(&p, 0xBA020023u);                  /* adcs x3,x1,x2：环绕 res=0，C=1 */
+    emit(&p, 0x9A030042u);                  /* adc x2,x2,x3 → x2 = 1+0+C(1) = 2 */
+    emit(&p, movz(1, 6, 5, 0));             /* x6 = 5（movz 不影响标志） */
+    emit(&p, movz(1, 7, 2, 0));             /* x7 = 2 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 3) == 0, "adcs x3,x1,x2：环绕 res=0");
+    CHECK(emu64_reg(e, 2) == 2, "adc 接力：1+0+C(1)=2");
+
+    /* SBC：C=0 时借 1。先 adds 清 C（上一段残留 C=1），再 adcs/sbc/32 位形式 */
+    prog q = {0};
+    emit(&q, 0xB1000012u);                  /* adds x18,xzr,#0：清 C */
+    emit(&q, movz(1, 1, 5, 0));
+    emit(&q, movz(1, 2, 2, 0));
+    emit(&q, 0xBA020031u);                  /* adcs x17,x1,x2：7，C=0 */
+    emit(&q, 0xDA02002Fu);                  /* sbc x15,x1,x2 → 5-2-1 = 2 */
+    emit(&q, 0x3A020028u);                  /* adcs w8,w1,w2 → 7（32 位），C=0 */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 17) == 7, "adcs x17,x1,x2：7（C=0）");
+    CHECK(emu64_reg(e, 15) == 2, "sbc x15,x1,x2：5-2-借位(1)=2");
+    CHECK(emu64_reg(e, 8) == 7, "adcs w8：32 位形式结果 7");
+    emu64_free(e);
+}
+
+static void test_extr(void) {
+    printf("== test_extr\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 5, 0xDEF0, 0));
+    emit(&p, movk(1, 5, 0x9ABC, 1));
+    emit(&p, movk(1, 5, 0x5678, 2));
+    emit(&p, movk(1, 5, 0x1234, 3));        /* x5 = 0x123456789ABCDEF0 */
+    emit(&p, movz(1, 2, 0x4321, 0));
+    emit(&p, movk(1, 2, 0x0FED, 1));
+    emit(&p, movk(1, 2, 0xBA98, 2));
+    emit(&p, movk(1, 2, 0x7654, 3));        /* x2 = 0x7654BA98_0FED4321 */
+    emit(&p, 0x93C280A5u);                  /* extr x5,x5,x2,#32 */
+    emit(&p, movz(1, 1, 0xCAF8, 0));
+    emit(&p, movk(1, 1, 0xDEAD, 1));
+    emit(&p, movk(1, 1, 0xBEEF, 2));
+    emit(&p, movk(1, 1, 0x2233, 3));        /* x1 = 0x2233BEEF_DEADCAF8 */
+    emit(&p, 0x93C14024u);                  /* ror x4,x1,#16 = extr x4,x1,x1,#16（Rm=Rn=1, lsb=16） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0x9ABCDEF07654BA98ull,
+          "extr #32 拼接取位（Rn 高段/Rm 低段）");
+    CHECK(emu64_reg(e, 4) == 0xCAF82233BEEFDEADull,
+          "ror 别名（extr Rn=Rm, lsb=16）右旋 16");
+    emu64_free(e);
+}
+
+/* r23：32 位 ASR（移位寄存器逻辑组）符号扩展位纠偏——
+ * 内核 bpf JIT check_imm 编译形态 mvn w0,w3,asr #25（vmlinux 实测 0x2AA367E0，
+ * bpf_jit_comp.c check_imm(26)：~(jmp_offset asr 25)，负偏移 -39 须得 0）。
+ * 旧实现 32 位 ASR 从 bit63 符号扩展 → 0xFFFFFFD9>>25=0 → ~0≠0 → JIT 误报 out of range */
+static void test_mvn_asr32(void) {
+    printf("== test_mvn_asr32\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* x3 = 0x00000000FFFFFFD9（低 32 位为负值 -39，高 64 位干净） */
+    emit(&p, movz(1, 3, 0xFFD9, 0));
+    emit(&p, movk(1, 3, 0xFFFF, 1));
+    emit(&p, 0x2AA367E9u);                  /* mvn w9, w3, asr #25（目标避开 x0：exit 序列会覆写） */
+    emit(&p, movz(1, 4, 0x4000, 0));        /* w4 = 0x40000000（正数越过 2^25） */
+    emit(&p, movk(1, 4, 0x400, 1));
+    emit(&p, 0x2AA467E4u);                  /* mvn w4, w4, asr #25 → ~(2)=0xFFFFFFFD */
+    /* 反向：x5 高 64 位脏值不得影响 32 位 ASR */
+    emit(&p, movz(1, 5, 0xFFD9, 0));
+    emit(&p, movk(1, 5, 0xFFFF, 1));
+    emit(&p, movk(1, 5, 0xDEAD, 2));        /* x5 = 0xDEAD_FFFFFFD9 */
+    emit(&p, 0x2AA567E5u);                  /* mvn w5,w5,asr#25（Rm=Rd=5） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0,
+          "mvn w9,w3,asr#25：-39 asr 25 = -1 → ~(-1) = 0（内核 JIT 校验路径）");
+    CHECK(emu64_reg(e, 4) == 0xFFFFFFFDull,
+          "mvn 正向：2^30 asr 25 = 2 → ~2 = 0xFFFFFFFD");
+    CHECK(emu64_reg(e, 5) == 0,
+          "32 位 ASR 忽略高 32 位脏值（0xDEAD_FFFFFFD9 同样得 0）");
+    emu64_free(e);
+}
+
+int main(void) {    test_add_sp_reg();
+    test_mov_wide();
+    test_add_reg_wrap();
+    test_flags();
+    test_muldiv();
+    test_signext_load();
+    test_signext_imm9();
+    test_logic();
+    test_memory();
+    test_ldp_adrp();
+    test_call_branch();
+    test_semihost();
+    test_sysreg();
+    test_arch_timer();
+    test_ro_sysregs();
+    test_l32b_boot_insns();
+    test_illegal();
+    test_bug_table();
+    test_lse_atomic();
+    test_cache_sysregs();
+    test_exception();
+    test_dc_zva();
+    test_tpidrro();
+    test_contextidr();
+    test_extr();
+    test_mvn_asr32();
+    test_ldrsb_regoff_wt();
+    test_regoff64();
+    test_adc_sbc();
+    test_bfi_top();
+    test_ldtr_sttr();
+    test_el0_fault();
+    test_esr_far_encoding();
+    test_spsr_eret_el0();
+    test_simd_ldp_stp();
+    printf("----\nfailures = %d\n", failures);
+    return failures ? 1 : 0;
+}

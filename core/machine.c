@@ -1,0 +1,366 @@
+/* machine.c — arm-emu 默认机器模型（L2）：PL011 UART / SP804 定时器 / GICv2
+ *
+ * 设计要点：
+ *  - 计时基准使用内核的「步数周期」（e->cycles），与执行严格同步、可重放；
+ *  - 所有设备状态都在 MMIO 读写或每步 hook 中推进，行为在 C 与 Python
+ *    参考模型中保持逐拍一致（差分测试保证）；
+ *  - 中断线采用「电平保持 + 上升沿触发内核 pending」：pending 由内核
+ *    DAIF/向量逻辑消费，设备只负责拉高/拉低。
+ */
+#include "arm64_internal.h"
+#include "machine.h"
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ---------------- PL011 UART ---------------- */
+#define UART_DR   0x00
+#define UART_FR   0x18
+#define UART_IBRD 0x24
+#define UART_FBRD 0x28
+#define UART_LCRH 0x2C
+#define UART_CR   0x30
+#define UART_IMSC 0x38
+#define UART_RIS  0x3C
+#define UART_MIS  0x40
+#define UART_ICR  0x44
+
+struct pl011 {
+    emu64 *e;
+    char   rx[256];
+    int    rx_head, rx_tail;
+    uint32_t imsc, cr, ris;
+};
+
+static int uart_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct pl011 *u = (struct pl011 *)user;
+    (void)bytes;
+    switch (off) {
+        case UART_DR:
+            *val = (u->rx_head != u->rx_tail) ? (uint8_t)u->rx[u->rx_tail++ % 256] : 0;
+            if (u->rx_head == u->rx_tail) u->ris &= ~0x1u;   /* FIFO 空：清 RX RIS */
+            break;
+        case UART_FR: *val = (u->rx_head == u->rx_tail) ? 0x10u : 0; break; /* RXFE/TXFF */
+        case UART_CR: *val = u->cr; break;
+        case UART_IMSC: *val = u->imsc; break;
+        case UART_RIS: *val = u->ris; break;
+        case UART_MIS: *val = u->ris & u->imsc; break;
+        default: *val = 0; break;
+    }
+    return 0;
+}
+
+static int uart_wr(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct pl011 *u = (struct pl011 *)user;
+    (void)bytes;
+    switch (off) {
+        case UART_DR: {
+            char s[2] = {(char)val, 0};
+            if (u->e->out_cb) u->e->out_cb(s, u->e->out_user);
+            break;
+        }
+        case UART_CR: u->cr = (uint32_t)val; break;
+        case UART_IMSC: u->imsc = (uint32_t)(val & 0xF); break;
+        case UART_ICR: u->ris &= ~(uint32_t)(val & 0xF); break;
+        default: break;
+    }
+    return 0;
+}
+
+static void uart_pushto_rx(struct pl011 *u, char ch) {
+    int next = (u->rx_head + 1) % 256;
+    if (next == u->rx_tail) return;      /* 满则丢弃 */
+    u->rx[u->rx_head] = ch;
+    u->rx_head = next;
+    u->ris |= 0x1u;
+}
+
+/* ---------------- SP804 定时器 ---------------- */
+#define T_LOAD   0x00
+#define T_VALUE  0x04
+#define T_CTRL   0x08
+#define T_INTCLR 0x0C
+#define T_RIS    0x10
+#define T_MIS    0x14
+#define T_BGLOAD 0x18
+
+#define TCTRL_ENABLE (1u << 7)
+#define TCTRL_PERIOD (1u << 6)
+#define TCTRL_IRQENA (1u << 5)
+
+struct sp804 {
+    emu64 *e;
+    uint32_t load, value, control, bgload;
+    uint64_t last_cycles;
+    uint8_t  expired;          /* 本帧到期标志（由 machine 层转成 RIS） */
+};
+
+static void timer_tick(struct sp804 *t, uint64_t now) {
+    if (!(t->control & TCTRL_ENABLE)) { t->last_cycles = now; return; }
+    uint64_t elapsed = now - t->last_cycles;
+    t->last_cycles = now;
+    if (t->value == 0 || elapsed == 0) return;
+    if (elapsed < t->value) { t->value -= (uint32_t)elapsed; return; }
+    /* 到期：周期模式重载，单次模式停止并清零 */
+    if (t->control & TCTRL_PERIOD) {
+        t->value = t->load ? t->load : 1;
+    } else {
+        t->value = 0;
+        t->control &= ~TCTRL_ENABLE;
+    }
+    t->expired = 1;
+}
+
+/* ---------------- GICv2 ---------------- */
+struct gicv2 {
+    emu64 *e;
+    uint32_t ctlr, pmr, bpr;
+    uint32_t priority[128];
+    uint32_t enable[4];          /* ISENABLER */
+    uint32_t pending[4];         /* ISPENDR（也用于记录未决） */
+    uint32_t active[4];
+    uint32_t sgi_pend[4];
+    int prev_line;
+};
+
+static void gic_signal(struct gicv2 *g) {
+    int best = -1;
+    for (int id = 0; id < 128; id++) {
+        if (!((g->pending[id >> 5] >> (id & 31)) & 1)) continue;
+        if (!((g->enable[id >> 5] >> (id & 31)) & 1)) continue;
+        if (g->priority[id] < g->pmr) continue;   /* 低于优先级屏蔽阈值 */
+        if (best < 0 || id < best) best = id;
+    }
+    int line = (best >= 0 && (g->ctlr & 1)) ? 1 : 0;
+    if (line && !g->prev_line) emu64_raise_irq(g->e);
+    g->prev_line = line;
+    (void)g->sgi_pend;
+}
+
+static void gic_set_pending(struct gicv2 *g, int id) {
+    if (id < 0 || id >= 128) return;
+    g->pending[id >> 5] |= (1u << (id & 31));
+    gic_signal(g);
+}
+static void gic_clear_pending(struct gicv2 *g, int id) {
+    if (id < 0 || id >= 128) return;
+    g->pending[id >> 5] &= ~(1u << (id & 31));
+    gic_signal(g);
+}
+
+static int gicd_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct gicv2 *g = (struct gicv2 *)user;
+    (void)bytes;
+    if (off == 0x000) { *val = g->ctlr; return 0; }
+    if (off == 0x004) { *val = (1u << 5) | 0x0900u; return 0; }  /* TYPER: 32 IRQ/SPI */
+    if (off >= 0x400 && off < 0x500) { *val = g->priority[(off - 0x400) / 4]; return 0; }
+    if (off >= 0x100 && off < 0x180) { *val = g->enable[(off - 0x100) / 4]; return 0; }
+    if (off >= 0x200 && off < 0x280) { *val = g->pending[(off - 0x200) / 4]; return 0; }
+    *val = 0; return 0;
+}
+
+static int gicd_wr(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct gicv2 *g = (struct gicv2 *)user;
+    (void)bytes;
+    if (off == 0x000) { g->ctlr = (uint32_t)val; gic_signal(g); return 0; }
+    if (off >= 0x400 && off < 0x500) { g->priority[(off - 0x400) / 4] = (uint32_t)val; return 0; }
+    if (off >= 0x100 && off < 0x180) { g->enable[(off - 0x100) / 4] |= (uint32_t)val; gic_signal(g); return 0; }
+    if (off >= 0x180 && off < 0x200) { g->enable[(off - 0x180) / 4] &= ~(uint32_t)val; gic_signal(g); return 0; }
+    if (off >= 0x280 && off < 0x300) { g->pending[(off - 0x280) / 4] &= ~(uint32_t)val; gic_signal(g); return 0; }
+    return 0;
+}
+
+static int gicc_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct gicv2 *g = (struct gicv2 *)user;
+    (void)bytes;
+    switch (off) {
+        case 0x00: *val = g->ctlr; break;
+        case 0x04: *val = g->pmr; break;
+        case 0x08: *val = g->bpr; break;
+        case 0x0C: {   /* IAR：返回最高优先级已启用 pending 的中断号 */
+            int best = -1;
+            for (int id = 0; id < 128; id++)
+                if (((g->pending[id >> 5] >> (id & 31)) & 1) &&
+                    ((g->enable[id >> 5] >> (id & 31)) & 1) &&
+                    g->priority[id] >= g->pmr && (best < 0 || id < best)) best = id;
+            *val = (best < 0) ? 1023u : (uint32_t)best;   /* 1023 = spurious */
+            if (best >= 0) g->active[best >> 5] |= (1u << (best & 31));
+            break;
+        }
+        case 0x10: *val = 0; break;                       /* EOIR 读保留 */
+        case 0x14: *val = 0; break;                       /* RPR */
+        case 0x18: {                                      /* HPPIR */
+            int best = -1;
+            for (int id = 0; id < 128; id++)
+                if (((g->pending[id >> 5] >> (id & 31)) & 1) &&
+                    ((g->enable[id >> 5] >> (id & 31)) & 1) &&
+                    g->priority[id] >= g->pmr && (best < 0 || id < best)) best = id;
+            *val = (best < 0) ? 1023u : (uint32_t)best;
+            break;
+        }
+        default: *val = 0; break;
+    }
+    return 0;
+}
+
+static int gicc_wr(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct gicv2 *g = (struct gicv2 *)user;
+    (void)bytes;
+    switch (off) {
+        case 0x00: g->ctlr = (uint32_t)val; gic_signal(g); break;
+        case 0x04: g->pmr = (uint32_t)(val & 0xFF); gic_signal(g); break;
+        case 0x08: g->bpr = (uint32_t)(val & 7); break;
+        case 0x10: {   /* EOIR：仅结束 active；pending 是电平源状态，由设备驱动 */
+            uint32_t id = ((uint32_t)val) & 127u;
+            g->active[id >> 5] &= ~(1u << (id & 31));
+            gic_signal(g);
+            break;
+        }
+        default: break;
+    }
+    return 0;
+}
+
+/* ---------------- 机器本体 ---------------- */
+struct armemu_machine {
+    emu64 *e;
+    armemu_machine_cfg cfg;
+    struct pl011 uart;
+    struct sp804 t0, t1;
+    struct gicv2 gic;
+    uint32_t t0_ris, t1_ris;
+};
+
+static int tim_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct sp804 *t = (struct sp804 *)user;
+    (void)bytes;
+    switch (off) {
+        case T_LOAD: *val = t->load; break;
+        case T_VALUE: *val = t->value; break;
+        case T_CTRL: *val = t->control; break;
+        case T_BGLOAD: *val = t->bgload; break;
+        case T_RIS: *val = 0; break;               /* RIS/MIS 由 machine 汇总 */
+        default: *val = 0; break;
+    }
+    return 0;
+}
+
+static int tim_wr(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct sp804 *t = (struct sp804 *)user;
+    (void)bytes;
+    switch (off) {
+        case T_LOAD: t->load = (uint32_t)val; break;
+        case T_VALUE: t->value = (uint32_t)val; break;
+        case T_CTRL: t->control = (uint32_t)val;
+                       t->last_cycles = t->e->cycles;
+                       if ((val & TCTRL_ENABLE) && t->value == 0) t->value = t->load ? t->load : 1;
+                       break;
+        case T_BGLOAD: t->bgload = (uint32_t)val; break;
+        case T_INTCLR: break;                       /* 清中断动作在 machine 层 */
+        default: break;
+    }
+    return 0;
+}
+
+/* RIS 由 machine 维护，包一层：把 timer 结构挂到 machine 的 ris 上 */
+struct timer_ctx { struct sp804 *t; uint32_t *ris; int irq_id; struct gicv2 *gic; };
+
+static int tim_rd2(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct timer_ctx *c = (struct timer_ctx *)user;
+    if (off == T_RIS) { *val = *c->ris; return 0; }
+    if (off == T_MIS) { *val = (*c->ris & (c->t->control & TCTRL_IRQENA ? 1u : 0)); return 0; }
+    return tim_rd(off, bytes, val, c->t);
+}
+static int tim_wr2(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct timer_ctx *c = (struct timer_ctx *)user;
+    if (off == T_INTCLR) {
+        *c->ris = 0;
+        gic_clear_pending(c->gic, c->irq_id);
+        return 0;
+    }
+    return tim_wr(off, bytes, val, c->t);
+}
+
+static void machine_step(void *user) {
+    struct armemu_machine *m = (struct armemu_machine *)user;
+    uint64_t now = m->e->cycles;
+
+    timer_tick(&m->t0, now);
+    timer_tick(&m->t1, now);
+
+    if (m->t0.expired) { m->t0.expired = 0; m->t0_ris = 1; }
+    if (m->t1.expired) { m->t1.expired = 0; m->t1_ris = 1; }
+
+    if ((m->t0.control & TCTRL_IRQENA) && m->t0_ris)
+        gic_set_pending(&m->gic, ARMEMU_IRQ_TIMER0);
+    if ((m->uart.rx_head != m->uart.rx_tail) && (m->uart.imsc & 0x1))
+        gic_set_pending(&m->gic, ARMEMU_IRQ_UART0);
+    else if (m->uart.rx_head == m->uart.rx_tail)
+        gic_clear_pending(&m->gic, ARMEMU_IRQ_UART0);
+}
+
+armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
+    struct armemu_machine *m = (struct armemu_machine *)calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->e = e;
+    if (cfg) m->cfg = *cfg;
+    else {
+        m->cfg.uart_base  = 0x09000000ull;
+        m->cfg.timer_base = 0x0A000000ull;
+        m->cfg.gicd_base  = 0x08000000ull;
+        m->cfg.gicc_base  = 0x08010000ull;
+    }
+    m->uart.e = e;
+    m->t0.e = e; m->t1.e = e; m->gic.e = e;
+    m->t0.last_cycles = e->cycles; m->t1.last_cycles = e->cycles;
+
+    emu64_add_mmio(e, m->cfg.uart_base, m->cfg.uart_base + 0x1000,
+                   uart_rd, uart_wr, &m->uart);
+
+    static struct timer_ctx c0, c1;   /* 静态：与 machine 同生命周期 */
+    c0.t = &m->t0; c0.ris = &m->t0_ris; c0.irq_id = ARMEMU_IRQ_TIMER0; c0.gic = &m->gic;
+    c1.t = &m->t1; c1.ris = &m->t1_ris; c1.irq_id = 37; c1.gic = &m->gic;
+    emu64_add_mmio(e, m->cfg.timer_base, m->cfg.timer_base + 0x100,
+                   tim_rd2, tim_wr2, &c0);
+    emu64_add_mmio(e, m->cfg.timer_base + 0x100, m->cfg.timer_base + 0x200,
+                   tim_rd2, tim_wr2, &c1);
+
+    emu64_add_mmio(e, m->cfg.gicd_base, m->cfg.gicd_base + 0x1000,
+                   gicd_rd, gicd_wr, &m->gic);
+    emu64_add_mmio(e, m->cfg.gicc_base, m->cfg.gicc_base + 0x1000,
+                   gicc_rd, gicc_wr, &m->gic);
+
+    emu64_set_step_hook(e, machine_step, m);
+    return m;
+}
+
+void armemu_machine_free(struct armemu_machine *m) {
+    if (!m) return;
+    emu64_set_step_hook(m->e, NULL, NULL);
+    free(m);
+}
+
+armemu_machine *armemu_machine_default(emu64 *e) {
+    return armemu_machine_new(e, NULL);
+}
+
+int armemu_uart_putc(struct armemu_machine *m, char ch) {
+    uart_pushto_rx(&m->uart, ch);
+    return 0;
+}
+
+int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out) {
+    if (!m || !name || !out) return -1;
+    if (!strcmp(name, "t0.value"))  { *out = m->t0.value; return 0; }
+    if (!strcmp(name, "t0.control")){ *out = m->t0.control; return 0; }
+    if (!strcmp(name, "t0.ris"))    { *out = m->t0_ris; return 0; }
+    if (!strcmp(name, "t0.load"))   { *out = m->t0.load; return 0; }
+    if (!strcmp(name, "t0.expired")){ *out = m->t0.expired; return 0; }
+    if (!strcmp(name, "gic.ctlr"))  { *out = m->gic.ctlr; return 0; }
+    if (!strcmp(name, "gic.pmr"))   { *out = m->gic.pmr; return 0; }
+    if (!strncmp(name, "gic.pending.", 12)) { int i = atoi(name + 12); *out = (i<4)?m->gic.pending[i]:0; return 0; }
+    if (!strncmp(name, "gic.enable.", 11))  { int i = atoi(name + 11); *out = (i<4)?m->gic.enable[i]:0; return 0; }
+    if (!strncmp(name, "gic.active.", 11))  { int i = atoi(name + 11); *out = (i<4)?m->gic.active[i]:0; return 0; }
+    return -1;
+}
