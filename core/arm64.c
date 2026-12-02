@@ -36,9 +36,12 @@ emu64 *emu64_new(size_t mem_size) {
     if (!e->mem) { free(e); return NULL; }
     e->el = 1;
     e->sp[1] = mem_size; /* 栈顶放内存末尾 */
-    /* 内核 early 定时器初始化读 CNTFRQ（原为 0 会导致延迟算链异常）；
-     * 取 1GHz：与「1 tick = 1 条指令」的计数推进一一对应（ns↔tick 等价） */
-    e->cntfrq_el0 = 1000000000ull;
+    /* 内核 early 定时器初始化读 CNTFRQ（原为 0 会导致延迟算链异常）。
+     * r26：取 54MHz（BCM2711/Cortex-A72 真实平台值）。原 1GHz 使
+     * udelay(N µs) 需 N×1000 条指令——PCI quirks/驱动探测的延迟循环
+     * 占 50 亿预算的 83%（diag_hist26 实测），54MHz 将其降 ~18 倍；
+     * 计数推进仍是 1 tick = 1 条指令。 */
+    e->cntfrq_el0 = 54000000ull;
 
     /* 注册系统寄存器：编码为 clang(--target=aarch64-linux-gnu) 实测基准值。
      * mrs/msr 模式的低 5 位由 Rt 占用；比较时统一清掉后再匹配。 */
