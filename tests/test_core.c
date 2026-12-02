@@ -1379,6 +1379,43 @@ static void test_contextidr(void) {
 
 /* r23：EXTR 移位量纠偏（lsb 在 bits15:10，旧实现误取 bits21:16=Rm/N 域；
  * 内核 link_path_walk 实测 extr x5,x5,x2,#32 = 0x93C280A5） */
+/* r23：寄存器偏移符号扩展加载 opc=3（Wt）形式——内核 refresh_zone_stat_thresholds
+ * 实测 ldrsb w0,[x3,x1]=0x38E16860，旧实现无条件拒绝 opc=3 → 非法指令停机。
+ * capstone 对拍真值表：opc=3,size<2 合法；opc=2,size=3=PRFM；opc=3,size>=2 未定义。 */
+static void test_ldrsb_regoff_wt(void) {
+    printf("== test_ldrsb_regoff_wt\n");
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    mem[0x8000] = 0x80; mem[0x8001] = 0x7F; mem[0x8002] = 0x80;
+    emit(&p, movz(1, 3, 0x8000, 0));
+    emit(&p, movz(1, 1, 0, 0));             /* x1 = 0 */
+    emit(&p, 0x38E16869u);                  /* ldrsb w9,[x3,x1] → 0xFFFFFF80（目标避开 x0） */
+    emit(&p, movz(1, 1, 1, 0));             /* x1 = 1（偏移寄存器） */
+    emit(&p, 0x38E16862u);                  /* ldrsb w2,[x3,x1]（x3+1=0x7F）→ 0x7F */
+    emit(&p, movz(1, 1, 0, 0));             /* x1 = 0 */
+    emit(&p, 0x38A16864u);                  /* ldrsb x4,[x3,x1]（opc=2 Xt）→ 符号扩展全 64 位 */
+    emit(&p, 0xF8A16860u);                  /* prfm pldl1keep,[x3,x1] → NOP */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0xFFFFFF80ull, "ldrsb w9,[x3,x1]：负字节符号扩展+高 32 位清零");
+    CHECK(emu64_reg(e, 2) == 0x7Full, "ldrsb w2,[x3,x1]：正字节");
+    CHECK(emu64_reg(e, 4) == 0xFFFFFFFFFFFFFF80ull, "ldrsb x4（opc=2）：64 位符号扩展");
+    emu64_free(e);
+
+    /* 反向：opc=3,size=2 未定义组合必须拒绝 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 3, 0x8000, 0));
+    emit(&q, 0xB8E16860u);                  /* opc=3,size=2 未定义 */
+    emit_exit(&q);
+    if (emu64_load(e, q.buf, q.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100000);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "opc=3,size=2 未定义组合拒绝");
+    emu64_free(e);
+}
+
 static void test_extr(void) {
     printf("== test_extr\n");
     emu64 *e = mk();
@@ -1403,6 +1440,37 @@ static void test_extr(void) {
           "extr #32 拼接取位（Rn 高段/Rm 低段）");
     CHECK(emu64_reg(e, 4) == 0xCAF82233BEEFDEADull,
           "ror 别名（extr Rn=Rm, lsb=16）右旋 16");
+    emu64_free(e);
+}
+
+/* r23：32 位 ASR（移位寄存器逻辑组）符号扩展位纠偏——
+ * 内核 bpf JIT check_imm 编译形态 mvn w0,w3,asr #25（vmlinux 实测 0x2AA367E0，
+ * bpf_jit_comp.c check_imm(26)：~(jmp_offset asr 25)，负偏移 -39 须得 0）。
+ * 旧实现 32 位 ASR 从 bit63 符号扩展 → 0xFFFFFFD9>>25=0 → ~0≠0 → JIT 误报 out of range */
+static void test_mvn_asr32(void) {
+    printf("== test_mvn_asr32\n");
+    emu64 *e = mk();
+    prog p = {0};
+    /* x3 = 0x00000000FFFFFFD9（低 32 位为负值 -39，高 64 位干净） */
+    emit(&p, movz(1, 3, 0xFFD9, 0));
+    emit(&p, movk(1, 3, 0xFFFF, 1));
+    emit(&p, 0x2AA367E9u);                  /* mvn w9, w3, asr #25（目标避开 x0：exit 序列会覆写） */
+    emit(&p, movz(1, 4, 0x4000, 0));        /* w4 = 0x40000000（正数越过 2^25） */
+    emit(&p, movk(1, 4, 0x400, 1));
+    emit(&p, 0x2AA467E4u);                  /* mvn w4, w4, asr #25 → ~(2)=0xFFFFFFFD */
+    /* 反向：x5 高 64 位脏值不得影响 32 位 ASR */
+    emit(&p, movz(1, 5, 0xFFD9, 0));
+    emit(&p, movk(1, 5, 0xFFFF, 1));
+    emit(&p, movk(1, 5, 0xDEAD, 2));        /* x5 = 0xDEAD_FFFFFFD9 */
+    emit(&p, 0x2AA567E5u);                  /* mvn w5,w5,asr#25（Rm=Rd=5） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 9) == 0,
+          "mvn w9,w3,asr#25：-39 asr 25 = -1 → ~(-1) = 0（内核 JIT 校验路径）");
+    CHECK(emu64_reg(e, 4) == 0xFFFFFFFDull,
+          "mvn 正向：2^30 asr 25 = 2 → ~2 = 0xFFFFFFFD");
+    CHECK(emu64_reg(e, 5) == 0,
+          "32 位 ASR 忽略高 32 位脏值（0xDEAD_FFFFFFD9 同样得 0）");
     emu64_free(e);
 }
 
@@ -1431,6 +1499,8 @@ int main(void) {    test_add_sp_reg();
     test_tpidrro();
     test_contextidr();
     test_extr();
+    test_mvn_asr32();
+    test_ldrsb_regoff_wt();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

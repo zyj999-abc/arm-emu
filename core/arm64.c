@@ -117,8 +117,11 @@ emu64 *emu64_new(size_t mem_size) {
     /* contextidr_el1：内核 tls_thread_switch 实测编码 msr=0xD518D020（CRn=13,CRm=0,op2=1，
      * r21 前误注册为 CRm=1/op2=0 的 0xD518D100 → MSR 非法指令停机） */
     REG("contextidr_el1",  0xD538D020u, 0xD518D020u, &e->contextidr_el1);
-    REG("osdlr_el1",       0xD5381C20u, 0xD5181C20u, &e->osdlr_el1);
-    REG("oslar_el1",       0, 0xD5181C00u,           &e->oslar_el1);
+    /* osdlr/oslar：内核 clear_os_lock 实测 msr osdlr_el1,xzr=0xD510139F、
+     * oslar_el1,xzr=0xD510109F（CRn=1,CRm=0,op2=4 组；r10 误注册为
+     * 0xD5181C20/0xD5181C00 → debug-monitors.c:127 首次命中即非法指令） */
+    REG("osdlr_el1",       0xD5301380u, 0xD5101380u, &e->osdlr_el1);
+    REG("oslar_el1",       0, 0xD5101080u,           &e->oslar_el1);
     REG("apiakeylo_el1",   0, 0xD5182100u, &e->apiakeylo_el1);
     REG("apiakeyhi_el1",   0, 0xD5182120u, &e->apiakeyhi_el1);
     REG("dczid_el0",       0xD53B00E0u, 0, &e->dczid_el0);
@@ -336,7 +339,10 @@ static uint64_t do_shift(uint64_t v, int type, int amt, int is64) {
     switch (type) {
         case 0: v = v << amt; break;                        /* LSL */
         case 1: v = v >> amt; break;                        /* LSR */
-        case 2: v = (uint64_t)(((int64_t)v) >> amt); break; /* ASR */
+        case 2:                                    /* ASR：32 位须按 bit31 符号扩展 */
+            if (is64) v = (uint64_t)(((int64_t)v) >> amt);
+            else      v = (uint64_t)((int64_t)(int32_t)v >> amt);
+            break;
         case 3:                                          /* ROR */
             amt &= (is64 ? 63 : 31);
             v = (v >> amt) | (v << ((is64 ? 64 : 32) - amt));
@@ -1216,7 +1222,9 @@ static int step(emu64 *e) {
         uint32_t rm = fld(insn, 20, 16);
         uint32_t option = (insn >> 13) & 7, sbit = (insn >> 12) & 1;
         uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
-        if (opc == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        /* opc=3 仅 size<2 合法（ldrsb/ldrsh Wt，内核 vmstat ldrsb w0,[x3,x1]=0x38E16860 实测）；
+         * opc=3,size>=2 未定义；opc=2,size=3 为 PRFM（NOP，同 r20 imm9 形式）。 */
+        if (opc == 3 && size >= 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int bytes = (size == 0) ? 1 : (size == 1) ? 2 : (size == 2) ? 4 : 8;
         int shamt = (size == 3) ? 3 : (size == 2) ? 2 : (size == 1) ? 1 : 0;
         uint64_t off = rd_r(e, rm) & mask;
@@ -1238,6 +1246,8 @@ static int step(emu64 *e) {
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             if (size == 2) v &= 0xFFFFFFFFu;
             rd_w(e, rt, v);
+        } else if (opc == 2 && size == 3) { /* PRFM：NOP（capstone 对拍 prfm pldl1keep） */
+            e->pc = next; return 0;
         } else if (opc == 2 || opc == 3) { /* LDRSB/LDRSH/LDRSW：opc=2→Xt 64 位，opc=3→Wt 32 位 */
             uint64_t v = 0;
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
