@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-02（A 账号 r21：DC ZVA/TVAL/tpidrro/contextidr 四连修复，内核越过 prepare_lsm/LSM 全家推进到 VFS link_path_walk；新卡点=link_path_walk err=3 毒指针 x22）
+> 最近更新：2026-12-02（B 账号 r23：EXTR 位段收尾 + BPF JIT imm=-39 误报三连根因闭环（32 位 ASR 符号扩展/osdlr-oslar 编码/寄存器偏移 opc=3），内核越过 ptp_classifier_init/clear_os_lock/vmstat 推进至 mod_node_state 正常执行（时间片耗尽 err=0）；下轮加大 --max 向 Run /init 推进）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,17 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-02 · B 账号（r23）· **🖥️ EXTR 收尾 + BPF 卡点三连根因闭环（32 位 ASR 符号扩展位 + osdlr/oslar 编码 + 寄存器偏移 opc=3）：内核越过 ptp_classifier_init/clear_os_lock/vmstat 推进至 mod_node_state 正常执行（100 亿条时间片耗尽 err=0，无 BUG/非法指令）**。Run /init 未达成。commit `c4644ac`（EXTR）+ `aea2196`（BPF 三连）。
+  ① EXTR 收尾（r22 遗留）：imr 位段从 bits21:16 纠正为 bits15:10（内核 link_path_walk 实测 extr x5,x5,x2,#32=0x93C280A5），补 test_extr（extr 拼接 + ROR 别名 extr Rn=Rm，lsb 在 bits15:10——首版手推 ROR 编码 imms=0x3F 错两次，以内核实测为准）。make check 全绿后提交。
+  ② BPF 卡点定位（探针 tools/diag_bpf22复用：bpf_convert_filter 循环头尾/JMPOFF 点观测）：内核报 `bpf_jit: [20] imm=-39 out of range` → 反汇编带符号 vmlinux 定位 check_imm 宏（arch/arm64/net/bpf_jit_comp.c）编译形态在 build_body（非 bpf_int_jit_compile）内，负数路径 = `mvn w0,w3,asr #25`（0x2AA367E0 实测）。**数学上 imm=-39 不可能触发**（~(-39)>>25=38>>19/26=0）→ 判定模拟器算错。
+  ③ 根因 1（core/arm64.c do_shift）：ASR 32 位形式 `(int64_t)v>>amt` 从 bit63 符号扩展，未按 bit31——`mvn w0,w3,asr #25` 遇 0xFFFFFFD9 得 +0 而非 -1，~0≠0 → 内核 JIT 校验误报 out of range → BUG_ON。修复：is64=0 时先 (int32_t) 符号扩展再移位。
+  ④ 根因 2：clear_os_lock（debug-monitors.c:127）`msr osdlr_el1,xzr=0xD510139F/oslar_el1=0xD510109F`（内核实测），r10 注册键 0xD5181C20/0xD5181C00 元组（CRm/op2）全错 → 非法指令。纠偏为 0xD5301380/0xD5101380、0xD5101080。
+  ⑤ 根因 3：refresh_zone_stat_thresholds（vmstat.c:299）`ldrsb w0,[x3,x1]=0x38E16860` 被寄存器偏移访存块的 `opc==3 无条件拒绝` 挡住（块内 opc=3 Wt 分支成死代码）。capstone 真值表对拍：opc=3,size<2 合法（ldrsb/ldrsh Wt）、opc=2,size=3=PRFM、opc=3,size>=2 未定义。修复：门限收紧 + PRFM regoff 形式 NOP。
+  ⑥ 双向单测：test_mvn_asr32（内核 JIT 校验路径 0/脏高 32 位反向）、test_ldrsb_regoff_wt（ldrsb Wt 符号扩展/PRFM NOP/opc=3,size=2 拒绝）。教训重申：**emit_exit 的 movz x0,#0x18 覆写 x0，被测目标勿用 x0**（r12/r23 两踩）。
+  ⑦ 实测链：diag-r23a（复现 BPF 卡点）→ r23b（ASR 修复后越过 BPF，停 clear_os_lock）→ r23c/d（osdlr 纠偏后停 vmstat ldrsb；注意 diag 探针需 clang 手动重编，make cli 不覆盖）→ **r23e（全链修复后 rc=1 err=0 时间片耗尽 @mod_node_state，正常执行）**。
+  ⑧ 下轮起点：①内核在 vmstat mod_node_state 段正常执行但 100 亿条预算耗尽——加大 --max（或先查该处是否有低效空转：PC 直方图确认 mod_node_state 是否热点循环），向 initramfs unpack / Run /init 推进；②注意 diag 探针为 clang 手动编译，改 C 后必须重编探针再验证（r23c 空跑一轮的教训）；③途中缺指令/寄存器按「探针→语义缺口→双向单测→boot 回归」同法闭环。
+  证据：build/diag-r23a..e.log（诊断+回归链）、build/boot-r22a.log（r22 卡点复现）、tests/test_core.c（test_extr/test_mvn_asr32/test_ldrsb_regoff_wt）。
+
 - 2026-12-02 · A 账号（r21）· **🖥️ 四连根因闭环（arch timer TVAL 差值语义 + DC ZVA 缺失 + tpidrro_el0 MSR 缺失 + contextidr_el1 编码错误）：内核越过 prepare_lsm/LSM 全家 → SMP up → VFS 路径解析推进**。未达成 L3 收尾（Run /init）。
   ① 新卡点定位与修复链（探针 tools/diag_lsm21.c：mem hook 盯毒值写入 + step hook 抓毒值消费指令 + 故障时寄存器/页表 dump + 目标地址访问历史）：prepare_lsm 毒指针 x19=0x430372b44363b6b7 是 **SLUB set_freepointer 写入的 freelist 编码指针**（pc=0xffff80000836acf8，写 VA 0xffff00000256dac0），被 ordered_lsm_init 的 kcalloc 数组首元素读走——即 kmalloc 清零未生效。
   ② 根因 1（core/arm64.c）：内核 memset 零填充大路径（size≥0x80 且 dczid DZP=0）用 **DC ZVA**（vmlinux 实测编码 0xD50B7420|Rt，mem 中 `dc zva,x8`@0x8c8e82c），r20 把 DC/IC/TLBI 族全当 NOP → kcalloc 数组从未清零，残留 freelist 编码值成毒指针。修复：DC ZVA 按 dczid BS=4 → 64B 对齐块写零（走 mmu_walk 翻译）。双向单测 test_dc_zva（块内清零/块外保留）。
