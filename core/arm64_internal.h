@@ -61,6 +61,10 @@ struct emu64 {
     /* r26：SIMD/FP 寄存器文件 v0-v31（128 位/个）——内核 fpsimd_save/load_state
      * 的 LDP/STP q 形式与用户态 NEON 使用；fpcr/fpsr 走 sysreg 表 */
     uint8_t  fregs[32][16];
+    /* r26：EL0 同步异常注入（用户页按需分页）——FAR/ESR_EL1 与“已注入”标记
+     * （emu64_run 见 1 则从异常向量续跑而非停机） */
+    uint64_t far_el1, esr_el1;
+    int      abort_injected;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
     uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
     uint64_t sp_el0;

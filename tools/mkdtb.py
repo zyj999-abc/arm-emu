@@ -79,6 +79,10 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     st += node_open(b"chosen\0")
     st += prop("bootargs", bootargs.encode() + b"\0")
     st += prop("stdout-path", b"uart0\0")
+    # initrd 占位（r26）：boot.c armemu_boot_setup_initrd 运行期原地回填实际地址。
+    # 无 initrd 时保持 0/0，内核按无 initrd 处理（沿用旧 DTB 语义）
+    st += prop("linux,initrd-start", b"\0" * 8)
+    st += prop("linux,initrd-end", b"\0" * 8)
     st += u32(FDT_END_NODE)
 
     # /soc

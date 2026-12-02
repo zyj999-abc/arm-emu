@@ -56,6 +56,9 @@ emu64 *emu64_new(size_t mem_size) {
     REG("mair_el1",    0xD538A200u, 0xD518A200u, &e->mair_el1);
     REG("vbar_el1",    0xD538C000u, 0xD518C000u, &e->vbar_el1);
     REG("cntfrq_el0",  0xD53BE000u, 0xD51BE000u, &e->cntfrq_el0);
+    /* r26：EL0 页错误注入所需——内核缺页处理读 FAR_EL1/ESR_EL1 */
+    REG("far_el1",     0xD5388600u, 0xD5188600u, &e->far_el1);
+    REG("esr_el1",     0xD5388280u, 0xD5188280u, &e->esr_el1);
     REG("cntpct_el0",  0xD53BE020u, 0,            &e->cntpct_el0);
     REG("cntvct_el0",  0xD53BE040u, 0,            &e->cntvct_el0);
     /* architected timer寄存器族（r20：内核 arch_timer 实测编码对拍——
@@ -226,6 +229,7 @@ void emu64_on_output(emu64 *e, armemu_output_fn cb, void *user) { e->out_cb = cb
  * 注意不能写成 VA & 0x7FFFFFFF：那会保留 VA 低 32 位里的 0x08000000 位，
  * 使所有内核 VA 访存偏高 128MB（曾致 head.S 的 RELA 重定位写入全部丢失）。 */
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr);
+static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec);
 
 /* L3.2-B 客户机页表遍历（VMSA 简化模型）：SCTLR_EL1.M=1 后内核已启用自身页表，
  * 访问 vmemmap/线性映射等非恒等 VA 区间必须真实遍历 TTBR 指向的页表。
@@ -279,7 +283,14 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     uint64_t va = addr;
     int walked = 0;
     if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
-    else addr = mmu_boot_translate(e, addr);
+    else {
+        /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
+        if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
+            take_sync_abort(e, va, 0, 0x24);
+            return -2;   /* “已注入”标记：emu64_run 从异常向量续跑 */
+        }
+        addr = mmu_boot_translate(e, addr);
+    }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, 0, 0, walked);
     for (int i = 0; i < e->nregions; i++) {
@@ -299,7 +310,14 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     uint64_t va = addr;
     int walked = 0;
     if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
-    else addr = mmu_boot_translate(e, addr);
+    else {
+        /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
+        if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
+            take_sync_abort(e, va, 1, 0x24);
+            return -2;
+        }
+        addr = mmu_boot_translate(e, addr);
+    }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
     for (int i = 0; i < e->nregions; i++) {
@@ -406,7 +424,35 @@ static void semihost(emu64 *e) {
 }
 
 /* ---------- 单步执行 ---------- */
+
+/* r26：EL0 同步异常注入（用户页按需分页）——内核缺页处理映射页面后 ERET 回来。
+ * EC：0x20=来自低 EL 的指令中止，0x24=来自低 EL 的数据中止；DFSC/FSC=0x05
+ * （level 0 翻译错误）；FAR_EL1=故障 VA。 */
+static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec) {
+    int cur = e->el & 3;
+    uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
+                  | ((uint64_t)((e->daif & 0xF)) << 6)
+                  | (uint64_t)(cur & 0xF);
+    e->elr_el[1] = e->pc;
+    e->spsr_el[1] = spsr;
+    e->far_el1 = va;
+    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | 0x5;
+    e->el = 1;
+    e->pc = e->vbar_el1 + 0x400;   /* 从更低 EL 来的同步异常向量 */
+    e->daif |= 0xF;                /* 入口屏蔽 D/A/I/F（内核自行恢复） */
+    e->abort_injected = 1;
+}
+
 static int step(emu64 *e) {
+    /* r26：EL0 用户 VA 翻译失败 → 注入同步异常（内核按需分页后 ERET 回来），
+     * 不得走 legacy 恒等回落（那会读到全 0 当指令执行）。 */
+    if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
+        uint64_t fpa;
+        if (mmu_walk(e, e->pc, &fpa) != 0) {
+            take_sync_abort(e, e->pc, 0, 0x20);   /* 指令中止 */
+            return -1;   /* emu64_run 见 abort_injected 从异常向量续跑 */
+        }
+    }
     uint64_t pa = mmu_boot_translate(e, e->pc);
     if (pa + 4 > e->memsz) {
         e->last_err = ARMEMU_ERR_FETCH_FAULT;
@@ -572,9 +618,9 @@ static int step(emu64 *e) {
         uint64_t target = e->elr_el[e->el & 3]; /* 先取当前 EL 的 ELR，再降级 */
         e->nzcv = (uint32_t)((s >> 28) & 0xF);
         e->daif = (uint64_t)((s >> 6) & 0xF);
-        /* SPSR.M[3:2] 编码异常级：0b00=EL0（回落 EL1），0b01=EL1，0b10=EL2 */
+        /* SPSR.M[3:2] 编码异常级：0b00=EL0（用户态，r26 起允许）、0b01=EL1、0b10=EL2 */
         uint8_t el_new = (uint8_t)((m >> 2) & 3);
-        e->el = el_new ? el_new : 1;
+        e->el = el_new;
         e->pc = target;
         return 0;
     }
@@ -1510,7 +1556,11 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     e->last_err = ARMEMU_OK;
     for (uint64_t i = 0; i < max_insns; i++) {
         if (e->halted) return 0;              /* semihosting SYS_EXIT 停机 */
-        if (step(e) != 0) return -1;
+        if (step(e) != 0) {
+            /* r26：EL0 同步异常已注入（pc 已指向异常向量）→ 从向量续跑 */
+            if (e->abort_injected) { e->abort_injected = 0; continue; }
+            return -1;
+        }
         e->cycles++;
         /* 架构计数器随执行推进：内核 __delay/udelay 空转轮询 cntvct_el0，
          * 计数值恒 0 会使延迟循环永不退出（r12 卡点实测） */

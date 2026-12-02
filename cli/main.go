@@ -52,8 +52,9 @@ func usage() {
   armemu run <binary> [--base 0x1000] [--mem 1048576] [--max 1000000] [--regs]
     binary  原始机器码文件（如 tools/programs/*.asm 经 asm.py 汇编产物）
   --regs   额外打印所有寄存器
-  armemu boot <Image> [--dtb build/board.dtb] [--max 200000000] [--trace 10000]
-    Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）`)
+  armemu boot <Image> [--dtb build/board.dtb] [--initrd build/initramfs.cpio] [--max 200000000] [--trace 10000]
+    Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）
+    --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）`)
 	os.Exit(2)
 }
 
@@ -70,6 +71,7 @@ func parseU64(s string) uint64 {
 func bootCmd(args []string) {
 	path := args[0]
 	dtbPath, maxInsns := "", uint64(200_000_000)
+	initrdPath := ""
 	traceEvery := uint64(0)
 	memsize := uint64(1 << 30) + uint64(64<<20) /* DRAM 基址 0x40000000 + Image/DTB 空间 */
 	for i := 1; i < len(args); i++ {
@@ -77,6 +79,9 @@ func bootCmd(args []string) {
 		case "--dtb":
 			i++
 			dtbPath = args[i]
+		case "--initrd":
+			i++
+			initrdPath = args[i]
 		case "--max":
 			i++
 			maxInsns = parseU64(args[i])
@@ -102,6 +107,13 @@ func bootCmd(args []string) {
 			os.Exit(1)
 		}
 	}
+	var initrd []byte
+	if initrdPath != "" {
+		if initrd, err = os.ReadFile(initrdPath); err != nil {
+			fmt.Fprintln(os.Stderr, "读取 initrd 失败:", err)
+			os.Exit(1)
+		}
+	}
 
 	e := C.emu64_new(C.size_t(memsize))
 	if e == nil {
@@ -122,8 +134,14 @@ func bootCmd(args []string) {
 	C.armemu_reset_capture()
 	C.armemu_setup_capture(e)
 	var entry C.uint64_t
-	if C.armemu_boot_setup(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
-		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)), &entry) != 0 {
+	var cinitrd uintptr
+	if len(initrd) > 0 {
+		cinitrd = uintptr(C.CBytes(initrd))
+		defer C.free(unsafe.Pointer(cinitrd))
+	}
+	if C.armemu_boot_setup_initrd(e, (*C.uint8_t)(cimg), C.size_t(len(img)),
+		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)),
+		(*C.uint8_t)(unsafe.Pointer(cinitrd)), C.size_t(len(initrd)), &entry) != 0 {
 		fmt.Fprintln(os.Stderr, "Image 头校验失败或内存不足")
 		os.Exit(1)
 	}

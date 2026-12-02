@@ -1,5 +1,6 @@
 /* test_core.c — arm64 内核单元测试（手工编码，编码公式均与 clang aarch64 基准一致） */
 #include "../core/arm64.h"
+#include "../core/arm64_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1524,6 +1525,46 @@ static void test_simd_ldp_stp(void) {
     emu64_free(e);
 }
 
+static void test_el0_fault(void) {
+    printf("== test_el0_fault\n");
+    emu64 *e = mk();
+    /* EL0 数据缺页 → 同步异常注入（r26）：内核按需分页依赖此路径。
+     * 最小页表：L0@0x20000 → L1@0x21000 → L2@0x22000 → L3@0x23000，
+     * 只映射代码页 VA 0x1000；数据 VA 0x5000 缺页。 */
+    prog p = {0};
+    emit(&p, movz(1, 4, 5, 0));             /* movz x4,#5 */
+    emit(&p, movz(1, 6, 0x5000, 0));        /* x6 = 0x5000（缺页 VA） */
+    emit(&p, 0xF90000C4u);                  /* str x4,[x6]（Rn=6 对拍：0xF9000000|6<<5|4） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;                      /* MMU 开 */
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;                              /* 用户态 */
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096);
+    memset(l1, 0, 4096);
+    memset(l2, 0, 4096);
+    memset(l3, 0, 4096);
+    l0[0] = 0x21003;                        /* table */
+    l1[0] = 0x22003;
+    l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;    /* VA 0x1000 → PA 0x1000 */
+    /* 异常向量：出口程序（halted 收尾） */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "EL0 缺页 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 缺页 VA");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x5),
+          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x05");
+    CHECK(emu64_pc(e) == 0, "SYS_EXIT 停机（pc=0 约定）");
+    emu64_free(e);
+}
+
 static void test_bfi_top(void) {
     printf("== test_bfi_top\n");
     emu64 *e = mk();
@@ -1689,6 +1730,7 @@ int main(void) {    test_add_sp_reg();
     test_adc_sbc();
     test_bfi_top();
     test_ldtr_sttr();
+    test_el0_fault();
     test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;

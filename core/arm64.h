@@ -87,6 +87,13 @@ int     armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_in
  * 成功返回 0 并把内核入口写入 *entry，失败返回 -1 */
 int     armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
                           const uint8_t *dtb, size_t dtb_size, uint64_t *entry);
+/* r26：在 armemu_boot_setup 基础上装载 initramfs（放 DTB 后 2MB 对齐处）并
+ * 回填 DTB /chosen 的 linux,initrd-start/end。initrd 为 NULL/0 时等价
+ * armemu_boot_setup。失败返回 -1 */
+int     armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
+                                 const uint8_t *dtb, size_t dtb_size,
+                                 const uint8_t *initrd, size_t initrd_size,
+                                 uint64_t *entry);
 /* 解析 DTB /memory@* 节点声明的 DRAM 基址与大小（mkdtb 约定：reg=2×u64 BE）；
  * 找不到返回 -1。boot_setup 用它校验 guest RAM 不超出后备内存（r14 根因防护） */
 int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,

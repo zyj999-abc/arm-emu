@@ -55,10 +55,15 @@ int main(int argc, char **argv) {
     f = fopen("build/board.dtb", "rb"); fseek(f, 0, SEEK_END); long dsz = ftell(f);
     fseek(f, 0, SEEK_SET);
     unsigned char *dtb = malloc(dsz); if (fread(dtb, 1, dsz, f) <= 0) return 1; fclose(f);
+    f = fopen("build/initramfs.cpio", "rb"); fseek(f, 0, SEEK_END); long isz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *ird = malloc(isz); if (fread(ird, 1, isz, f) <= 0) return 1; fclose(f);
     emu64 *e = emu64_new(0x44000000);
     emu64_on_output(e, NULL, NULL);
     unsigned long long entry;
-    if (armemu_boot_setup(e, img, sz, dtb, dsz, &entry) != 0) { printf("setup fail\n"); return 1; }
+    if (armemu_boot_setup_initrd(e, img, sz, dtb, dsz, ird, isz, &entry) != 0) {
+        printf("setup fail\n"); return 1;
+    }
     emu64_set_step_hook(e, hook, e);
     int rc = emu64_run(e, entry, budget);
     printf("[rc=%d err=%d pc=%llx]\n", rc, emu64_last_error(e),

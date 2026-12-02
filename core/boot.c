@@ -251,3 +251,72 @@ void armemu_trace_every(emu64 *e, unsigned every) {
     g_trace.ud = e->out_user;
     emu64_set_step_hook(e, boot_trace_hook, e);
 }
+
+/* ---------- initrd 装载（r26：L3 收尾——VFS mount root panic 闭环） ----------
+ * 内核在 PCI quirks 后一路推进至 VFS 挂载根文件系统，因无 rootfs panic
+ * （diag_r26e 实测 fmt="VFS: Unable to mount root fs on %s"，panic 的
+ * mdelay 自旋循环是此前三次长跑停点的真正原因）。本函数在
+ * armemu_boot_setup 之后装载 initramfs 并回填 DTB /chosen 的
+ * linux,initrd-start/end（u64 BE，值需运行期确定故原地补丁）。 */
+static int fdt_patch_chosen_u64(uint8_t *dtb, size_t dtb_size,
+                                const char *name, uint64_t val) {
+    if (dtb_size < 40 + 16) return -1;
+    uint32_t struct_off = fdt_be32(dtb + 8);
+    uint32_t strings_off = fdt_be32(dtb + 12);   /* header: off_dt_strings@12（+16 是 off_mem_rsvmap） */
+    uint32_t struct_size = fdt_be32(dtb + 36);   /* header: size_dt_struct@36（+32 是 size_dt_strings） */
+    size_t nlen = strlen(name);
+    uint32_t off = struct_off, end = struct_off + struct_size;
+    while (off + 4 <= end && off + 4 <= dtb_size) {
+        uint32_t tok = fdt_be32(dtb + off);
+        off += 4;
+        if (tok == 9 /* FDT_END */) break;
+        if (tok == 1 /* FDT_BEGIN_NODE */) {
+            /* 跳过节点名（NUL 结尾 + 4 字节补齐） */
+            uint32_t p = off;
+            while (p < end && p < dtb_size && dtb[p] != 0) p++;
+            off = (p + 4) & ~(uint32_t)3;
+            continue;
+        }
+        if (tok == 2 /* FDT_END_NODE */) continue;
+        if (tok == 3 /* FDT_PROP */) {
+            if (off + 8 > dtb_size) return -1;
+            uint32_t vlen = fdt_be32(dtb + off);
+            uint32_t nameoff = fdt_be32(dtb + off + 4);
+            const char *s = (const char *)dtb + strings_off + nameoff;
+            if (vlen == 8 && strncmp(s, name, nlen) == 0 && s[nlen] == 0) {
+                dtb[off + 8 + 0] = (uint8_t)(val >> 56);
+                dtb[off + 8 + 1] = (uint8_t)(val >> 48);
+                dtb[off + 8 + 2] = (uint8_t)(val >> 40);
+                dtb[off + 8 + 3] = (uint8_t)(val >> 32);
+                dtb[off + 8 + 4] = (uint8_t)(val >> 24);
+                dtb[off + 8 + 5] = (uint8_t)(val >> 16);
+                dtb[off + 8 + 6] = (uint8_t)(val >> 8);
+                dtb[off + 8 + 7] = (uint8_t)val;
+                return 0;
+            }
+            /* PROP：4 + 8 + vlen + pad4 */
+            off += 8 + vlen;
+            off = (off + 3) & ~(uint32_t)3;
+        }
+    }
+    return -1;
+}
+
+int armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
+                             const uint8_t *dtb, size_t dtb_size,
+                             const uint8_t *initrd, size_t initrd_size,
+                             uint64_t *entry) {
+    if (armemu_boot_setup(e, img, size, dtb, dtb_size, entry) != 0) return -1;
+    if (!initrd || !initrd_size) return 0;
+    /* initrd 放 DTB 之后 2MB 对齐处，须落在 guest RAM（0x40000000..memsz）内 */
+    uint64_t dtb_addr = e->x[0];
+    uint64_t initrd_addr = (dtb_addr + dtb_size + 0x1FFFFFull) & ~0x1FFFFFull;
+    if (initrd_addr + initrd_size > e->memsz) return -1;
+    memcpy(e->mem + initrd_addr, initrd, initrd_size);
+    if (fdt_patch_chosen_u64(e->mem + dtb_addr, dtb_size,
+                             "linux,initrd-start", initrd_addr) != 0) return -1;
+    if (fdt_patch_chosen_u64(e->mem + dtb_addr, dtb_size,
+                             "linux,initrd-end", initrd_addr + initrd_size) != 0) return -1;
+    return 0;
+}
+
