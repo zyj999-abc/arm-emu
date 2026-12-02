@@ -46,6 +46,7 @@
   ④ 实测链：①boot-r27a/b（CLI，300 亿预算）耗尽于 vgaarb（0.771s 虚拟时间）——注意 CLI 捕获缓冲为"满即丢"8KB 前缀，日志尾部被吞，已改为保留尾部（cli/main.go，本轮未跑完整 CLI 回归）；②**diag_r26e 探针（64MB memsz，300 亿）经 VFS mount → rootfs（initrd）unpack → Run /init → kernel_execve → ERET 进 EL0**，最终 "Attempted to kill init! exitcode=0x4"（SIGILL）；③diag_r27 探针（EL0 PC 环形记录）实证：**init 在 EL0 只执行了 pc=0x1000000 一条指令即 SIGILL**——用户页取指中止被异常注入路径正确送达内核 do_page_fault，内核建不出映射（用户 pgd 空）→ SIGILL → panic kill-init → mdelay 自旋至预算耗尽。
   ⑤ **下一缺口（接棒起点）**：用户进程 pgd 为空（r26l 实证 pgd[0..7]=0，而映射内核 pgd 的 43fe8088 处有指向 0x43011000 的 PTE）——怀疑内核把 swapper_pgdir 拷贝到新 mm->pgd 的循环（pgd_init/memcpy 或 copy_pgd 路径）中有指令被模拟器静默错执行/漏执行，或 context switch 的 TTBR0_EL1 写入（ASID<<48|pgd）处理有缺（r26i2 曾实测 msr ttbr1 x2=0x2000000000000 的怪值）。建议：①探针盯 pgd 分配返回与拷贝循环每条指令的源/目标（tools/diag_r27.c 的 EL0 环形记录可复用）；②对照 vmlinux 反汇编 pgd_init/mm_copy_pgd 逐条核对；③修完按「探针→语义缺口→双向单测→boot 回归」闭环；④CLI boot 与探针同预算推进深度不同（300 亿时 vgaarb vs kill-init），待查（疑与 memsz/捕获有关），CLI 验证 Run /init 串口行需换尾部捕获后重跑。
   证据：build/check-r27b.log（全绿）、build/diag-r27b.log（kill-init exitcode=4）、build/diag-r27d.log（EL0 PC=0x1000000 单条）、build/boot-r27a/b.log、tests/test_core.c（test_el0_fault/test_spsr_eret_el0）、tools/diag_r27.c、commit `ab18727`/`167d81e`。
+  ⑦ **推送阻塞（待办）**：M5 未完全达成故未打 tag `milestone-l3-userland`；GitHub 推送被拒——本机环境变量无 token、SSH 无密钥（publickey 拒绝）。下轮换号后先在环境注入 token 再一次性 URL 推送 master（3 个 r27 提交：ab18727/167d81e/033af27）。
 
 
 - 2026-12-02 · A 账号（r25）· **🖥️ r24 收尾：寄存器偏移宽度纠偏 + debug 寄存器四族 + MRS/MSR 未注册兜底提交；100 亿预算 boot 续跑**。
