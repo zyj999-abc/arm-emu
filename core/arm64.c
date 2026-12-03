@@ -344,10 +344,15 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
         }
         addr = mmu_boot_translate(e, addr);
     }
-    /* r38：EL0 PTE 权限语义（AP[2]=bit7 只读位）。此前完全忽略 → EL0 可静默
-     * 写穿任何只读/COW 页（fork 后父子共享帧被直写抹除 → PA 别名链元凶之一）。
-     * RO 写 → 权限中止（FSC=0x2F 三级权限错误），内核 COW 路径得以触发。 */
-    if (walked && (e->el & 3) == 0 && !(leaf & (1 << 7))) {
+    /* r38/r40：EL0 PTE 写权限（ARM64 VMSA AP 编码：AP[1]=bit6=PTE_USER，
+     * AP[2]=bit7=PTE_RDONLY——AP=01(bit7=0,bit6=1) 才是 EL0 RW，AP=11(两者皆 1)
+     * 为 EL0 只读）。r38 版检查把 bit7 语义写反（要求 bit7=1 才放行写），
+     * 致 EL0 可静默写穿任何 RO 页（Linux 零页别名 PTE 0x…fc3 即 bit7=1 RO，
+     * busybox dc zva 经堆别名页写穿抹零 .data 帧 = kill-init 根因）。
+     * 修复：EL0 写需 bit6=1（用户页）且 bit7=0（非只读），违例注入
+     * 数据中止 EC=0x24/FSC=0x2F；EL1 不受限（内核写 RO 用户页属 COW 合法路径）。 */
+    if (walked && (e->el & 3) == 0 &&
+        (!(leaf & (1 << 6)) || (leaf & (1 << 7)))) {
         take_sync_abort(e, va, 1, 0x24, 0x2F);
         return -2;
     }

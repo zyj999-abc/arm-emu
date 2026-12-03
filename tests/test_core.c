@@ -1761,9 +1761,11 @@ static void test_el0_fault(void) {
 
 static void test_el0_perm(void) {
     printf("== test_el0_perm\n");
-    /* r38：EL0 PTE AP 权限语义。最小页表：
-     * VA 0x1000 → 代码页（RW user）；VA 0x5000 → PA 0x5000（RO user，bit7=0）；
-     * VA 0x6000 → PA 0x6000（RW user）；VA 0x7000 → PA 0x7000（内核页，bit6=0）。 */
+    /* r40：EL0 PTE AP 权限语义（真实编码：AP[1]=bit6=PTE_USER、
+     * AP[2]=bit7=PTE_RDONLY——bit7=1 即 EL0 只读，r38 版把语义写反）。
+     * VA 0x1000 → 代码页（RW user，bit6=1/bit7=0）；VA 0x5000 → PA 0x5000
+     * （RO user，bit6=1/bit7=1）；VA 0x6000 → PA 0x6000（RW user）；
+     * VA 0x7000 → PA 0x7000（内核页，bit6=0）。 */
     emu64 *e = mk();
     prog p = {0};
     emit(&p, movz(1, 4, 0xAB, 0));          /* x4 = 0xAB */
@@ -1783,9 +1785,9 @@ static void test_el0_perm(void) {
     memset(l0, 0, 4096); memset(l1, 0, 4096);
     memset(l2, 0, 4096); memset(l3, 0, 4096);
     l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
-    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;   /* 代码页 RW user */
-    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0x40 | 0x1;   /* RO user（bit7=0） */
-    l3[(0x6000 >> 12) & 0x1FF] = 0x6000 | 0xC0 | 0x1;   /* RW user */
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;   /* 代码页 RW user（bit7=0） */
+    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0xC0 | 0x1;   /* RO user（bit6=1,bit7=1） */
+    l3[(0x6000 >> 12) & 0x1FF] = 0x6000 | 0x40 | 0x1;   /* RW user（bit6=1,bit7=0） */
     l3[(0x7000 >> 12) & 0x1FF] = 0x7000 | 0x1;          /* 内核页（bit6=0） */
     prog v = {0};
     emit_exit(&v);
@@ -1816,7 +1818,7 @@ static void test_el0_perm(void) {
     memset(l0, 0, 4096); memset(l1, 0, 4096);
     memset(l2, 0, 4096); memset(l3, 0, 4096);
     l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
-    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;
     l3[(0x7000 >> 12) & 0x1FF] = 0x7000 | 0x1;
     v = (prog){0};
     emit_exit(&v);
@@ -1845,8 +1847,8 @@ static void test_el0_perm(void) {
     memset(l0, 0, 4096); memset(l1, 0, 4096);
     memset(l2, 0, 4096); memset(l3, 0, 4096);
     l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
-    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;
-    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0x40 | 0x1;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;
+    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0xC0 | 0x1;
     run_prog(e, &p, 1);
     CHECK(e->mem[0x5000] == 0xCD, "EL1 写 RO 用户页放行（仅 EL0 强制 AP）");
     emu64_free(e);

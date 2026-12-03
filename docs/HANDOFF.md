@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（A 账号 r39：**el0_da 现场闭环——模拟器注入无误，kill-init=内核正确 SIGSEGV**；抹零者实锤=busybox memset dc zva 经堆匿名 RW 别名页抹 TLS 自指针；缺口定性为内核匿名分配记账，见第 5 节 r39）
+> 最近更新：2026-12-04（A 账号 r40：**kill-init 根因闭环（模拟器侧）——r38 的 EL0 AP 写检查把 ARM64 AP 编码写反（bit7=PTE_RDONLY），修复后 EL0 写穿 RO 零页别名被正确拦截**；boot 新停点=init 用户 SP 携带内核线性指针，L4-REAL-USERLAND 未达成，见第 5 节 r40）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · A 账号（r40）· **kill-init 根因闭环（模拟器侧）：r38 落地的 EL0 AP 写检查把 ARM64 AP 编码语义写反——bit7=PTE_RDONLY（=1 只读），旧检查却要求 bit7=1 才放行 EL0 写，等于「只允许写穿只读页」。修复后 busybox dc zva 经 RO 零页别名抹零 .data 帧的链路被正确拦截（这正是 r39「别名是 RW 匿名页可写」结论的来源——编码记反）。commit 本轮；目标串口 `L4-REAL-USERLAND` 未达成（新停点见④）**。
+  ① 双探针取实证（tools/diag_r40a.c 分配器 + diag_r40b.c fault 窗口 + diag_r40c.c 全 PC 轨迹，均限容）：①[sp-w] 帧 0x41f73000 的 struct page（vmemmap VA 0xfffffc000007c8c0）全生命周期仅 12 次写入（memmap init 期 refcount=1 + freelist 挂链，pc=0x8cd1888..ac=vmemmap_populate 区），此后无任何 refcount 更新；②get_page_from_freelist（0x83312b4）全程**从未返回**该帧的 struct page——该帧不是 buddy 二次分配的，r39「分配器把在用帧当 free」假设排除；③brk fault（far=1a2c8020）窗口全轨迹：`__handle_mm_fault`(0x8309b20)→gpf→`__set_pte_at`(0x8304250, lr=0x830a928) 三次同值，**无 anon_rmap**。
+  ② 反汇编 vmlinux（tools/kernel-db 带符号包）定性：0x830a90c（bl page_add_new_anon_rmap）→0x830a918（lru）→0x830a924（bl set_pte_at）为同一基本块，但 0x830a9b0 `b 0x830a91c` 可直跳入 set_pte 块绕过 rmap——这是 6.1 do_anonymous_page **只读 fault 走零页路径**（pte_mkspecial(ZERO_PAGE)，本就不走 rmap，正常内核行为）；entry PTE=0x160000041f73fc3（bit56=PTE_SPECIAL，PFN=0x41f73）→ **别名页 = 内核 ZERO_PAGE 映射到堆区（帧 0x41f73000 同帧，AP=11 用户只读）**。rmap 缺席的疑点收口（r39 疑点①「内联分支被静默错执行」排除）。
+  ③ 修复（core/arm64.c mem_write）：EL0 写权限改为 **bit6（PTE_USER）=1 且 bit7（PTE_RDONLY）=0**，违例注入 EC=0x24/FSC=0x2F；EL1 不受限。test_el0_perm 按真实编码重写（RW user=bit6=1/bit7=0，RO user=bit6=1/bit7=1——r38 版单测把「RO」造成 bit7=0，固化了错误语义）并保留 EL0 读内核页拦、EL1 写 RO 放行两组反向。make check 全绿（test_el0_perm 双向 9 项、memguard failures=0），三件套+探针重编。
+  ④ boot 回归（build/boot-r40.log/.err，--max 30 亿）：`Run /init as init process` 后 init 仍被 el0_da kill（exitcode=0xb），但链条改变——TLS 抹零链消失（panic 推迟 0.7s），**新停点=init 用户 SP 本身是内核线性地址**：busybox pc=0x404b28（`__libc_start_main` 序言 `stp x29,x30,[sp,#-0xa0]!`）即中止，sp=0xffffc172f090（39 位 VA 内核线性空间，≈linear(0x4172f090)，形似内核栈/pt_regs 区域指针），x2=sp+8=argv；首轮 fsc=5（翻译错）→后续 fsc=2f（内核映射在用户 pgd 上半区，AP=EL1-only → EL0 写权限中止，拦截正确）。疑点：内核 `msr sp_el0`（EL1 期 current 指针暂存，r33 把 REG sp_el0 别名到 e->sp[0] 用户 SP 同址）与 ERET 恢复时序、或新写入 fault 路径中某内核 store 落到 pt_regs->sp。
+  ⑤ 下一接棒建议（L4.3）：①探针盯 `msr sp_el0, xN` 全部写入者与 ERET 时 sp_el0 的值（r33 别名方案疑与内核 SP_EL0=current 暂存约定冲突——EL1 期间内核把 current 写进 sp_el0，ERET 前内核会 `msr sp_el0, regs->sp` 恢复，需核实该 msr 是否被模拟器正确执行/注册）；②盯 execve 返回 EL0 前后 pt_regs->sp 写入者（新写入 fault 路径首次被走到，疑某指令语义缺口落点恰为 pt_regs->sp）；③达成后预期 init 越过 __libc_start_main 推进 busybox 多命令验收序列。
+  证据：build/check-r40.log（make check 全绿）、build/boot-r40.log/.err（Run /init + 新停点现场 + 70 条 el0-abort 全录）、build/diag-r40a.log（分配器/struct page 12 次写入）、build/diag-r40b.log（fault 窗口符号命中）、build/diag-r40c.log（brk fault 全 PC 轨迹 + set_pte entry=0x…fc3 三次同值）、tools/diag_r40a/b/c.c、tools/kernel-db（带符号 vmlinux/System.map 反汇编定性 0x830a90c/0x830a9b0）。
 - 2026-12-04 · A 账号（r39）· **el0_da 现场闭环：模拟器注入无误、内核按 AP 规则正确拒绝——kill-init=内核正确 SIGSEGV（far=8）；抹零者实锤=busybox memset `dc zva`（pc=0x4026a4）经堆匿名 RW 别名页抹 TLS 自指针；缺口定性=内核匿名分配记账（4K anon fault 未走 page_add_new_anon_rmap），commit `87d775e`**。目标串口 `L4-REAL-USERLAND` 未达成（停点同 r38：el0_da kill-init exitcode=0xb）。
   ① el0_da 现场抓取（探针 tools/diag_r39.c，限容）：初版按「pc==vbar+0x400」判定 EL0→EL1 跳变漏检同步中止（注入后 run 循环 continue 掉一轮，hook 时 pc 已推进，仅 SVC 向量化当轮可见）——纠偏为「prev_el==0→el==1 且 ESR.EC∈{0x15,0x20,0x24}」后全链可抓。另：裸探针（无设备模型）卡死 `__delay`（jiffies 不走）到不了 CLI 轨迹，r39b 起用 `armemu_machine_default`+`armemu_machine_tick` 链式挂设备模型（r32 接口）复现完整 boot。
   ② **模拟器侧排除（实测）**：CLI boot 加限容诊断（core/arm64.c take_sync_abort：FSC=5 前 16 条、其余前 64 条）后全程仅 10 条 EL0 注入，**全部 FSC=5 翻译错误，零条 FSC=0x2F 权限中止**——r38 AP 修复后模拟器未误注入权限中止，内核按需分页（400640/栈页/5f8120/5ef9f8/468e20…）全部正确代管。致命一击=`far=8, pc=46783c, WnR=1`（busybox TLS 初始化 callee），内核 SIGSEGV 完全正确。
