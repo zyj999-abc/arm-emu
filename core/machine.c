@@ -387,6 +387,8 @@ armemu_machine *armemu_machine_default(emu64 *e) {
     return armemu_machine_new(e, NULL);
 }
 
+void armemu_machine_tick(armemu_machine *m) { machine_step(m); }
+
 int armemu_uart_putc(struct armemu_machine *m, char ch) {
     uart_pushto_rx(&m->uart, ch);
     return 0;

@@ -31,6 +31,10 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg);
 armemu_machine *armemu_machine_default(emu64 *e);   /* 使用默认地址映射 */
 void            armemu_machine_free(armemu_machine *m);
 
+/* 推进一拍设备模型（timer/GIC/UART 中断电平汇总）：
+ * 诊断探针链式挂 step hook 时复用，替代机器内部注册的 step hook */
+void            armemu_machine_tick(armemu_machine *m);
+
 /* 宿主 -> 客户机串口输入（注入一个字符到 RX FIFO） */
 int  armemu_uart_putc(armemu_machine *m, char ch);
 

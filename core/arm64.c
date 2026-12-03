@@ -435,11 +435,16 @@ static void semihost(emu64 *e) {
 /* r26：EL0 同步异常注入（用户页按需分页）——内核缺页处理映射页面后 ERET 回来。
  * EC：0x20=来自低 EL 的指令中止，0x24=来自低 EL 的数据中止；DFSC/FSC=0x05
  * （level 0 翻译错误）；FAR_EL1=故障 VA。 */
+/* SPSR.M[3:0] 架构编码：EL0t=0b0000、EL1h=0b0101、EL2h=0b1010。此前存裸 EL
+ * 号（EL1 存 1），ERET 按 M[3:2] 解码把 EL1 误判成 EL0——timer_irq 差分暴露
+ * （IRQ ERET 后内核态代码一直在 EL0 跑，靠旧 semihost 无视 EL 掩盖）。 */
+static uint8_t spsr_m_of(int el);
+
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec) {
     int cur = e->el & 3;
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
-                  | (uint64_t)(cur & 0xF);
+                  | (uint64_t)spsr_m_of(cur);
     e->elr_el[1] = e->pc;
     e->spsr_el[1] = spsr;
     e->far_el1 = va;
@@ -487,6 +492,22 @@ static int step(emu64 *e) {
 
     /* --- SVC --- */
     if ((insn & 0xFFE0001Fu) == 0xD4000001u) {
+        /* r32：EL0 SVC = guest Linux 系统调用，必须向量化到 EL1——旧实现把
+         * 全部 SVC 吞进 semihost（x0 不匹配任何 op 时仅前进 pc），EL0 syscall
+         * 成 no-op：init 的 dup3/write/pause 原样返回、write 永远到不了 tty
+         * 层（diag_r32a/b 实测：窗口内 EL1 指令流 0 条）。
+         * 向量 = VBAR_EL1+0x400（来自低 EL 的同步异常），ESR_EL1 =
+         * EC=0x15(SVC64) | IL=1 | ISS=imm16，ELR = SVC+4，入口屏蔽 D/A/I/F。 */
+        if ((e->el & 3) == 0) {
+            e->elr_el[1] = next;
+            e->spsr_el[1] = ((uint64_t)(e->nzcv & 0xF) << 28)
+                          | ((uint64_t)((e->daif & 0xF)) << 6);
+            e->esr_el1 = (0x15ull << 26) | (1ull << 25) | ((insn >> 5) & 0xFFFF);
+            e->el = 1;
+            e->pc = e->vbar_el1 + 0x400;
+            e->daif |= 0xF;
+            return 0;
+        }
         semihost(e);
         if (e->pc == 0) return 0; /* SYS_EXIT 已把 pc 置 0 表示停机 */
         e->pc = next; return 0;
@@ -1501,11 +1522,19 @@ static int bug_lookup(emu64 *e, uint64_t pc, uint16_t *flags) {
 }
 
 /* ---------- 异常进入（L2 设备模型配套） ---------- */
+/* SPSR.M[3:0] 架构编码：EL0t=0b0000、EL1h=0b0101、EL2h=0b1010。此前存裸 EL
+ * 号（EL1 存 1），ERET 按 M[3:2] 解码把 EL1 误判成 EL0——timer_irq 差分暴露
+ * （IRQ ERET 后内核态代码一直在 EL0 跑，靠旧 semihost 无视 EL 掩盖）。 */
+static uint8_t spsr_m_of(int el) {
+    static const uint8_t m_tab[4] = {0, 5, 0xA, 0};
+    return m_tab[el & 3];
+}
+
 static void take_exception(emu64 *e, int is_irq) {
     int cur = e->el & 3;
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
-                  | (uint64_t)(cur & 0xF);
+                  | (uint64_t)spsr_m_of(cur);
     e->elr_el[cur] = e->pc;
     e->spsr_el[cur] = spsr;
     /* 目标 EL 与当前相同 -> 使用 VBAR + 向量偏移；否则从目标 EL 的 VBAR 起步 */

@@ -1833,9 +1833,59 @@ static void test_pl011_txirq(void) {
     emu64_free(e);
 }
 
+static void test_svc_el0_vector(void) {
+    printf("== test_svc_el0_vector\n");
+    /* 正向：EL0 SVC = guest Linux 系统调用，向量化到 EL1（VBAR_EL1+0x400）。
+     * r32 根因：旧实现把全部 SVC 吞进 semihost，EL0 syscall 成 no-op，
+     * init 的 dup3/write/pause 原样返回、write 永远到不了 tty 层。 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD4000181u);                 /* svc #0xc（imm16=12） */
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0;
+        e->vbar_el1 = 0x2000;
+        e->x[0] = 1; e->x[8] = 64;             /* 模拟 write(1,...) 参数现场 */
+        e->daif = 0;
+        int rc = emu64_run(e, ENTRY, 1);
+        CHECK(rc == 1, "单步预算耗尽返回 1");
+        CHECK(e->el == 1, "EL0 SVC 进入 EL1");
+        CHECK(e->pc == 0x2000u + 0x400u, "向量 = VBAR_EL1+0x400（低 EL 同步异常）");
+        CHECK(e->elr_el[1] == ENTRY + 4, "ELR_EL1 = SVC+4");
+        CHECK(e->esr_el1 == ((0x15ull << 26) | (1ull << 25) | 0xc),
+              "ESR_EL1 = EC=0x15(SVC64)|IL=1|ISS=imm16（imm16 在 bits[20:5]）");
+        CHECK((e->daif & 0xF) == 0xF, "入口屏蔽 D/A/I/F");
+        CHECK(e->x[0] == 1 && e->x[8] == 64, "x0/x8 保持调用现场（返回值由内核经 pt_regs 写）");
+        emu64_free(e);
+    }
+    /* 反向1：EL1 SVC 维持 semihosting 契约（测试程序退出依赖） */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD2800300u);                 /* movz x0,#0x18 */
+        emit(&p, 0xD4000001u);                 /* svc #0 → SYS_EXIT 停机 */
+        run_prog(e, &p, 1);
+        CHECK(e->halted, "EL1 svc(x0=0x18) 仍走 semihost SYS_EXIT");
+        emu64_free(e);
+    }
+    /* 反向2：EL1 SVC 非 semihost op → 前进 pc 继续执行，不向量化 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, movz(1, 0, 1, 0));            /* x0 = 1（非 semihost op） */
+        emit(&p, 0xD4000001u);                 /* svc #0 */
+        emit(&p, movz(1, 9, 0x77, 0));         /* x9 = 0x77 标记 */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 9) == 0x77u, "EL1 svc 非 semihost op 前进 pc 继续执行");
+        emu64_free(e);
+    }
+}
+
 int main(void) {    test_add_sp_reg();
     test_pl011_pidcid();
     test_pl011_txirq();
+    test_svc_el0_vector();
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();
