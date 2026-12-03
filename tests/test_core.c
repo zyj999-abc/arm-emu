@@ -1759,6 +1759,99 @@ static void test_el0_fault(void) {
     emu64_free(e);
 }
 
+static void test_el0_perm(void) {
+    printf("== test_el0_perm\n");
+    /* r38：EL0 PTE AP 权限语义。最小页表：
+     * VA 0x1000 → 代码页（RW user）；VA 0x5000 → PA 0x5000（RO user，bit7=0）；
+     * VA 0x6000 → PA 0x6000（RW user）；VA 0x7000 → PA 0x7000（内核页，bit6=0）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 0xAB, 0));          /* x4 = 0xAB */
+    emit(&p, movz(1, 5, 0x6000, 0));        /* x5 = 0x6000（RW user） */
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5]（正向：RW 页写放行） */
+    emit(&p, movz(1, 6, 0x5000, 0));        /* x6 = 0x5000（RO user） */
+    emit(&p, 0xF90000C4u);                  /* str x4,[x6]（反向：RO 页写必须中止） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;   /* 代码页 RW user */
+    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0x40 | 0x1;   /* RO user（bit7=0） */
+    l3[(0x6000 >> 12) & 0x1FF] = 0x6000 | 0xC0 | 0x1;   /* RW user */
+    l3[(0x7000 >> 12) & 0x1FF] = 0x7000 | 0x1;          /* 内核页（bit6=0） */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0x6000] == 0xAB, "EL0 写 RW user 页放行（正向）");
+    CHECK(e->mem[0x5000] == 0, "EL0 写 RO 页被拦，内存未变（反向）");
+    CHECK(e->el == 1, "RO 写 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x5000, "FAR_EL1 = RO 页 VA");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x2F),
+          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x2F(三级权限错误)");
+    emu64_free(e);
+
+    /* EL0 读内核页（bit6=0）→ 权限中止（正向：用户不得读穿内核页） */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 7, 0x7000, 0));        /* x7 = 0x7000（内核页） */
+    emit(&p, 0xF94000E8u);                  /* ldr x8,[x7]（0xF9400000|7<<5|8） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;
+    l3[(0x7000 >> 12) & 0x1FF] = 0x7000 | 0x1;
+    v = (prog){0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "EL0 读内核页 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x7000, "FAR_EL1 = 内核页 VA");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x2F),
+          "ESR_EL1：FSC=0x2F(权限错误)");
+    emu64_free(e);
+
+    /* EL1 不受限（内核经自身映射访问 RO 用户页属合法路径，不注入） */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0xCD, 0));
+    emit(&p, movz(1, 5, 0x5000, 0));        /* RO user 页 VA */
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5]（EL1 下不拦） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->el = 1;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0xC0 | 0x1;
+    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0x40 | 0x1;
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0x5000] == 0xCD, "EL1 写 RO 用户页放行（仅 EL0 强制 AP）");
+    emu64_free(e);
+}
+
 static void test_esr_far_encoding(void) {
     printf("== test_esr_far_encoding\n");
     /* r28 根因：r26 把 FAR_EL1 注册成 0xD5388600、ESR_EL1 注册成 0xD5388280
@@ -2140,6 +2233,7 @@ int main(void) {
     test_bfi_top();
     test_ldtr_sttr();
     test_el0_fault();
+    test_el0_perm();
     test_esr_far_encoding();
     test_spsr_eret_el0();
     test_sp_el0_mem();

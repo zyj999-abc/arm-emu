@@ -240,7 +240,7 @@ void emu64_on_output(emu64 *e, armemu_output_fn cb, void *user) { e->out_cb = cb
  * 注意不能写成 VA & 0x7FFFFFFF：那会保留 VA 低 32 位里的 0x08000000 位，
  * 使所有内核 VA 访存偏高 128MB（曾致 head.S 的 RELA 重定位写入全部丢失）。 */
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr);
-static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec);
+static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc);
 
 /* L3.2-B 客户机页表遍历（VMSA 简化模型）：SCTLR_EL1.M=1 后内核已启用自身页表，
  * 访问 vmemmap/线性映射等非恒等 VA 区间必须真实遍历 TTBR 指向的页表。
@@ -253,13 +253,14 @@ static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
-static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
+static int mmu_walk_leaf(emu64 *e, uint64_t va, uint64_t *pa_out, uint64_t *desc_out) {
     /* 48-bit VA：va[63:48] 全 1 → TTBR1（内核空间），否则 TTBR0（用户空间） */
     uint64_t root = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
     root &= 0xFFFFFFFFF000ull;             /* BADDR：bits[47:1]，4K 粒度取 bits[47:12] */
     if (!root) return -1;
     static const int shifts[4] = {39, 30, 21, 12};
     uint64_t table = root;
+    uint64_t leaf = 0;
     for (int lvl = 0; lvl < 4; lvl++) {
         uint64_t desc;
         if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc))
@@ -271,11 +272,17 @@ static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
             uint64_t outmask = ~0ull << block_bits;
             /* PA 仅 bits 47:12（无 FEAT_LPA）；bits 51:48 是属性位（如 DBM），不得计入 PA */
             *pa_out = (desc & outmask & 0x0000FFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
-            return 0;
+            leaf = desc;
+            break;
         }
         table = desc & 0x0000FFFFFFFFF000ull;  /* 下级表 PA：bits 47:12 */
     }
-    return -1;
+    if (desc_out) *desc_out = leaf;
+    return 0;
+}
+
+static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
+    return mmu_walk_leaf(e, va, pa_out, NULL);
 }
 
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
@@ -293,14 +300,21 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     uint64_t va = addr;
     int walked = 0;
-    if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
+    uint64_t leaf = 0;
+    if ((e->sctlr_el1 & 1) && mmu_walk_leaf(e, addr, &addr, &leaf) == 0) walked = 1;
     else {
         /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
         if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
-            take_sync_abort(e, va, 0, 0x24);
+            take_sync_abort(e, va, 0, 0x24, 0x5);
             return -2;   /* “已注入”标记：emu64_run 从异常向量续跑 */
         }
         addr = mmu_boot_translate(e, addr);
+    }
+    /* r38：EL0 PTE 权限语义（AP[1]=bit6 用户可访问）。内核页 EL0 读 → 权限中止
+     * （FSC=0x2F 三级权限错误），无此检查则 EL0 可静默读穿内核页。 */
+    if (walked && (e->el & 3) == 0 && !(leaf & (1 << 6))) {
+        take_sync_abort(e, va, 0, 0x24, 0x2F);
+        return -2;
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, 0, 0, walked);
@@ -320,14 +334,22 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     uint64_t va = addr;
     int walked = 0;
-    if ((e->sctlr_el1 & 1) && mmu_walk(e, addr, &addr) == 0) walked = 1;
+    uint64_t leaf = 0;
+    if ((e->sctlr_el1 & 1) && mmu_walk_leaf(e, addr, &addr, &leaf) == 0) walked = 1;
     else {
         /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
         if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
-            take_sync_abort(e, va, 1, 0x24);
+            take_sync_abort(e, va, 1, 0x24, 0x5);
             return -2;
         }
         addr = mmu_boot_translate(e, addr);
+    }
+    /* r38：EL0 PTE 权限语义（AP[2]=bit7 只读位）。此前完全忽略 → EL0 可静默
+     * 写穿任何只读/COW 页（fork 后父子共享帧被直写抹除 → PA 别名链元凶之一）。
+     * RO 写 → 权限中止（FSC=0x2F 三级权限错误），内核 COW 路径得以触发。 */
+    if (walked && (e->el & 3) == 0 && !(leaf & (1 << 7))) {
+        take_sync_abort(e, va, 1, 0x24, 0x2F);
+        return -2;
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
@@ -444,7 +466,7 @@ static void semihost(emu64 *e) {
  * （IRQ ERET 后内核态代码一直在 EL0 跑，靠旧 semihost 无视 EL 掩盖）。 */
 static uint8_t spsr_m_of(int el);
 
-static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec) {
+static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc) {
     int cur = e->el & 3;
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
@@ -452,7 +474,7 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec) {
     e->elr_el[1] = e->pc;
     e->spsr_el[1] = spsr;
     e->far_el1 = va;
-    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | 0x5;
+    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | (uint64_t)fsc;
     e->el = 1;
     e->pc = e->vbar_el1 + 0x400;   /* 从更低 EL 来的同步异常向量 */
     e->daif |= 0xF;                /* 入口屏蔽 D/A/I/F（内核自行恢复） */
@@ -465,7 +487,7 @@ static int step(emu64 *e) {
     if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
         uint64_t fpa;
         if (mmu_walk(e, e->pc, &fpa) != 0) {
-            take_sync_abort(e, e->pc, 0, 0x20);   /* 指令中止 */
+            take_sync_abort(e, e->pc, 0, 0x20, 0x5);   /* 指令中止 */
             return -1;   /* emu64_run 见 abort_injected 从异常向量续跑 */
         }
     }

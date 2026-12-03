@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-03（A 账号 r37：**DC ZVA 走 mem_write 收尾 + 清零者归因 = busybox memset dc zva 经 PA 别名页抹 TLS 全局；真正缺口 = 匿名页与 .data 页 PA 别名**，见第 5 节 r37）
+> 最近更新：2026-12-03（A 账号 r38：**页别名归因闭环 + PTE AP 权限语义落地**——anon 页 PTE 建在 L3、PA 来自内核 do_anonymous_page 分配路径，页分配器二次分配在用帧；修复 mmu_walk 忽略 AP 位，别名抹除事件 87→0，见第 5 节 r38）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · A 账号（r38）· **页别名归因闭环 + PTE AP 权限语义落地（本轮 commit）：四级描述符逐级 dump 实证别名 PTE 由内核 `__set_pte_at`（`__handle_mm_fault`→do_anonymous_page 路径）写入，页分配器把在用帧 0x41f73000（busybox .bss/TLS 页）二次分配；修复 = mmu_walk 补 AP 权限检查（此前完全忽略，EL0 可静默写穿任何 RO/COW 页），实测别名抹除事件 87→0。目标串口 `L4-REAL-USERLAND` 未达成（boot 到 Run /init 后 init 仍被 el0_da kill，exitcode=0xb，同 r35/r37 停点类）**。
+  ① 诊断链（探针 tools/diag_r38*.c，全部限容）：①r38a `armemu_dbg_walk_dump` 逐级 dump va=0x32b174b8：PTE 建在 **L3**（L0@437c7000→L1@437c1000→L2@437c0ca8→L3@437bd8b8，desc=0x160000041f73fc3），与 .data 全局 va=0x5f84c0 的 L3 槽（0x437befc0）**叶子值完全相同**——同一 mm（ttbr0=437c7000）两个 VA 别名同一帧 0x41f73000；②r38d/f 盯 PTE 槽位写入者：两个槽均由 `__set_pte_at.constprop.0`（pc=0x8304298，lr=0x30a928 落于 `__handle_mm_fault`）写入，调用链旁证 = `page_add_new_anon_rmap`+`lru_cache_add_inactive_or_unevictable`（**do_anonymous_page 匿名缺页分配路径**）；③r38h/i 盯该帧 struct page（vmemmap 2MB 块映射 PA 0x43c00000，struct page@0xfffffc000007c8c0，`_refcount` 偏移 +0x34 反汇编实证）：除早期 boot 初始化（refcount=1）外**全程无 free/rmap/get/put 写**——内核记账与物理帧脱节，嫌疑①（页分配器/记账语义给出在用页）坐实，嫌疑②（mmu_walk 解析错位）排除（各级描述符自洽），嫌疑③（COW/零页）排除（两次 fault 均为全新 RW 匿名映射，非零页）。
+  ② 修复（core/arm64.c）：`mmu_walk` 拆出 `mmu_walk_leaf`（带叶子描述符出参）；mem_read/mem_write 对 **EL0** 强制 AP：读需 AP[1]=bit6（PTE_USER）、写需 AP[2]=bit7（非 RO），违例注入数据中止 EC=0x24/FSC=0x2F（三级权限错误）；`take_sync_abort` 扩展 fsc 参数（原 FSC 固定 0x5，调用点全量更新）。EL1 不受限（内核经自身映射访问 RO 用户页合法）。此前 AP 全忽略 → fork 后 COW 无法触发、EL0 直写共享帧、引用记账发散——别名链的模拟器侧缺口。
+  ③ 双向单测 test_el0_perm（9 项）：EL0 写 RW user 页放行（正向）+ 写 RO 页被拦内存不变（反向）+ FAR/ESR 逐字段（FSC=0x2F）+ EL0 读内核页中止 + EL1 写 RO 用户页放行（不受限反向）。make check 全绿（单元 failures=0 / 差分 / 编码 / fdt / memguard）。三件套+探针已重编。
+  ④ 回归实测：CLI boot（显式 --dtb/--initrd，30 亿预算）到 `Run /init` 后 init 被 el0_da kill（exitcode=0xb，同 r35 far=8 TLS 停点类，串口 `L4-REAL-USERLAND` 仍未达成）；**别名抹除事件 87→0**（r38a 87 次 [AW] vs r37 探针复跑 w_hits=3 且 0 次 ZEROER）——dc zva 经别名页抹 TLS 的链路已被 AP 拦断，init 的 SIGSEGV 转为新的停止点（下一轮查其 FAR/ESR 与 do_anonymous_page 记账缺口：用户匿名 fault 全程未走 page_add_new_anon_rmap，全程仅 7 次且均为内核线性地址）。
+  ⑤ 下一步建议：①用探针盯 kill-init 的 el0_da 的 FAR/ESR/访问指令（r37 探针 tight 窗口复用）；②查 do_anonymous_page 为何未走 rmap——疑 `mmu_walk` 仍漏某页表语义（AF 位 bit10 由内核置位可排除）或 fault 路径走了 `__handle_mm_fault` 其他内联分支；③LSE 原子 LDADD/STADD 族（bit30=1 域）仍未实现（r38 实测未执行到——未编译路径），暂不阻塞。
+  证据：build/check-r38.log（make check 全绿含 test_el0_perm）、build/diag-r38.log/.err（别名现场+四级描述符）、build/diag-r38d.log/.err（set_pte 写入者）、build/diag-r38f.log/.err（PTE 槽位写入序列）、build/diag-r38e2.log/.err 与 diag-r38h.log/.err（struct page 生命周期）、build/diag-r37-r38recheck.log（AP 修复后 ZEROER=0）、build/boot-r38.log（Run /init + kill-init panic）、tools/diag_r38*.c。
 - 2026-12-03 · A 账号（r37）· **DC ZVA 修复收尾（commit `7f55af7`）+ 清零者归因闭环：busybox 用户态 memset 的 `dc zva` 经别名物理页抹掉 TLS 全局——真正缺口 = 匿名页与 .data 页 PA 别名（新接棒点）**。目标串口 `L4-REAL-USERLAND` 未达成。
   ① r36 收尾（commit `7f55af7`）：DC ZVA 逐 qword 走 mem_write（mem_hook 恢复可见、EL0 翻译失败正确注入数据中止）+ r37 补充「首次失败即停」——EL0 注入中止切到 EL1 后剩余 qword 不得继续清零（此前 EL1 回落 boot_translate 静默续清）。双向单测 test_dc_zva_memwrite（8 次逐 qword hook 观测正向 + EL0 未映射 VA 中止注入 ESR/FAR/内存不清零反向）；移除 main 中 r36 遗留的 `/* TEMP: 隔离调试 */` 提前返回（复跑时 test_core 只跑第一个测试，此坑先查）。make check 全绿（单元 failures=0 / 差分 / 编码 53/53 / fdt / memguard）。
   ② **r36 磁盘事故元凶找到**：tools/diag_r36.c 的 hook() 里 `[callee]` fprintf 在条件块外每步无条件打印（unbounded 全量输出）→ 28GB。已修复并入库存证；探针纪律再强调：任何 fprintf 必须自带计数上限。

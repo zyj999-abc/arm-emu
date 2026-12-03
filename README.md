@@ -1,7 +1,7 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
 > 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
-> 当前状态：**L4 推进（r37）**——L4.2 busybox TLS 停点归因闭环：DC ZVA 走 mem_write（hook 可见 + 中止注入）后实测清零者 = busybox 用户态 memset 的 `dc zva`，经 **PA 别名页**（匿名页 va=0x32b174b8 与 .data 全局页同一 pa）抹掉 TLS 全局；新接棒点 = 匿名页映射/页别名缺口（见 docs/HANDOFF.md 第 5 节 r37）。r35/r36：SIMD MOVI 落地 + dc zva mem_write 修复。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
+> 当前状态：**L4 推进（r38）**——页别名归因闭环：四级描述符逐级 dump 实证 va=0x32b174b8 与 busybox .bss 页（pa=0x41f73000）的 L3 PTE 由内核 `__set_pte_at`（`__handle_mm_fault`→do_anonymous_page 路径）写入，页分配器把在用帧二次分配；修复 = mmu_walk 补 PTE AP 权限语义（EL0 RO 写/内核页读注入权限中止，FSC=0x2F），实测别名抹除事件 87→0（见 docs/HANDOFF.md 第 5 节 r38）。r37：DC ZVA 走 mem_write 收尾 + 清零者归因。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。
