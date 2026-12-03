@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（B 账号 r44：**SIMD 寄存器偏移访存根因闭环——整数 regoff 块掩码 0x39200C00 漏 V 位（bit26）**，busybox memset 的 `str q0,[x0,x3]` 被错执行成整数符号扩展加载（x0 清零、内存未写），rseq 注册路径 `str w0,[x3,#4]` 写 far=4 → SIGSEGV kill-init；修复后推进到 `fmov d31,x0` 新停点。另含 r43 遗留 SIMD LDUR/STUR 收尾提交）
+> 最近更新：2026-12-04（B 账号 r45：**busybox SIMD 指令长尾批量闭环（12 条）+ MOVI/LDP-STP 两个门漏判根因修复**——init 越过全部已知 SIMD 停点在 EL0 持续推进（ERET-EL0 ×49），最终 init 用户态数据中止（el0_da）SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成。另证伪 r44 的 semihost 误判假设（CLI rc=0 为 CLI 层行为））
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,15 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · B 账号（r45）· **busybox SIMD 指令长尾批量闭环（12 条，commits `24539bd`/`ddb24f2`/`28174f1`/`ea3cb7d`/`772a851`）+ MOVI/LDP-STP 两个门漏判根因修复 + semihost 误判假设证伪**——init 越过全部已知 SIMD 停点在 EL0 持续推进（ERET-EL0 ×49，PC 覆盖 0x400640→0x56fa5c→0x4c2de4 动态初始化区），最终 init 用户态数据中止（el0_da）SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成。
+  ① FMOV 标量两向 + CNT（`24539bd`）：D→X/GPR→Vn 双向（门 0xFF3FFC00，clang 对拍），CNT 字节 popcount（门 0xBF3FFC00==0x0E205800，q=0 上半保持）；EL1 SVC semihost 白名单（imm16==0 且 x0∈{0x03,0x04,0x18}）落地——但 r44 的"CLI rc=0 疑 semihost 误判"被证伪：diag_r45 探针证明 halted=0，CLI rc=0 为 CLI 层行为（探针 rc/err 才是权威，重申）。
+  ② ADDV + LD1/ST1 多结构 + CMEQ#0/reg + SHRN（`ddb24f2`/`28174f1`）：ADDV 门 0xBF3FB800==0x0E31B800；LD1/ST1 门 0xBFBF0C00==0x0C000000（reg 数=b15:12 nibble 7/6/2/A→1/3/4/2，8 字节分块读写）；CMEQ#0 门 0xBF3FFC00==0x0E209800；CMEQ-reg 门 0xBFFCFC00==0x2E208C00；SHRN 门 0xBF00FC00==0x0F008400（shift=16esz−immh6）。
+  ③ **两个门漏判根因（每条都吃掉一轮迭代，教训务必记住）**：①MOVI 门（顶字节 0x0F/0x4F/0x6F 且 bit10=1）把 SHRN/BIT/EXT 等 0q101111 移位/提取类误截胡执行成 MOVI——修复补 bits21:19==0（MOVI imm8[7:5] 在 b18:16 自由，b21:19 恒 000）；②LDP/STP SIMD 门 (b26&&b27:29==5) 缺 b25 检查，把 3-same（b25=1）误拦进 mode=0 非法分支——修复补 b25==0。**任何新增 0x0F/0x4F/0x6F 顶字节的 SIMD 块都要复核这两个门的交叉覆盖**。
+  ④ BIT + EXT + CMHS（`ea3cb7d`/`772a851`）：BIT 门 0xBF00FF00==0x2E001C00（Vd=(Vn&Vm)|(Vd&~Vm)，注意实测编码 b21=1 与 3-different 布局直觉相反）；EXT 门 0xBFE0FC00==0x2E004000（拼接 Vn:Vm 从 imm4 取段，busybox 高低半交换）；CMHS 门 0xBFFCFC00==0x2E203C00（U=1 opcode 001111，无符号 lane>=），同步把 CMEQ-reg 门 Rm(b20:16) 放开（旧门锁死 Rm=0）。
+  ⑤ 单测（tests/test_core.c test_simd_fmov_cnt p1–p10）：fmov 双向、cnt 8b/16b、addv、st1/ld1 往返、cmeq#0/reg 正反向、shrn、bit、ext、cmhs 正反向；探针（tools/diag_r45.c）逐条取证修正手写编码位段错误 **7 处**（stur q Rn、dup Rn/Rd、fmov Rd、LD1 reg 数 nibble、BIT b21、ext Rd=31、CMHS 测试自身 v3 未初始化——全部遵循"位段以 clang/capstone 实测为准"）。
+  ⑥ boot 回归（build/boot-r45c/d/e/f.log/.err，各 30 亿预算）：r44 停点 0x4256b8 消失，EL0 推进跨越哈希/strlen/memcpy 等全部 SIMD 子程序（ERET-EL0 ×25→49），最终 `Run /init as init process` 后 **init 用户态数据中止（内核 el0_da → get_signal → do_group_exit，exitcode=0xb）** panic；diag_r45 复跑 30 亿预算全耗尽于 EL1 panic 循环（ffff800008c8c170），**EL0 da 的 far/elr 未被捕获**。
+  ⑦ **下一接棒建议**：①给 diag 探针加 el0_da 取证（记录 ESR_EL1/far_el/elr_el1 中止现场，替代 EL0 PC 环形缓冲）定位 init SIGSEGV 的用户态指令与访存地址；②排查方向：用户页表按需分页对新增 SIMD store（stur q / st1 大块）的中止重试路径、或栈区访问边界；③达成 L4-REAL-USERLAND 后按 tools/init-l4.sh 验收并打 tag `milestone-l4-userland`；④CLI boot rc=0≠halted 的教训重申——以探针 rc/err 为准。
+  证据：build/check-r45.log（make check 全绿）、build/boot-r45c/d/e/f.log/.err（四轮 boot 推进 + panic 现场）、build/diag-r45.log/.err（停点取证）、tools/diag_r45.c、tests/test_core.c（p1–p10）、commits `24539bd`/`ddb24f2`/`28174f1`/`ea3cb7d`/`772a851`。
 - 2026-12-04 · B 账号（r44）· **SIMD 寄存器偏移访存根因闭环（commits `5fce5cf`/`f7bba15`）+ r43 遗留 LDUR/STUR 收尾提交；init 越过 rseq 停点推进到动态初始化，新停点 = busybox `fmov d31,x0`（0x4256b8，非法指令）**。串口 `L4-REAL-USERLAND` 未达成。
   ① r43 收尾（`5fce5cf`）：SIMD LDUR/STUR（Q 形式 opc 判定按 clang 基准：size=00 且 opc≥2 为 16 字节）+ 双向单测 test_simd_ldur_stur + diag_r43 探针入库；make check 全绿。
   ② r43 停点根因闭环（探针 diag_r44 取证，tools/diag_r44.c）：停点 `str w0,[x3,#4]`（far=4）上游 = glibc `rseq_register_current_thread`：`bl memset`（0x4025c0）以 dst=x20+TLS 偏移（0x1a2c87e0，x20=tpidr_el0 全程正常）调用，**返回时 x0 被清零** → x3=0 → `str w0,[x3,#4]`（cpu_id=-1 标记）写 far=4 → fsc=5 内核 SIGSEGV kill-init。逐条盯 memset 内部四条 SIMD store 定位：**`str q0,[x0,x3]=0x3CA36800` 执行后 x0 由 0x1a2c87e0 变 0 且内存未写**。微型驱动直驱 step()（tools/t_r44.c）复现：指令被"成功"消费、x0 清零。
