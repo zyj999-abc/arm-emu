@@ -1,7 +1,7 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
 > 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
-> 当前状态：**L4 推进（r38）**——页别名归因闭环：四级描述符逐级 dump 实证 va=0x32b174b8 与 busybox .bss 页（pa=0x41f73000）的 L3 PTE 由内核 `__set_pte_at`（`__handle_mm_fault`→do_anonymous_page 路径）写入，页分配器把在用帧二次分配；修复 = mmu_walk 补 PTE AP 权限语义（EL0 RO 写/内核页读注入权限中止，FSC=0x2F），实测别名抹除事件 87→0（见 docs/HANDOFF.md 第 5 节 r38）。r37：DC ZVA 走 mem_write 收尾 + 清零者归因。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
+> 当前状态：**L4 推进（r39）**——el0_da 现场闭环：全程无 FSC=0x2F 权限中止，模拟器注入无误、kill-init=内核正确 SIGSEGV（far=8）；抹零者实锤=busybox memset `dc zva`（pc=0x4026a4）经堆匿名 RW 别名页（va=0x1a2c84b8）抹 TLS 自指针（pa=0x41f734c0），缺口定性=内核 do_anonymous_page 4K 路径把在用帧二次分配（rmap 仅 7 次且全为 THP 形态实参，见 docs/HANDOFF.md 第 5 节 r39）。r38：PTE AP 权限语义落地，别名抹除 87→0。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。

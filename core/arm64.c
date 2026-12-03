@@ -468,6 +468,21 @@ static uint8_t spsr_m_of(int el);
 
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc) {
     int cur = e->el & 3;
+    /* r39 限容诊断：EL0 注入的中止现场（pc/far/现场寄存器摘要）。
+     * 翻译错误(FSC=5)属正常按需分页只留前 16 条；其余（如权限错误 0x2F、
+     * 对齐等）全量留前 64 条——定位 kill-init 的致命中止。 */
+    if (cur == 0) {
+        static int n_t = 0, n_o = 0;
+        if ((fsc == 0x5 && n_t < 16) || (fsc != 0x5 && n_o < 64)) {
+            if (fsc == 0x5) n_t++; else n_o++;
+            fprintf(stderr, "[el0-abort w=%d fsc=%x] far=%llx pc=%llx x30=%llx "
+                            "x0=%llx x1=%llx x2=%llx x8=%llx\n",
+                    is_write, fsc, (unsigned long long)va,
+                    (unsigned long long)e->pc, (unsigned long long)e->x[30],
+                    (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                    (unsigned long long)e->x[2], (unsigned long long)e->x[8]);
+        }
+    }
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
                   | (uint64_t)spsr_m_of(cur);
