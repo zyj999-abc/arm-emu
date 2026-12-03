@@ -1640,6 +1640,93 @@ static void test_simd_ldq_stq(void) {
     emu64_free(e);
 }
 
+static void test_simd_ldst_regoff(void) {
+    printf("== test_simd_ldst_regoff\n");
+    /* r44：busybox memset str q0,[x0,x3]=0x3CA36800 实测停点。
+     * 根因：整数 regoff 块掩码 0x39200C00 漏 V 位，SIMD regoff 被错执行成
+     * 整数符号扩展加载（x0 清零、内存未写）。修复后：store 落内存 + x0 不变。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100（基址） */
+    emit(&p, movz(1, 3, 0x0010, 0));        /* x3 = 0x10（偏移） */
+    emit(&p, movz(1, 4, 0x005A, 0));        /* x4 = 0x5A（dup 字节源） */
+    emit(&p, 0x4E010C80u);                  /* dup v0.16b, w4 */
+    emit(&p, 0x3CA36820u);                  /* str q0,[x1,x3]（Rt=0 Rn=1 Rm=3 opt=3 S=0） */
+    emit(&p, movz(1, 5, 0x8110, 0));        /* x5 = 0x8110（[x1+x3]） */
+    emit(&p, ldr_x(6, 5, 0));
+    emit(&p, ldr_x(7, 5, 8));
+    /* 反向 1：x0 预置非零，str q0,[x0,x3] 不得清零 x0（根因回归）。
+     * 注意 emit_exit 覆写 x0，先经内存转存再断言。 */
+    emit(&p, movz(1, 0, 0x1234, 0));
+    emit(&p, 0x3CA36820u);                  /* 再存一次 */
+    emit(&p, str_x(0, 5, 0x10));            /* [x5+0x10] = x0 */
+    emit(&p, ldr_x(8, 5, 0));
+    emit(&p, ldr_x(9, 5, 0x10));            /* x9 = 转存的 x0 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    printf("  [dbg] x0=%llx x5=%llx x6=%llx x7=%llx x8=%llx x9=%llx\n",
+           (unsigned long long)emu64_reg(e, 0), (unsigned long long)emu64_reg(e, 5),
+           (unsigned long long)emu64_reg(e, 6), (unsigned long long)emu64_reg(e, 7),
+           (unsigned long long)emu64_reg(e, 8), (unsigned long long)emu64_reg(e, 9));
+    CHECK(emu64_reg(e, 6) == 0x5A5A5A5A5A5A5A5Aull &&
+          emu64_reg(e, 7) == 0x5A5A5A5A5A5A5A5Aull, "str q0,[x1,x3] 落内存");
+    CHECK(emu64_reg(e, 9) == 0x1234, "x0 不被 SIMD regoff store 破坏（根因回归）");
+    CHECK(emu64_reg(e, 8) == 0x5A5A5A5A5A5A5A5Aull, "第二次 store 结果一致");
+    emu64_free(e);
+
+    /* 反向 2：非法 option 须拒绝（opt=1 保留编码） */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 1, 0x8100, 0));
+    emit(&q, 0x3CA02820u);                  /* str q0,[x1,x0] opt=1 保留 → 非法 */
+    emit(&q, movz(1, 2, 0x18, 0));
+    emit(&q, 0xD4000001u);                  /* semihost 退出（不应到达） */
+    emu64_load(e, q.buf, q.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 1000000);
+    CHECK(rc == -1 && emu64_last_error(e) != 0, "非法 option 拒绝");
+    emu64_free(e);
+}
+
+static void test_simd_ldur_stur(void) {
+    printf("== test_simd_ldur_stur\n");
+    /* r43：busybox 停点 stur q0,[x5,#-0x10]=0x3C9F00A0（clang 对拍）。
+     * 编码规律：size=00 且 opc>=2 为 Q 形式 16 字节（STR Q=10/LDR Q=11）。
+     * 正向：dup 填 q0 → stur q0,[x1,#-0x10] 落内存读回比对；
+     * 反向：v1 预置非零 → ldur q1,[x1] 用内存模式覆盖 → stur q1 回存读回。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 4, 0x005A, 0));        /* x4 = 0x5A（dup 字节源） */
+    emit(&p, 0x4E010C80u);                  /* dup v0.16b, w4 */
+    emit(&p, 0x3C9F0020u);                  /* stur q0,[x1,#-0x10]（Rn=1：基编码先清 Rn=5 位段再置 1） */
+    emit(&p, movz(1, 2, 0x80F0, 0));        /* x2 = 0x80F0（[x1-0x10]） */
+    emit(&p, ldr_x(5, 2, 0));
+    emit(&p, ldr_x(6, 2, 8));
+    /* 反向：内存 [x1-0x10] 预置非零模式，v1 预置 0x5A，ldur q1 覆盖 v1 */
+    emit(&p, movz(1, 7, 0x1111, 0));
+    emit(&p, movk(1, 7, 0x2222, 1));
+    emit(&p, movk(1, 7, 0x1111, 2));
+    emit(&p, movk(1, 7, 0x2222, 3));        /* x7 = 0x2222111122221111 */
+    emit(&p, str_x(7, 2, 0));
+    emit(&p, str_x(7, 2, 8));
+    emit(&p, 0x4E010C81u);                  /* dup v1.16b, w4（预置非零） */
+    emit(&p, 0x3CC00041u);                  /* ldur q1,[x2]（clang 对拍 Rn=2） */
+    emit(&p, 0x3C810041u);                  /* stur q1,[x2,#0x10]（imm9=16=0x010） */
+    emit(&p, ldr_x(8, 2, 0x10));
+    emit(&p, ldr_x(9, 2, 0x18));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0x5A5A5A5A5A5A5A5Aull, "stur q0 落内存：低 8 字节");
+    CHECK(emu64_reg(e, 6) == 0x5A5A5A5A5A5A5A5Aull, "stur q0 落内存：高 8 字节");
+    /* ldur q1 覆盖 v1 预置（反向）后 stur q1 回存：内存模式 0x22221111_22221111 */
+    uint64_t pat = 0x2222111122221111ull;
+    printf("  [dbg] x8=%llx x9=%llx\n", (unsigned long long)emu64_reg(e, 8),
+           (unsigned long long)emu64_reg(e, 9));
+    CHECK(emu64_reg(e, 8) == pat && emu64_reg(e, 9) == pat,
+          "ldur q1 覆盖 v1 预置（反向）+ stur q1 回存");
+    emu64_free(e);
+}
+
 static void test_simd_movi(void) {
     printf("== test_simd_movi\n");
     /* r35：busybox memset 停点 movi v31.4s,#0=0x4F00041F（clang 编码对拍）。
@@ -2371,6 +2458,8 @@ int main(void) {
     test_sp_el0_mem();
     test_simd_dup();
     test_simd_ldq_stq();
+    test_simd_ldst_regoff();
+    test_simd_ldur_stur();
     test_simd_movi();
     test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);

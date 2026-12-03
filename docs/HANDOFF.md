@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（A 账号 r42：**FSC 编码非法根因闭环——权限中止注入误用 0x2F（非 ARM64 合法 FSC），内核 fault_info[0x2F]=do_bad → SIGSEGV kill-init，do_page_fault/COW 从未执行；修复为 0x0F（L3 权限错误）**；r41 停点定性纠偏：无「pfn 域污染」，0x600000420dbfc3 = protection_map[__P001]|pfn<<12 合法 RO PTE；修复后 /init 首次真实跑起来（ERET-EL0 ×15），新停点=init 跳入全零页 pc=0x4025f0 静默挂死，L4-REAL-USERLAND 未达成，见第 5 节 r42）
+> 最近更新：2026-12-04（B 账号 r44：**SIMD 寄存器偏移访存根因闭环——整数 regoff 块掩码 0x39200C00 漏 V 位（bit26）**，busybox memset 的 `str q0,[x0,x3]` 被错执行成整数符号扩展加载（x0 清零、内存未写），rseq 注册路径 `str w0,[x3,#4]` 写 far=4 → SIGSEGV kill-init；修复后推进到 `fmov d31,x0` 新停点。另含 r43 遗留 SIMD LDUR/STUR 收尾提交）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · B 账号（r44）· **SIMD 寄存器偏移访存根因闭环（commits `5fce5cf`/`f7bba15`）+ r43 遗留 LDUR/STUR 收尾提交；init 越过 rseq 停点推进到动态初始化，新停点 = busybox `fmov d31,x0`（0x4256b8，非法指令）**。串口 `L4-REAL-USERLAND` 未达成。
+  ① r43 收尾（`5fce5cf`）：SIMD LDUR/STUR（Q 形式 opc 判定按 clang 基准：size=00 且 opc≥2 为 16 字节）+ 双向单测 test_simd_ldur_stur + diag_r43 探针入库；make check 全绿。
+  ② r43 停点根因闭环（探针 diag_r44 取证，tools/diag_r44.c）：停点 `str w0,[x3,#4]`（far=4）上游 = glibc `rseq_register_current_thread`：`bl memset`（0x4025c0）以 dst=x20+TLS 偏移（0x1a2c87e0，x20=tpidr_el0 全程正常）调用，**返回时 x0 被清零** → x3=0 → `str w0,[x3,#4]`（cpu_id=-1 标记）写 far=4 → fsc=5 内核 SIGSEGV kill-init。逐条盯 memset 内部四条 SIMD store 定位：**`str q0,[x0,x3]=0x3CA36800` 执行后 x0 由 0x1a2c87e0 变 0 且内存未写**。微型驱动直驱 step()（tools/t_r44.c）复现：指令被"成功"消费、x0 清零。
+  ③ 根因：整数寄存器偏移访存块门 `(insn & 0x39200C00) == 0x38200800` **漏查 V 位（bit26）**，SIMD regoff 形式（0x3C 域）落入后被当 opc=2 整数符号扩展加载执行（rt=0 → rd_w(x0, sign_ext_byte=0)）。修复：①门改 `(insn & 0x3D200C00) == 0x38200800` 排除 V；②SIMD LDUR/STUR 块扩展 bit21=1 regoff 形式（opt=3 LSL/UXTX、2 UXTW、6 SXTW，S 缩放，无写回）。双向单测 test_simd_ldst_regoff（store 落内存 + x0 保持 + 非法 option 拒绝）；make check 全绿（254 ok / failures=0）。commit `f7bba15`。
+  ④ boot 回归（build/boot-r44.log/.err，30 亿预算）：rseq far=4 停点消失（18 次 el0-abort 全部为 fsc=5 按需分页被内核正确代管），`Run /init as init process` 后 init 在 EL0 持续推进（ERET-EL0 ×25，PC 0x400640→0x468e94→0x427ca0→0x42564c 动态初始化区）。注意：CLI boot 以 rc=0（emu64 halted，疑某 EL1 SVC x0 恰为 0x18 误触 semihost SYS_EXIT 契约）提前停止，diag_r44b 探针复跑同预算则停在 rc=-1 err=1——两路证据共同指向新停点。
+  ⑤ 新停点定性：busybox **pc=0x4256b8 `fmov d31,x0`**（V=1 SIMD↔通用寄存器标量搬运，未实现 → 非法指令；其后 `cnt v31.8b` 同样未实现）——busybox 初始化哈希/随机序列。**下一接棒建议**：①实现 FMOV 标量两向（GPR→Vn 低 64 位/上半清零；Vn→GPR）+ CNT，编码以 capstone 对拍（fx 教训：位段以实测字节为准），双向单测后 boot 回归；②查 CLI boot rc=0 的 semihost 误判路径（建议 EL1 SVC semihost 契约增加 imm16==0 且 x0∈{0x18,…} 白名单，避免内核 syscall 实参 0x18 误停机）；③达成后按 tools/init-l4.sh 验收序列冲 `L4-REAL-USERLAND`。
+  证据：build/check-r44.log（make check 全绿 254 ok）、build/boot-r44.log/.err（rseq 停点消失 + Run /init 后 EL0 推进现场）、build/diag-r44.log/.err（memset 内部四条 store 逐步取证 + [x4]/tp 全量现场）、build/diag-r44b.log/.err（复跑停点 pc=0x4256b8 err=1）、tools/diag_r44.c、tools/t_r44.c（微型直驱复现器）、tests/test_core.c（test_simd_ldst_regoff/test_simd_ldur_stur）、commits `5fce5cf`/`f7bba15`。
 - 2026-12-04 · A 账号（r42）· **r41「COW PTE pfn 域污染」定性纠偏 + 权限中止 FSC 编码根因修复（commit 本轮）——FSC 此前误用 0x2F（非法编码），内核 fault_info[0x2F]=do_bad → SIGSEGV kill-init，do_page_fault/COW 从未执行；修复为 0x0F（L3 权限错误）。修复后 /init 首次真实跑起来（ERET-EL0 ×15、fsc=5 按需分页 + fsc=0x0F COW 均正常代管），新停点 = init 跳入全零页（pc=0x4025f0 处 insn=0x00000000，err=1）静默挂死，L4-REAL-USERLAND 未达成**。
   ① r41 定性纠偏（探针链 diag_r42/diag_r42b/diag_r42d 实证）：①`__set_pte_at.constprop.0`（0x8304250，写出点 0x8304298 `str x19,[x20]`）9 次写出实参 pfn 全干净（如 0xe80000432faf43，bits45/46=0）；②「污染」叶子 0x600000420dbfc3 实为 protection_map[__P001]=0x0060000000000fc3（bits 53,54=PXN|UXN，Image/vmlinux 双向核对一致）| 0x420db000——**合法 RO 文件映射 PTE，无任何污染**（r41 的 0x600000000000 是十六进制位宽误读）；③prot 值（x1）、movk x2/x4（0xFF9FFFFFFFFFFFE3 / 0x006000000000000C）、orr-imm 2^50、orr-sh-lsl12 双向单测全部正确执行。
   ② 真因闭环（diag_r42e 轨迹窗口）：2f 写中止的内核处理路径 = el0t_64_sync → el0_da → do_mem_abort → **do_bad** → arm64_notify_die → arm64_show_signal（SIGSEGV），do_wp_page/wp_page_copy 从未出现——do_mem_abort 按 `fault_info[esr&0x3F]` 派发，0x2F 落 unknown 区。ARM64 权限错误 FSC 合法编码 = 0x0D/0x0E/0x0F（L1/L2/L3），模拟器 take_sync_abort 调用点（mem_read/mem_write）误用 0x2F。修复 = 两处 0x2F→0x0F + 注释/单测同步（test_el0_perm 断言改 FSC=0x0F）。

@@ -1337,6 +1337,56 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- LDUR / STUR + 寄存器偏移（SIMD：V=1；r43 busybox 停点 stur q0,[x5,#-0x10]=0x3C9F00A0 实测）
+     * 0qv111100 0L 000000 imm9 10 Rn Rt（unscaled/post/pre，bit21=0）；
+     * bit21=1 为寄存器偏移形式 0qv111100 Rm opt S 10 Rn Rt（r44 busybox memset
+     * str q0,[x0,x3]=0x3CA36800 实测：此前被整数 regoff 块漏 V 吞掉致 x0 清零）。
+     * Q 形式整 16 字节搬运，读回时上半清零；写回语义与整数 imm9 块一致。 --- */
+    if (((insn >> 24) & 0x3F) == 0x3C && ((insn >> 26) & 1) == 1) {
+        uint32_t size = (insn >> 30) & 3, opc = (insn >> 22) & 3;
+        uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
+        uint32_t mode = (insn >> 10) & 3; /* 00=unscaled 01=post 11=pre */
+        int64_t imm9 = 0;
+        int q = (size == 0 && opc >= 2);  /* STR/LDR Q（opc=10/11，clang 对拍 0x3C9F00A0/0x3CC00021） */
+        int bytes = q ? 16 : (1 << size);
+        uint64_t addr = base_r(e, rn);
+        if ((insn >> 21) & 1) {
+            /* 寄存器偏移：option 3=LSL/UXTX、2=UXTW、6=SXTW，S=0/1 缩放 */
+            uint32_t rm = fld(insn, 20, 16);
+            uint32_t opt = (insn >> 13) & 7, sh = (insn >> 12) & 1;
+            uint64_t amt = sh ? (8ull << size) : 0, off;
+            uint64_t rv = rd_r(e, rm);
+            if (opt == 3) off = rv << amt;
+            else if (opt == 2) off = (rv & 0xFFFFFFFFu) << amt;
+            else if (opt == 6) off = ((uint64_t)(int64_t)(int32_t)(rv & 0xFFFFFFFFu)) << amt;
+            else { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            addr += off;
+            mode = 0; /* regoff 无写回 */
+        } else {
+            imm9 = sext(fld(insn, 20, 12), 9);
+            if (mode == 3 || mode == 0) addr += imm9;
+            if (mode == 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        }
+        uint8_t buf[16] = {0};
+        int ok = 1;
+        for (int off = 0; off < bytes && ok; off += 8) {
+            int chunk = (bytes - off) < 8 ? (bytes - off) : 8;
+            uint64_t v = 0;
+            if (opc & 1) {
+                ok = mem_read(e, addr + off, chunk, &v) == 0;
+                if (ok) memcpy(buf + off, &v, chunk);
+            } else {
+                memcpy(&v, e->fregs[rt] + off, chunk);
+                ok = mem_write(e, addr + off, chunk, v) == 0;
+            }
+        }
+        if (!ok) return -1;
+        if (opc & 1) { memset(e->fregs[rt], 0, 16); memcpy(e->fregs[rt], buf, bytes); }
+        if (mode == 1) base_w(e, rn, base_r(e, rn) + imm9); /* post：写回旧基址+偏移 */
+        else if (mode == 3) base_w(e, rn, addr);            /* pre：写回新地址 */
+        e->pc = next; return 0;
+    }
+
     /* --- AdvSIMD MOVI（r35：busybox memset 停点 movi v31.4s,#0=0x4F00041F 实测）
      * 0Q0011110 cmode 000000 abcdefgh 01 00000 Rd；.2d 形式 bit29=1（0Q1011110）。
      * clang 单 bit 探针对拍（23 条）：imm8[4:0]=bits9:5、imm8[7:5]=bits18:16
@@ -1712,7 +1762,9 @@ static int step(emu64 *e) {
 
     /* --- LDR / STR（寄存器偏移：[Xn, Xm{, LSL #S}]，clang 实测 str x12,[x0,x10,lsl#3]=0xF82A780C、
      *     ldr x5,[x5,x6,lsl#3]=0xF86678A5、ldrb w0,[x19,x0]=0x38606A60） --- */
-    if ((insn & 0x39200C00u) == 0x38200800u) { /* size/opc 可变，下方分派 */
+    /* 掩码含 V 位（bit26）排除：0x39200C00 漏 V 使 SIMD regoff（0x3C 域）被本块
+     * 静默错执行成整数符号扩展加载（r44 busybox memset x0 清零根因，探针实证） */
+    if ((insn & 0x3D200C00u) == 0x38200800u) { /* size/opc 可变，下方分派 */
         uint32_t size = (insn >> 30) & 3;
         uint32_t opc = (insn >> 22) & 3;
         uint32_t rm = fld(insn, 20, 16);
