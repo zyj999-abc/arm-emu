@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-03（B 账号 r28：FAR_EL1/ESR_EL1 注册编码纠偏 e7878ae——init 在 EL0 完整执行，pause 循环存活；r29 进行中：CLI boot 取串口 Run /init 证据，正式标注 M5）
+> 最近更新：2026-12-03（B 账号 r32：**L3 收官——CLI boot 串口实证 `L3-USERLAND: /init is running on arm-emu!`**，闭环 EL0 SVC 向量化 + SPSR.M 架构编码两根因 c2e1fbd；下一接棒点=L4 Android arm64 规划/推送）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,15 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · B 账号（r32）· **🖥️ L3 正式收官：CLI boot 串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log，显式 --dtb build/board.dtb --initrd build/initramfs.cpio，30 亿预算 rc=1 err=0 预算耗尽正常停机）——init 的 dup3/write/pause 系统调用经 EL0 SVC 向量化→内核 syscall→tty→PL011 全链路上串口**。
+  ① 定位（探针 tools/diag_r32.c：init 前 400 步 EL0 现场）：init 的 syscall 全部「原样返回」——dup3(0,2) 返回 x0=0（未变）、write 返回 x0=1（mov x0,#1 旧值）、pause 不阻塞立即回环；r31 的「FR 轮询/tx 中断等待」假设排除（trace 里逐字节写 DR 的字符实为内核 printk，非 init 输出；FR=0x10 轮询语义正常）。
+  ② 根因 1（tools/diag_r32b.c：svc 窗口内核 EL1 指令流 **0 条**）：step() 把全部 SVC 吞进 semihost（x0 不匹配 op 仅前进 pc），EL0 syscall 从未向量化到 EL1。修复：EL0 SVC → VBAR_EL1+0x400（低 EL 同步异常向量），ESR_EL1=EC0x15|IL|ISS=imm16（**imm16 在 bits[20:5]，非 bits[15:0]——首版踩坑一次**），ELR=SVC+4，入口屏蔽 D/A/I/F；EL1/EL2 SVC 维持 semihosting 契约（test 程序退出依赖，EL 默认值=1 保住了全部单测）。
+  ③ 根因 2（timer_irq 差分回归暴露，diag_r32c.c）：take_exception/take_sync_abort 把 SPSR.M[3:0] 存成裸 EL 号（EL1 存 1），ERET 按 M[3:2] 解码把 EL1 误判成 EL0——**IRQ ERET 后内核态代码一直在 EL0 跑**，此前靠「semihost 无视 EL」掩盖（这也解释了 r28/r29 里 svc「看起来在执行」的假象：execve 是内核线程路径不经 EL0 svc，而 write EBADF 结论是源码推断非实测）。纠偏为架构编码：EL0t=0/EL1h=0b0101/EL2h=0b1010。
+  ④ 双向单测 test_svc_el0_vector（EL0 svc 向量化字段逐项正向 + EL1 svc semihost 契约两条反向）；make check 全绿（差分 8/8 含 timer_irq、编码对拍、fdt_check 双向、memguard 7/7）；machine 新增 armemu_machine_tick 公共接口（诊断探针链式 step hook 复用，避免顶掉设备模型 hook）。
+  ⑤ 验收：CLI boot 串口尾部 `Run /init as init process` → `L3-USERLAND: /init is running on arm-emu!`（UART trace 同证，init pause 阻塞后 UART 静默属正常）；init 存活至预算耗尽。
+  ⑥ **下一接棒起点（L4 规划）**：①推送（r27 遗留：本机无 token/SSH 密钥，待注入凭据后推 master 并打 tag `milestone-l3-complete`）；②L4 Android arm64（规划见本轮报告/HANDOFF 第 6 节）：bootargs/DTB 增 Android 惯例节点（如 fstab/verity 需求评估）→ Android GKI 内核（android12-5.10 起步，Debian 6.1 内核已验证的路径复用）→ init 进 Android init（.rc 解析需文件系统：当前 initramfs 极简，需补 ramdisk ext4 或 erofs 解包）→ binder IPC 驱动（/dev/binder，L4 最大新设备模型缺口）→ surfaceflinger/zygote 前置依赖（ashmem、anon_inode）；建议顺序：先 `milestone-l3-complete` tag + 推送，再 L4.0 用 Android GKI Image 复跑现有 boot 链取横幅，L4.1 binder，L4.2 filesystem/fstab，L4.3 Android init。
+  证据：build/boot-r32.log（验收行）、build/uart-trace-r32.log（DR 字符流）、build/diag-r32a.log/.err（EL0 400 步现场）、build/diag-r32b.err（svc 窗口 EL1 流 0 条）、tools/diag_r32*.c、tests/test_core.c（test_svc_el0_vector）、commit `c2e1fbd`。
+
 - 2026-12-03 · B 账号（r29）· **🖥️ M5 正式标注（tag `milestone-l3-userland`）：CLI boot 串口实证 `Run /init as init process`、init EL0 稳定运行；/dev/console 打开链路闭环（PL011 PID/CID + DTB apb_pclk + init.S fd dup）；init write 上串口的 tty TX 中断路径为已定位的下一缺口**。
   ① CLI boot 取证（build/boot-r29a.log，60 亿预算 2h）：串口尾部 `Run /init as init process`，init 存活 rc=0 err=0，无 kill-init panic；对照 r27 探针链（EL0 执行 → 缺页处理 → ERET 回用户 → pause）本质里程碑达成。
   ② init write 无输出根因链（两次 boot 对比闭环）：r29a 有 "unable to open an initial console" 警告 → **PL011 模型缺 PrimeCell PID/CID 寄存器**（amba 枚举读 0xFE0..0xFFF 得 0 → amba_device_add 静默失败 → pl011 不 probe → ttyAMA0 不注册）+ **DTB uart0 节点缺 clocks/clock-names**（pl011 devm_clk_get(NULL) 需 apb_pclk）→ r29b 警告消失、出现 `uart-pl011 9000000.uart0: no DMA platform data`（probe 成功实证）；**init.S 直接 write(1) 得 EBADF**（6.1 console_on_rootfs 只开 fd0）→ 补 dup3(0,1)/dup3(0,2)（commit `11a77a1`/`5801b04`）。

@@ -1,7 +1,7 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
 > 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
-> 当前状态：**L3 收官（M5 ✅）**——串口实证 `Run /init as init process`，用户态 init 在 EL0 稳定运行（r29）；init write 上串口的 tty TX 中断路径为下一接棒点。
+> 当前状态：**L3 收官（M5+，r32）**——串口实证 **`L3-USERLAND: /init is running on arm-emu!`**（build/boot-r32.log，CLI boot + initrd）：init 的 dup3/write/pause 系统调用经 EL0 SVC 向量化→内核→tty/PL011 全链路上串口（r32 闭环 EL0 SVC 向量化 + SPSR.M 架构编码两根因）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。
