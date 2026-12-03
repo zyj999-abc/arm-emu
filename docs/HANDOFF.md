@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（A 账号 r41：**WnR 根因闭环（模拟器侧）——take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 写中止当读故障映射只读零页致重试环；r40 停点定性纠偏（0xffffc172f090 为 48 位用户栈 VA 非内核指针）**；boot 大幅推进越过后首次进入 COW 路径，新停点=COW 新 PTE pfn 域污染，L4-REAL-USERLAND 未达成，见第 5 节 r41）
+> 最近更新：2026-12-04（A 账号 r42：**FSC 编码非法根因闭环——权限中止注入误用 0x2F（非 ARM64 合法 FSC），内核 fault_info[0x2F]=do_bad → SIGSEGV kill-init，do_page_fault/COW 从未执行；修复为 0x0F（L3 权限错误）**；r41 停点定性纠偏：无「pfn 域污染」，0x600000420dbfc3 = protection_map[__P001]|pfn<<12 合法 RO PTE；修复后 /init 首次真实跑起来（ERET-EL0 ×15），新停点=init 跳入全零页 pc=0x4025f0 静默挂死，L4-REAL-USERLAND 未达成，见第 5 节 r42）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · A 账号（r42）· **r41「COW PTE pfn 域污染」定性纠偏 + 权限中止 FSC 编码根因修复（commit 本轮）——FSC 此前误用 0x2F（非法编码），内核 fault_info[0x2F]=do_bad → SIGSEGV kill-init，do_page_fault/COW 从未执行；修复为 0x0F（L3 权限错误）。修复后 /init 首次真实跑起来（ERET-EL0 ×15、fsc=5 按需分页 + fsc=0x0F COW 均正常代管），新停点 = init 跳入全零页（pc=0x4025f0 处 insn=0x00000000，err=1）静默挂死，L4-REAL-USERLAND 未达成**。
+  ① r41 定性纠偏（探针链 diag_r42/diag_r42b/diag_r42d 实证）：①`__set_pte_at.constprop.0`（0x8304250，写出点 0x8304298 `str x19,[x20]`）9 次写出实参 pfn 全干净（如 0xe80000432faf43，bits45/46=0）；②「污染」叶子 0x600000420dbfc3 实为 protection_map[__P001]=0x0060000000000fc3（bits 53,54=PXN|UXN，Image/vmlinux 双向核对一致）| 0x420db000——**合法 RO 文件映射 PTE，无任何污染**（r41 的 0x600000000000 是十六进制位宽误读）；③prot 值（x1）、movk x2/x4（0xFF9FFFFFFFFFFFE3 / 0x006000000000000C）、orr-imm 2^50、orr-sh-lsl12 双向单测全部正确执行。
+  ② 真因闭环（diag_r42e 轨迹窗口）：2f 写中止的内核处理路径 = el0t_64_sync → el0_da → do_mem_abort → **do_bad** → arm64_notify_die → arm64_show_signal（SIGSEGV），do_wp_page/wp_page_copy 从未出现——do_mem_abort 按 `fault_info[esr&0x3F]` 派发，0x2F 落 unknown 区。ARM64 权限错误 FSC 合法编码 = 0x0D/0x0E/0x0F（L1/L2/L3），模拟器 take_sync_abort 调用点（mem_read/mem_write）误用 0x2F。修复 = 两处 0x2F→0x0F + 注释/单测同步（test_el0_perm 断言改 FSC=0x0F）。
+  ③ 修复后 boot 实测（build/boot-r42.log/.err、boot-r42b）：内核走完 init 启动链，`Run /init as init process` 后 ERET-EL0 ×15，用户 PC 多样化（0x468dd8/0x402660/0x467854…），far=0x5f3040/far=0x1a2c8020（brk，x8=0xd6=brk 系统调用）fsc=5 翻译错误与 far=0x5f04f8 fsc=0x0F 权限错误全部被内核正确代管；0x5f04f8 COW 后不再复现重试环。
+  ④ 新停点定性（diag_r42f EL0 PC 采样）：ERET-EL0 15 后 init 无任何中止/系统调用陷入，200 亿指令预算内静默挂死；pc=0x4025f0 处指令字 = 0x00000000（全零页），err=1。疑点 = busybox ELF 装载器（疑似 brk/mmap 零页需求填充链路）跳入了未正确填充的代码页——下一轮从「谁把全零页映射进 0x402000 段/0x4025f0 跳入点上游」接棒。
+  ⑤ 接棒建议：①探针盯 0x4025f0 跳入点的上游（x30/ELR 链）与 ELF loading 的 mmap/brk 映射内容填充（demand paging zero page vs文件页读入）；②核对 0x402000 段是否 busybox .text，若为匿名映射需查 kernel 的 map_blob/zero page 路径；③每改 C 必重编三件套+探针；CLI boot 显式 --dtb/--initrd；④注意 CLI boot 串口输出在退出时一次性捕获。
+  证据：build/check-r42.log（make check 全绿 252 ok / failures=0）、build/boot-r42.log/.err 与 boot-r42b.log/.err（FSC 修复后 /init 启动 + 静默挂死现场）、build/diag-r42.log/.err（set_pte 实参）、build/diag-r42b.log/.err（PT 页写入者）、build/diag-r42d.log/.err（寄存器扫描 + orr-pre）、build/diag-r42e.log（2f do_bad 轨迹窗口）、build/diag-r42f.log/.err（EL0 PC 采样）、tools/diag_r42*.c、commit 本轮。
 - 2026-12-04 · A 账号（r41）· **ESR.WnR 缺失根因闭环（模拟器侧，commit `02bbeae`）——take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 数据中止当读故障 → do_anonymous_page 走零页路径映射 RO 页 → 用户写重试 fsc=0x2F 无限循环；r40 停点定性纠偏**。目标串口 `L4-REAL-USERLAND` 未达成（新停点=COW 新 PTE pfn 域污染，见④）。
   ① r33 嫌疑收口（限容探针 core 内联：sp0-w/ERET-EL0 全录）：`msr sp_el0` 写入者仅两类——kernel_entry（pc=0xffff8000080166a8，写 tsk 暂存）与 kernel_exit（pc=0xffff8000080120cc，恢复 regs->sp），**ERET 前恢复确实被执行且保存正确**；r33 别名方案（REG sp_el0 → &e->sp[0]）无冲突。
   ② r40 停点定性纠偏：sp 恢复值 0xffffc172f090 是**合法用户栈 VA**——Debian 6.1 内核 VA_BITS=48（用户空间 0~0x1000000000000，STACK_TOP_MAX=0x1000000000000，setup_arg_pages 三方快照实证 x26(vm_end)=STACK_TOP_MAX、x20=随机化栈顶 0xffffc1730000 合法），r40 的「内核线性指针」是 39 位 PAGE_OFFSET 误读。

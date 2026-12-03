@@ -1925,8 +1925,8 @@ static void test_el0_perm(void) {
     CHECK(e->mem[0x5000] == 0, "EL0 写 RO 页被拦，内存未变（反向）");
     CHECK(e->el == 1, "RO 写 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = RO 页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x2F),
-          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x2F(三级权限错误)");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x0F),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x0F(L3 权限错误,r42 纠偏)");
     emu64_free(e);
 
     /* EL0 读内核页（bit6=0）→ 权限中止（正向：用户不得读穿内核页） */
@@ -1954,8 +1954,8 @@ static void test_el0_perm(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "EL0 读内核页 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x7000, "FAR_EL1 = 内核页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x2F),
-          "ESR_EL1：FSC=0x2F(权限错误)");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x0F),
+          "ESR_EL1：FSC=0x0F(权限错误,r42 纠偏)");
     emu64_free(e);
 
     /* EL1 不受限（内核经自身映射访问 RO 用户页属合法路径，不注入） */

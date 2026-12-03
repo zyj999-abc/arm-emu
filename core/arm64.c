@@ -311,9 +311,10 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
         addr = mmu_boot_translate(e, addr);
     }
     /* r38：EL0 PTE 权限语义（AP[1]=bit6 用户可访问）。内核页 EL0 读 → 权限中止
-     * （FSC=0x2F 三级权限错误），无此检查则 EL0 可静默读穿内核页。 */
+     * （FSC=0x0F 三级权限错误，r42 纠偏：0x2F 非法编码致内核 do_bad），
+     * 无此检查则 EL0 可静默读穿内核页。 */
     if (walked && (e->el & 3) == 0 && !(leaf & (1 << 6))) {
-        take_sync_abort(e, va, 0, 0x24, 0x2F);
+        take_sync_abort(e, va, 0, 0x24, 0x0F);
         return -2;
     }
     if (e->mem_hook)
@@ -384,13 +385,16 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
         }
         addr = mmu_boot_translate(e, addr);
     }
-    /* r38/r40：EL0 PTE 写权限（ARM64 VMSA AP 编码：AP[1]=bit6=PTE_USER，
+    /* r38：EL0 PTE 权限语义（ARM64 VMSA AP 编码：AP[1]=bit6=PTE_USER，
      * AP[2]=bit7=PTE_RDONLY——AP=01(bit7=0,bit6=1) 才是 EL0 RW，AP=11(两者皆 1)
      * 为 EL0 只读）。r38 版检查把 bit7 语义写反（要求 bit7=1 才放行写），
      * 致 EL0 可静默写穿任何 RO 页（Linux 零页别名 PTE 0x…fc3 即 bit7=1 RO，
      * busybox dc zva 经堆别名页写穿抹零 .data 帧 = kill-init 根因）。
      * 修复：EL0 写需 bit6=1（用户页）且 bit7=0（非只读），违例注入
-     * 数据中止 EC=0x24/FSC=0x2F；EL1 不受限（内核写 RO 用户页属 COW 合法路径）。 */
+     * 数据中止 EC=0x24/FSC=0x0F；EL1 不受限（内核写 RO 用户页属 COW 合法路径）。
+     * r42 根因修复：FSC 此前误用 0x2F——ARM64 权限错误 FSC=0x0D/0E/0F
+     * （L1/L2/L3），0x2F 落 fault_info[] "unknown" 区 → 内核 do_bad → SIGSEGV
+     * kill-init（do_page_fault/COW 从未执行）。 */
     if (walked && (e->el & 3) == 0 &&
         (!(leaf & (1 << 6)) || (leaf & (1 << 7)))) {
         /* r41 限容探针：0x5f04f8 的 2f 重试环——每次注入时模拟器看到的叶子 */
@@ -404,11 +408,41 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
                         (unsigned long long)(leaf >> 12), (unsigned long long)e->pc);
             n_2f++;
         }
-        take_sync_abort(e, va, 1, 0x24, 0x2F);
+        take_sync_abort(e, va, 1, 0x24, 0x0F);
         return -2;
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
+    /* r42 限容探针：描述符污染形态捕捉——8 字节 store 写出 bit0=1 且
+     * bits45/46（0x600000000000）或 bit55（0x80000000000000）置位的值
+     * （合法 PA≤0x43ffffff，这些位不可能出现在正确描述符里） */
+    if (bytes == 8 && (val & 1) && (val & 0x600000000000ull)) {
+        static int n_poll = 0;
+        if (n_poll < 24)
+            fprintf(stderr, "[desc-poll45 %d] pc=%llx el=%d addr=%llx val=%llx\n",
+                    n_poll, (unsigned long long)e->pc, e->el & 3,
+                    (unsigned long long)addr, (unsigned long long)val);
+        n_poll++;
+    }
+    if (bytes == 8 && (val & 1) && (val & 0x80000000000000ull)) {
+        static int n_poll = 0;
+        if (n_poll < 24)
+            fprintf(stderr, "[desc-poll55 %d] pc=%llx el=%d addr=%llx val=%llx\n",
+                    n_poll, (unsigned long long)e->pc, e->el & 3,
+                    (unsigned long long)addr, (unsigned long long)val);
+        n_poll++;
+    }
+    /* r42b 限容探针：盯 5f04f8 的 L2/L3 PT 页（PA 0x42fc5000-0x42fc6fff）
+     * 的一切写入（任意尺寸）——污染描述符 0x600000420dbfc3 的写入者抓捕 */
+    if (((addr >= 0x42fc54f0ull && addr < 0x42fc5500ull) ||
+         val == 0x600000420dbfc3ull) && val != 0) {
+        static int n_ptw = 0;
+        if (n_ptw < 96)
+            fprintf(stderr, "[pt-w %d] pc=%llx el=%d addr=%llx sz=%d val=%llx\n",
+                    n_ptw, (unsigned long long)e->pc, e->el & 3,
+                    (unsigned long long)addr, bytes, (unsigned long long)val);
+        n_ptw++;
+    }
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -529,7 +563,7 @@ static uint8_t spsr_m_of(int el);
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc) {
     int cur = e->el & 3;
     /* r39 限容诊断：EL0 注入的中止现场（pc/far/现场寄存器摘要）。
-     * 翻译错误(FSC=5)属正常按需分页只留前 16 条；其余（如权限错误 0x2F、
+     * 翻译错误(FSC=5)属正常按需分页只留前 16 条；其余（如权限错误 0x0F、
      * 对齐等）全量留前 64 条——定位 kill-init 的致命中止。 */
     if (cur == 0) {
         static int n_t = 0, n_o = 0;
@@ -552,7 +586,7 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc
     /* r41 根因修复：数据中止必须编码 WnR（ESR bit6，ISS[6]，ESR_ELx_WnR）。
      * 此前恒为 0 → 内核把所有 EL0 写中止当成读故障 → do_anonymous_page 走
      * 零页路径映射只读页（pte_mkspecial(ZERO_PAGE)，AP=11 用户只读，r40 实证
-     * 的"只读 fault 走零页路径+无 rmap"真因）→ 用户写重试 → FSC=0x2F 权限
+     * 的"只读 fault 走零页路径+无 rmap"真因）→ 用户写重试 → FSC=0x0F 权限
      * 中止 → 内核可写 VMA 下无法收敛 → busybox __libc_start_main 序言无限
      * 重试（far 恒定 0xffffc172eff0，实为 48 位用户栈 VA，非内核线性指针）。 */
     e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | (uint64_t)fsc
