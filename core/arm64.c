@@ -332,6 +332,46 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     return 0;
 }
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
+    /* r41 限容探针：盯内核线性区间 0xffffc172xxxx 值的全部写入者
+     * （定位 execve 后 pt_regs->sp 被写成 0xffffc172f090 的上游源头） */
+    if ((e->el & 3) == 1 && val >= 0xffffc1720000ull && val < 0xffffc1730000ull) {
+        static int n_lin = 0;
+        if (n_lin < 48)
+            fprintf(stderr, "[lin-w %d] pc=%llx addr=%llx val=%llx\n",
+                    n_lin, (unsigned long long)e->pc,
+                    (unsigned long long)addr, (unsigned long long)val);
+        n_lin++;
+    }
+    /* r41c 限容探针：全程盯 bprm->p（地址 0xffff000002772818）的写入序列，
+     * 定位 execve 栈指针从用户 VA 变内核线性地址的确切位置 */
+    if (addr == 0xffff000002772818ull) {
+        static int n_bprm = 0;
+        if (n_bprm < 64)
+            fprintf(stderr, "[bprm->p %d] pc=%llx val=%llx\n",
+                    n_bprm, (unsigned long long)e->pc,
+                    (unsigned long long)val);
+        n_bprm++;
+    }
+    /* r41b 限容探针：精确盯 0xffffc172f090 值的写入者（pt_regs->sp 污染源） */
+    if (val == 0xffffc172f090ull) {
+        static int n_f090 = 0;
+        if (n_f090 < 8)
+            fprintf(stderr, "[F090-w %d] pc=%llx el=%d addr=%llx\n",
+                    n_f090, (unsigned long long)e->pc, e->el & 3,
+                    (unsigned long long)addr);
+        n_f090++;
+    }
+    /* r41 限容探针：盯写入地址落在 0xffffc1720000..0xffffc1730000 的写
+     * （直接观测 pt_regs 区域被谁改写；仅 EL1，避开 EL0 重试循环） */
+    if ((e->el & 3) == 1 && addr >= 0xffffc1720000ull && addr < 0xffffc1730000ull) {
+        static int n_lina = 0;
+        if (n_lina < 64)
+            fprintf(stderr, "[lin-tgt %d] pc=%llx addr=%llx val=%llx\n",
+                    n_lina, (unsigned long long)e->pc,
+                    (unsigned long long)addr, (unsigned long long)val);
+        n_lina++;
+    }
+
     uint64_t va = addr;
     int walked = 0;
     uint64_t leaf = 0;
@@ -353,6 +393,17 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
      * 数据中止 EC=0x24/FSC=0x2F；EL1 不受限（内核写 RO 用户页属 COW 合法路径）。 */
     if (walked && (e->el & 3) == 0 &&
         (!(leaf & (1 << 6)) || (leaf & (1 << 7)))) {
+        /* r41 限容探针：0x5f04f8 的 2f 重试环——每次注入时模拟器看到的叶子 */
+        if (va == 0x5f04f8ull) {
+            static int n_2f = 0;
+            if (n_2f < 3)
+                fprintf(stderr, "[2f-leaf %d] leaf=%llx bit6=%llx bit7=%llx "
+                                "pfn=%llx pc=%llx\n", n_2f,
+                        (unsigned long long)leaf, (unsigned long long)((leaf >> 6) & 1),
+                        (unsigned long long)((leaf >> 7) & 1),
+                        (unsigned long long)(leaf >> 12), (unsigned long long)e->pc);
+            n_2f++;
+        }
         take_sync_abort(e, va, 1, 0x24, 0x2F);
         return -2;
     }
@@ -463,6 +514,10 @@ static void semihost(emu64 *e) {
 
 /* ---------- 单步执行 ---------- */
 
+/* r41 探针：msr sp_el0 写入环形缓冲（最近 4 次），ERET 回 EL0 时回放 */
+static uint64_t r41_pc[4], r41_val[4];
+static int r41_n;
+
 /* r26：EL0 同步异常注入（用户页按需分页）——内核缺页处理映射页面后 ERET 回来。
  * EC：0x20=来自低 EL 的指令中止，0x24=来自低 EL 的数据中止；DFSC/FSC=0x05
  * （level 0 翻译错误）；FAR_EL1=故障 VA。 */
@@ -494,7 +549,14 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc
     e->elr_el[1] = e->pc;
     e->spsr_el[1] = spsr;
     e->far_el1 = va;
-    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | (uint64_t)fsc;
+    /* r41 根因修复：数据中止必须编码 WnR（ESR bit6，ISS[6]，ESR_ELx_WnR）。
+     * 此前恒为 0 → 内核把所有 EL0 写中止当成读故障 → do_anonymous_page 走
+     * 零页路径映射只读页（pte_mkspecial(ZERO_PAGE)，AP=11 用户只读，r40 实证
+     * 的"只读 fault 走零页路径+无 rmap"真因）→ 用户写重试 → FSC=0x2F 权限
+     * 中止 → 内核可写 VMA 下无法收敛 → busybox __libc_start_main 序言无限
+     * 重试（far 恒定 0xffffc172eff0，实为 48 位用户栈 VA，非内核线性指针）。 */
+    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | (uint64_t)fsc
+               | (is_write ? (1ull << 6) : 0);
     e->el = 1;
     e->pc = e->vbar_el1 + 0x400;   /* 从更低 EL 来的同步异常向量 */
     e->daif |= 0xF;                /* 入口屏蔽 D/A/I/F（内核自行恢复） */
@@ -502,6 +564,32 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc
 }
 
 static int step(emu64 *e) {
+    /* r41 限容探针：setup_arg_pages 的 stack_shift 计算点（
+     * 0xffff8000083b25b0: x1 = x20(stack_top对齐) - x26(vma->vm_end)），
+     * 快照三方定位谁先坏。 */
+    if (e->pc == 0xffff8000083b25b0ull) {
+        static int n_sap = 0;
+        if (n_sap < 8)
+            fprintf(stderr, "[sap-shift %d] x20(top)=%llx x26(vm_end)=%llx "
+                            "p_old=%llx\n", n_sap,
+                    (unsigned long long)e->x[20],
+                    (unsigned long long)e->x[26],
+                    (unsigned long long)e->x[0]);
+        n_sap++;
+    }
+    /* r41 限容探针：load_elf_binary 里 bprm->p 最终计算点（arch_align_stack
+     * 形态：x24=(x24-x1-w0*8)&~0xF，0xffff800008438854  and 后的 str），
+     * 快照参与运算的寄存器，定位谁先坏。 */
+    if (e->pc == 0xffff800008438850ull) {
+        static int n_bprmp = 0;
+        if (n_bprmp < 4)
+            fprintf(stderr, "[bprm-p %d] x24=%llx x1=%llx w0=%x x25=%llx\n",
+                    n_bprmp, (unsigned long long)e->x[24],
+                    (unsigned long long)e->x[1],
+                    (unsigned)(e->x[0] & 0xffffffff),
+                    (unsigned long long)e->x[25]);
+        n_bprmp++;
+    }
     /* r26：EL0 用户 VA 翻译失败 → 注入同步异常（内核按需分页后 ERET 回来），
      * 不得走 legacy 恒等回落（那会读到全 0 当指令执行）。 */
     if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
@@ -668,6 +756,19 @@ static int step(emu64 *e) {
                 e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
             }
             *slot = rd_r(e, rt);
+            /* r41 限容探针：盯全部 msr sp_el0 写入者与值（内核约定 EL1 期
+             * SP_EL0=current 暂存、ERET 前 msr sp_el0,regs->sp 恢复）。
+             * 环形留最近 4 次写入（pc,val），ERET 回 EL0 时回放。 */
+            if (e->sysregs[found].msr_pat == 0xD5184100u) {
+                static int n_sp0w = 0;
+                uint64_t v = *slot;
+                if (n_sp0w < 64)
+                    fprintf(stderr, "[sp0-w %d] pc=%llx el=%d val=%llx\n",
+                            n_sp0w, (unsigned long long)e->pc, e->el & 3,
+                            (unsigned long long)v);
+                n_sp0w++;
+                r41_pc[r41_n & 3] = e->pc; r41_val[r41_n & 3] = v; r41_n++;
+            }
             /* CSSELR_EL1 写入切换 CCSIDR 视图：按 level 给出自洽的 cache 几何 */
             if (e->sysregs[found].msr_pat == 0xD51A0000u) {
                 static const uint64_t ccsidr_tab[8] = {
@@ -691,6 +792,28 @@ static int step(emu64 *e) {
         e->daif = (uint64_t)((s >> 6) & 0xF);
         /* SPSR.M[3:2] 编码异常级：0b00=EL0（用户态，r26 起允许）、0b01=EL1、0b10=EL2 */
         uint8_t el_new = (uint8_t)((m >> 2) & 3);
+        /* r41 限容探针：ERET 回 EL0 时回放最近 4 次 msr sp_el0 写入 +
+         * 当前 sp[0]，并记录每次回 EL0 的 sp[0] 变化序列（首 8 次全打，
+         * 之后仅值变化时打，总 cap 32）。 */
+        if (el_new == 0) {
+            static int n_er0 = 0;
+            static uint64_t last_sp0 = 0;
+            static int n_printed = 0;
+            int show = (n_er0 < 8) || (e->sp[0] != last_sp0 && n_printed < 32);
+            if (show && n_printed < 32) {
+                n_printed++;
+                fprintf(stderr, "[ERET-EL0 %d] elr=%llx sp0=%llx last4:",
+                        n_er0, (unsigned long long)target,
+                        (unsigned long long)e->sp[0]);
+                for (int i = (r41_n > 4 ? r41_n - 4 : 0); i < r41_n; i++)
+                    fprintf(stderr, " [%llx=%llx]",
+                            (unsigned long long)r41_pc[i & 3],
+                            (unsigned long long)r41_val[i & 3]);
+                fprintf(stderr, "\n");
+            }
+            last_sp0 = e->sp[0];
+            n_er0++;
+        }
         e->el = el_new;
         e->pc = target;
         return 0;
@@ -1033,7 +1156,11 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- LDP / STP（寄存器对：post/offset/pre-index） --- */
+    /* --- LDP / STP / LDNP / STNP（寄存器对：post/offset/pre-index）---
+     * r41：补 NP 变体——内核 clear_page/copy_page 大循环用 stnp/ldnp 非时间
+     * 性形式（实测 0xffff800008c8bc70 stnp x2,x3,[x0,#-0x100]=0xA8300C02）。
+     * NP 与普通对同 bits29:27=101 域，区别仅在 mode bits[24:23]=00（仅
+     * offset 形式），语义与 offset 形式等价。 */
     if (((insn >> 27) & 7) == 5 && !((insn >> 26) & 1)) {
         int sf = (insn >> 31) & 1;
         int L = (insn >> 22) & 1;
@@ -1042,14 +1169,18 @@ static int step(emu64 *e) {
         int sz = sf ? 8 : 4;
         int64_t imm = sext(fld(insn, 21, 15), 7) * sz;
         uint64_t addr = base_r(e, rn);
-        if (mode == 3) {                       /* pre-index：先加基址 */
+        /* r41：pre/post-index 写回必须在访存成功后进行——架构规定故障的
+         * store/load 不得写回基址寄存器。此前先写回再访存，EL0 中止重试
+         * 时基址被反复推进（stp [sp,#-0xa0]! 每次 far 递减 0xa0 的实测根因）。 */
+        int wb = 0;
+        if (mode == 3) {                       /* pre-index：基址+偏移访问 */
             addr += imm;
-            base_w(e, rn, addr);
+            wb = 1;
         } else if (mode == 1) {                /* post-index：旧基址访问 */
-            base_w(e, rn, base_r(e, rn) + imm);
-        } else if (mode == 2) {                /* offset：基址 + 偏移 */
+            wb = 1;
+        } else if (mode == 2 || mode == 0) {   /* offset：基址+偏移（00=NP 变体，仅此形式） */
             addr += imm;
-        } else {                               /* 00 未定义 */
+        } else {                               /* 其余未编码 */
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
         uint64_t m = sf ? ~0ull : 0xFFFFFFFFull;
@@ -1063,6 +1194,7 @@ static int step(emu64 *e) {
             if (mem_write(e, addr, sz, rd_r(e, rt) & m) != 0) return -1;
             if (mem_write(e, addr + sz, sz, rd_r(e, rt2) & m) != 0) return -1;
         }
+        if (wb) base_w(e, rn, (mode == 1) ? base_r(e, rn) + imm : addr);
         e->pc = next; return 0;
     }
 

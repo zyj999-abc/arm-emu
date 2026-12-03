@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（A 账号 r40：**kill-init 根因闭环（模拟器侧）——r38 的 EL0 AP 写检查把 ARM64 AP 编码写反（bit7=PTE_RDONLY），修复后 EL0 写穿 RO 零页别名被正确拦截**；boot 新停点=init 用户 SP 携带内核线性指针，L4-REAL-USERLAND 未达成，见第 5 节 r40）
+> 最近更新：2026-12-04（A 账号 r41：**WnR 根因闭环（模拟器侧）——take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 写中止当读故障映射只读零页致重试环；r40 停点定性纠偏（0xffffc172f090 为 48 位用户栈 VA 非内核指针）**；boot 大幅推进越过后首次进入 COW 路径，新停点=COW 新 PTE pfn 域污染，L4-REAL-USERLAND 未达成，见第 5 节 r41）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · A 账号（r41）· **ESR.WnR 缺失根因闭环（模拟器侧，commit `02bbeae`）——take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 数据中止当读故障 → do_anonymous_page 走零页路径映射 RO 页 → 用户写重试 fsc=0x2F 无限循环；r40 停点定性纠偏**。目标串口 `L4-REAL-USERLAND` 未达成（新停点=COW 新 PTE pfn 域污染，见④）。
+  ① r33 嫌疑收口（限容探针 core 内联：sp0-w/ERET-EL0 全录）：`msr sp_el0` 写入者仅两类——kernel_entry（pc=0xffff8000080166a8，写 tsk 暂存）与 kernel_exit（pc=0xffff8000080120cc，恢复 regs->sp），**ERET 前恢复确实被执行且保存正确**；r33 别名方案（REG sp_el0 → &e->sp[0]）无冲突。
+  ② r40 停点定性纠偏：sp 恢复值 0xffffc172f090 是**合法用户栈 VA**——Debian 6.1 内核 VA_BITS=48（用户空间 0~0x1000000000000，STACK_TOP_MAX=0x1000000000000，setup_arg_pages 三方快照实证 x26(vm_end)=STACK_TOP_MAX、x20=随机化栈顶 0xffffc1730000 合法），r40 的「内核线性指针」是 39 位 PAGE_OFFSET 误读。
+  ③ 根因修复（core/arm64.c take_sync_abort）：数据中止按 is_write 编码 ESR bit6（WnR）——此前恒 0，内核把写中止当读 → 零页 RO 映射 → 写重试 → 2f 权限中止 → 内核可写 VMA 下无法收敛（far 恒定 0xffffc172eff0 重试环实证）。连带修复：①LDP/STP pre/post-index 写回改为访存成功后进行（架构规定故障访存不得写回基址，旧实现中止重试 far 逐次递减 0xA0）；②STNP/LDNP 补齐（内核实测 stnp x2,x3,[x0,#-0x100]=0xA8300C02，clear_page 大循环首条未实现指令，NP 与普通对同 bits29:27=101 域、mode=00 仅 offset 形式）。双向单测 test_wnr（写=1/读与取指=0）+ test_stnp_ldnp（编码 capstone 对拍；教训重演：emit_exit 覆写 x0 勿作被测寄存器）。make check 全绿（246 ok / failures=0）。
+  ④ 修复后 boot 实测（build/boot-r41g/i.log/.err）：busybox **越过 __libc_start_main 序言**（r40 停点 404b28 → 推进至 404f00+），栈故障 0xffffc172eff0 仅 1 次即被正确映射（WnR 生效），按需分页全部正常代管；新停点 = .data 页 0x5f04f8 写 0x5f04f8 → 2f 重试环（64 次 far/pc 恒定）。探针 diag_r41 实锤：中止时叶子 PTE=0x600000420dbfc3——**bit7=1(RO) 且 pfn 域被污染**（合法 pfn=0x420db/phys 0x420db000，描述符多出 0x600000000000，即 bits45/46 被置位，超物理范围）→ 内核 COW 路径（do_wp_page）构造新 PTE 时模拟器误执行污染；轨迹窗口（2000 条）显示内核走 el0t_64_sync→fault→COW memset 清新页，set_pte 落点未截到。
+  ⑤ 下一接棒建议（L4.3 收口）：①探针盯 COW 路径 set_pte 写入实参（0x8304250 __set_pte_at）与新 anon 页分配返回值（alloc_pages 的 x0），定位哪个指令把 pfn 高位（bits45/46，疑似 0x3<<44 形态标志位/属性污染）带入描述符；②反汇编 do_wp_page/wp_page_copy_one 逐条核对 pte 构造（mkwrite/mkdirty/mksoftdirty 位段）；③修复后预期 0x5f04f8 页 COW 成功，init 推进 busybox 多命令验收序列冲 `L4-REAL-USERLAND`（验收行 tools/init-l4.sh 的 echo/uname 序列）；④每改 C 必重编三件套+diag_r41 探针；⑤注意 CLI boot 串口输出在退出时一次性捕获（out 字段），运行中不可见。
+  证据：build/check-r41.log（make check 全绿 246 ok）、build/boot-r41g.log/.err 与 boot-r41i.log/.err（WnR 修复后推进现场 + 2f 重试环）、build/diag-r41.log（2f 窗口 3 次叶子 dump + 内核 PC 轨迹）、build/diag-r41.err（注入点叶子打印）、tools/diag_r41.c、commit `02bbeae`。
 - 2026-12-04 · A 账号（r40）· **kill-init 根因闭环（模拟器侧）：r38 落地的 EL0 AP 写检查把 ARM64 AP 编码语义写反——bit7=PTE_RDONLY（=1 只读），旧检查却要求 bit7=1 才放行 EL0 写，等于「只允许写穿只读页」。修复后 busybox dc zva 经 RO 零页别名抹零 .data 帧的链路被正确拦截（这正是 r39「别名是 RW 匿名页可写」结论的来源——编码记反）。commit 本轮；目标串口 `L4-REAL-USERLAND` 未达成（新停点见④）**。
   ① 双探针取实证（tools/diag_r40a.c 分配器 + diag_r40b.c fault 窗口 + diag_r40c.c 全 PC 轨迹，均限容）：①[sp-w] 帧 0x41f73000 的 struct page（vmemmap VA 0xfffffc000007c8c0）全生命周期仅 12 次写入（memmap init 期 refcount=1 + freelist 挂链，pc=0x8cd1888..ac=vmemmap_populate 区），此后无任何 refcount 更新；②get_page_from_freelist（0x83312b4）全程**从未返回**该帧的 struct page——该帧不是 buddy 二次分配的，r39「分配器把在用帧当 free」假设排除；③brk fault（far=1a2c8020）窗口全轨迹：`__handle_mm_fault`(0x8309b20)→gpf→`__set_pte_at`(0x8304250, lr=0x830a928) 三次同值，**无 anon_rmap**。
   ② 反汇编 vmlinux（tools/kernel-db 带符号包）定性：0x830a90c（bl page_add_new_anon_rmap）→0x830a918（lru）→0x830a924（bl set_pte_at）为同一基本块，但 0x830a9b0 `b 0x830a91c` 可直跳入 set_pte 块绕过 rmap——这是 6.1 do_anonymous_page **只读 fault 走零页路径**（pte_mkspecial(ZERO_PAGE)，本就不走 rmap，正常内核行为）；entry PTE=0x160000041f73fc3（bit56=PTE_SPECIAL，PFN=0x41f73）→ **别名页 = 内核 ZERO_PAGE 映射到堆区（帧 0x41f73000 同帧，AP=11 用户只读）**。rmap 缺席的疑点收口（r39 疑点①「内联分支被静默错执行」排除）。

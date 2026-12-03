@@ -1396,8 +1396,8 @@ static void test_dc_zva_memwrite(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "dc zva EL0 翻译失败 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x8000, "FAR_EL1 = dc zva 目标块 VA 0x8000");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x5),
-          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x05");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x5),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
     int nz2 = 1;
     for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0xA5) nz2 = 0;
     CHECK(nz2, "中止注入后目标块内存不被静默清零");
@@ -1719,6 +1719,44 @@ static void test_simd_movi(void) {
 #undef MOVI_2D
 }
 
+static void test_stnp_ldnp(void) {
+    printf("== test_stnp_ldnp\n");
+    /* r41：NP 变体（非时间性访存对）——内核 clear_page/copy_page 大循环
+     * 实测 stnp x2,x3,[x0,#-0x100]=0xA8300C02（boot Run /init 后首个未实现
+     * 指令停点）。NP 与普通对同域，mode bits[24:23]=00 仅 offset 形式，语义
+     * 与 offset 等价；此前被当"未定义"非法拒掉。编码经 capstone 对拍。 */
+    emu64 *e = mk();
+    prog t = {0};
+    emit(&t, movz(1, 2, 0x11, 0));
+    emit(&t, movz(1, 3, 0x22, 0));
+    emit(&t, movz(1, 20, 0x1000, 0));       /* x20 = 0x1000（基址，勿用 x0：emit_exit 覆写 x0） */
+    emit(&t, 0xA8300E82u);                  /* stnp x2,x3,[x20,#-0x100]（写 0xF00/0xF08） */
+    emit(&t, movz(1, 4, 0x77, 0));          /* x4/x5 脏值覆盖 */
+    emit(&t, movz(1, 5, 0x88, 0));
+    emit(&t, 0xA9701684u);                  /* ldp x4,x5,[x20,#-0x100]（offset 读回） */
+    emit_exit(&t);
+    run_prog(e, &t, 1);
+    CHECK(emu64_reg(e, 4) == 0x11 && emu64_reg(e, 5) == 0x22,
+          "stnp 写入后 ldp 读回一致（正向）");
+    CHECK(emu64_reg(e, 20) == 0x1000, "stnp offset 形式不写回基址（反向）");
+    emu64_free(e);
+
+    /* ldnp 正向：NP 加载与普通对等价 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 2, 0x55, 0));
+    emit(&q, movz(1, 3, 0x66, 0));
+    emit(&q, movz(1, 0, 0x1000, 0));
+    emit(&q, 0xA9000C02u);                  /* stp x2,x3,[x0]（写 0x1000） */
+    emit(&q, movz(1, 1, 0x1000, 0));        /* x1 = 0x1000 */
+    emit(&q, 0xA8401424u);                  /* ldnp x4,x5,[x1]（Rn=1,Rt=4,Rt2=5） */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 4) == 0x55 && emu64_reg(e, 5) == 0x66,
+          "ldnp 加载与普通对一致（正向）");
+    emu64_free(e);
+}
+
 static void test_el0_fault(void) {
     printf("== test_el0_fault\n");
     emu64 *e = mk();
@@ -1753,9 +1791,99 @@ static void test_el0_fault(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "EL0 缺页 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 缺页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x5),
-          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x05");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x5),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
     CHECK(emu64_pc(e) == 0, "SYS_EXIT 停机（pc=0 约定）");
+    emu64_free(e);
+}
+
+static void test_wnr(void) {
+    printf("== test_wnr\n");
+    /* r41 根因修复：数据中止 ESR.WnR（bit6）必须按访问方向编码——此前恒 0，
+     * 内核把写中止当读故障 → do_anonymous_page 走零页路径映射只读页 →
+     * 用户写重试权限中止无限循环（busybox __libc_start_main 停点真因）。
+     * 正向：写中止 WnR=1；反向：读中止/指令中止 WnR=0。 */
+    /* 正向：写中止 WnR=1 */
+    emu64 *e = mk();
+    e = mk();
+    prog w = {0};
+    emit(&w, movz(1, 4, 7, 0));
+    emit(&w, movz(1, 6, 0x5000, 0));
+    emit(&w, 0xF90000C4u);                  /* str x4,[x6] */
+    emit_exit(&w);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;
+    prog vw = {0};
+    emit_exit(&vw);
+    emu64_load(e, vw.buf, vw.n, 0x9400);
+    run_prog(e, &w, 1);
+    CHECK(e->el == 1, "写中止 → EL1");
+    CHECK((e->esr_el1 >> 6) & 1, "数据写中止 ESR.WnR=1（正向）");
+    CHECK(((e->esr_el1 >> 26) & 0x3f) == 0x24, "EC=0x24 数据中止");
+    emu64_free(e);
+
+    /* 读中止：WnR=0（反向） */
+    e = mk();
+    prog r = {0};
+    emit(&r, movz(1, 6, 0x5000, 0));
+    emit(&r, 0xF94000C6u);                  /* ldr x6,[x6]（0xF9400000|6<<5|6，capstone 对拍） */
+    emit_exit(&r);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;
+    prog vr = {0};
+    emit_exit(&vr);
+    emu64_load(e, vr.buf, vr.n, 0x9400);
+    run_prog(e, &r, 1);
+    CHECK(e->el == 1, "读中止 → EL1");
+    CHECK(!((e->esr_el1 >> 6) & 1), "数据读中止 ESR.WnR=0（反向）");
+    CHECK(((e->esr_el1 >> 26) & 0x3f) == 0x24, "EC=0x24 数据中止");
+    emu64_free(e);
+
+    /* 指令中止：WnR=0（反向） */
+    e = mk();
+    prog ip = {0};
+    emit(&ip, movz(1, 8, 0x9000, 0));
+    emit(&ip, 0xD63F0100u);                 /* blr x8 → 跳到未映射 VA 取指中止 */
+    emit_exit(&ip);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;
+    prog vi = {0};
+    emit_exit(&vi);
+    emu64_load(e, vi.buf, vi.n, 0x9400);
+    run_prog(e, &ip, 1);
+    CHECK(e->el == 1, "取指中止 → EL1");
+    CHECK(!((e->esr_el1 >> 6) & 1), "指令中止 ESR.WnR=0（反向）");
+    CHECK(((e->esr_el1 >> 26) & 0x3f) == 0x20, "EC=0x20 指令中止");
     emu64_free(e);
 }
 
@@ -1797,8 +1925,8 @@ static void test_el0_perm(void) {
     CHECK(e->mem[0x5000] == 0, "EL0 写 RO 页被拦，内存未变（反向）");
     CHECK(e->el == 1, "RO 写 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = RO 页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x2F),
-          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x2F(三级权限错误)");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x2F),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x2F(三级权限错误)");
     emu64_free(e);
 
     /* EL0 读内核页（bit6=0）→ 权限中止（正向：用户不得读穿内核页） */
@@ -2235,6 +2363,8 @@ int main(void) {
     test_bfi_top();
     test_ldtr_sttr();
     test_el0_fault();
+    test_wnr();
+    test_stnp_ldnp();
     test_el0_perm();
     test_esr_far_encoding();
     test_spsr_eret_el0();

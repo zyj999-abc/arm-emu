@@ -1,7 +1,7 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
 > 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
-> 当前状态：**L4 推进（r40）**——kill-init 根因闭环（模拟器侧）：r38 落地的 EL0 AP 写检查把 ARM64 AP 编码语义写反（要求 bit7=1 才放行写，实际 bit7=PTE_RDONLY=1 为只读）→ 修反后 EL0 写穿 RO 零页别名被正确拦截，busybox dc zva 抹零链消除；boot 新停点=init 用户 SP 携带内核线性指针（0xffffc172f090，busybox `__libc_start_main` 序言即中止），L4-REAL-USERLAND 未达成（见 docs/HANDOFF.md 第 5 节 r40）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
+> 当前状态：**L4 推进（r41）**——ESR.WnR 缺失根因闭环（模拟器侧）：take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 写中止当读故障映射只读零页致重试环；补 STNP/LDNP 对形式与 LDP/STP 中止写回豁免。r40 停点定性纠偏（0xffffc172f090 为 48 位用户栈 VA 非内核指针）。boot 大幅推进：busybox 越过 `__libc_start_main` 序言（404b28→404f00+），新停点=COW 新 PTE pfn 域污染（0x5f04f8 写 2f 重试环），L4-REAL-USERLAND 未达成（见 docs/HANDOFF.md 第 5 节 r41）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。
