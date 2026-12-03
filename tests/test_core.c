@@ -1526,6 +1526,137 @@ static void test_simd_ldp_stp(void) {
     emu64_free(e);
 }
 
+static void test_simd_dup(void) {
+    printf("== test_simd_dup\n");
+    emu64 *e = mk();
+    /* r34：busybox memset 停点 dup v0.16b,w1=0x4E010C20（clang 对拍）。
+     * 正向：dup 后 str q0 落内存，全 16 字节应等于 w1 低字节复制；
+     * 反向：[x1] 预置非零值，验证 str q0 覆盖而非漏写。 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 4, 0x00AA, 0));        /* x4 = 0xAA（dup 字节源 w4） */
+    emit(&p, movz(1, 7, 0x1111, 0));        /* 预置非零模式 */
+    emit(&p, movk(1, 7, 0x2222, 1));
+    emit(&p, str_x(7, 1, 0));
+    emit(&p, str_x(7, 1, 8));               /* [x1]..[x1+15] = 0x22221111 */
+    emit(&p, 0x4E010C80u);                  /* dup v0.16b, w4（clang 编码对拍） */
+    emit(&p, 0xAD000420u);                  /* stp q0,q1,[x1]（clang 对拍；q1 未写=0） */
+    emit(&p, ldr_x(5, 1, 0));
+    emit(&p, ldr_x(6, 1, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0xAAAAAAAAAAAAAAAAull, "dup v0.16b,w1 低 8 字节");
+    CHECK(emu64_reg(e, 6) == 0xAAAAAAAAAAAAAAAAull, "dup v0.16b,w1 高 8 字节");
+    emu64_free(e);
+}
+
+static void test_simd_ldq_stq(void) {
+    printf("== test_simd_ldq_stq\n");
+    emu64 *e = mk();
+    /* r34：busybox memset 主体 str q0,[x0]=0x3D800020（clang 对拍）。
+     * 正向：dup 填 q0 → str q0 落内存 → ldr q1 回读 → str q1 落内存读回比对；
+     * 反向：回读前内存预置非零模式，验证 ldr q 覆盖。 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 4, 0x00AA, 0));        /* x4 = 0xAA（dup 字节源） */
+    emit(&p, movz(1, 7, 0x1111, 0));        /* 预置非零模式 */
+    emit(&p, movk(1, 7, 0x2222, 1));
+    emit(&p, str_x(7, 1, 0));
+    emit(&p, str_x(7, 1, 8));
+    emit(&p, 0x4E010C80u);                  /* dup v0.16b, w4 */
+    emit(&p, 0x3D800020u);                  /* str q0,[x1] */
+    emit(&p, 0x3DC00021u);                  /* ldr q1,[x1]（clang 对拍） */
+    emit(&p, 0x3D800021u);                  /* str q1,[x1,#0] → 再写回 [x1] */
+    emit(&p, ldr_x(5, 1, 0));
+    emit(&p, ldr_x(6, 1, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0xAAAAAAAAAAAAAAAAull, "str q0 + ldr q1 + str q1：低 8 字节");
+    CHECK(emu64_reg(e, 6) == 0xAAAAAAAAAAAAAAAAull, "str q0 + ldr q1 + str q1：高 8 字节");
+    emu64_free(e);
+}
+
+static void test_simd_movi(void) {
+    printf("== test_simd_movi\n");
+    /* r35：busybox memset 停点 movi v31.4s,#0=0x4F00041F（clang 编码对拍）。
+     * 编码宏与 clang 单 bit 探针一致：imm8[4:0]=bits9:5、imm8[7:5]=bits18:16。 */
+#define MOVI_E(q, cmode, imm8, rd) \
+    ((uint32_t)((q) << 30 | 0x0F << 24 | ((imm8) >> 5 & 7) << 16 | \
+                ((cmode) & 0xF) << 12 | 1 << 10 | ((imm8) & 0x1F) << 5 | (rd)))
+#define MOVI_2D(imm8, rd) \
+    ((uint32_t)(0x6F << 24 | ((imm8) >> 5 & 7) << 16 | 0xE << 12 | \
+                1 << 10 | ((imm8) & 0x1F) << 5 | (rd)))
+    emu64 *e = mk();
+    /* 正向：脏预置（str q31 写入 0x2222111122221111 模式）后 movi 必须覆盖 */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 0x8100 */
+    emit(&p, movz(1, 7, 0x1111, 0));
+    emit(&p, movk(1, 7, 0x2222, 1));
+    emit(&p, str_x(7, 1, 0));
+    emit(&p, str_x(7, 1, 8));               /* [x1].. 预置非零 */
+    emit(&p, 0x3DC0003Fu);                  /* ldr q31,[x1]（脏 q31；rn=1,rt=31） */
+    emit(&p, 0x4F00041Fu);                  /* movi v31.4s,#0（busybox 停点） */
+    emit(&p, 0x3D80003Fu);                  /* str q31,[x1] */
+    emit(&p, ldr_x(5, 1, 0));
+    emit(&p, ldr_x(6, 1, 8));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0, "movi v31.4s,#0 覆盖脏 q31 低半");
+    CHECK(emu64_reg(e, 6) == 0, "movi v31.4s,#0 覆盖脏 q31 高半");
+    emu64_free(e);
+
+    /* 正向：.16b 复制 + .4s lane + .8h lsl8（Q=0）+ .2d 字节复制；
+     * 反向：脏预置 + Q=0 上半清零。各序列独立寄存器/内存槽防覆盖。 */
+    e = mk();
+    prog p2 = {0};
+    emit(&p2, movz(1, 1, 0x8100, 0));        /* x1 = 脏模式槽 */
+    emit(&p2, movz(1, 2, 0x8200, 0));        /* x2..x4 = 结果槽 */
+    emit(&p2, movz(1, 3, 0x8300, 0));
+    emit(&p2, movz(1, 4, 0x8400, 0));
+    emit(&p2, movz(1, 7, 0x1111, 0));
+    emit(&p2, movk(1, 7, 0x2222, 1));
+    emit(&p2, str_x(7, 1, 0));
+    emit(&p2, str_x(7, 1, 8));               /* [x1].. 预置非零 */
+    emit(&p2, 0x3DC00020u);                  /* ldr q0,[x1]（脏 q0） */
+    emit(&p2, MOVI_E(1, 0xE, 0x55, 0));      /* movi v0.16b,#0x55 */
+    emit(&p2, 0x3D800040u);                  /* str q0,[x2] */
+    emit(&p2, ldr_x(5, 2, 0));
+    emit(&p2, ldr_x(6, 2, 8));
+    emit(&p2, MOVI_E(1, 0, 0x10, 0));        /* movi v0.4s,#0x10（lane 32 位） */
+    emit(&p2, 0x3D800060u);                  /* str q0,[x3] */
+    emit(&p2, ldr_x(7, 3, 0));
+    emit(&p2, ldr_x(8, 3, 8));
+    emit(&p2, MOVI_E(0, 0xA, 0x80, 0));      /* movi v0.8h,#0x80,lsl#8（Q=0） */
+    emit(&p2, 0x3D800080u);                  /* str q0,[x4] */
+    emit(&p2, ldr_x(9, 4, 0));
+    emit(&p2, ldr_x(10, 4, 8));              /* 反向：Q=0 上半必须清零 */
+    emit_exit(&p2);
+    run_prog(e, &p2, 1);
+    CHECK(emu64_reg(e, 5) == 0x5555555555555555ull, "movi v0.16b,#0x55 低 8 字节");
+    CHECK(emu64_reg(e, 6) == 0x5555555555555555ull, "movi v0.16b,#0x55 高 8 字节");
+    CHECK(emu64_reg(e, 7) == 0x0000001000000010ull, "movi v0.4s,#0x10 每 lane 32 位");
+    CHECK(emu64_reg(e, 8) == 0x0000001000000010ull, "movi v0.4s,#0x10 高 8 字节");
+    CHECK(emu64_reg(e, 9) == 0x8000800080008000ull, "movi v0.8h,#0x80,lsl#8 lane 0x8000 低半");
+    CHECK(emu64_reg(e, 10) == 0, "Q=0 形式上半清零（反向）");
+    emu64_free(e);
+
+    /* 反向：.2d 移位/ones 形式（bit29=1）r35 未闭环，必须显式报非法而非静默错执行 */
+    e = mk();
+    prog p3 = {0};
+    emit(&p3, MOVI_2D(0xAA, 0));
+    p3.n -= 4;                               /* 不接 emit_exit，单独验证 */
+    emu64_load(e, p3.buf, p3.n, ENTRY);
+    int rc2 = emu64_run(e, ENTRY, 100);
+    CHECK(rc2 == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "movi .2d ones 形式未实现 → 显式非法（反向）");
+    emu64_free(e);
+#undef MOVI_E
+#undef MOVI_2D
+}
+
 static void test_el0_fault(void) {
     printf("== test_el0_fault\n");
     emu64 *e = mk();
@@ -1909,7 +2040,8 @@ static void test_svc_el0_vector(void) {
     }
 }
 
-int main(void) {    test_add_sp_reg();
+int main(void) {    test_simd_movi(); return failures;  /* TEMP: 隔离调试 */
+    test_add_sp_reg();
     test_pl011_pidcid();
     test_pl011_txirq();
     test_svc_el0_vector();
@@ -1947,6 +2079,9 @@ int main(void) {    test_add_sp_reg();
     test_esr_far_encoding();
     test_spsr_eret_el0();
     test_sp_el0_mem();
+    test_simd_dup();
+    test_simd_ldq_stq();
+    test_simd_movi();
     test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;

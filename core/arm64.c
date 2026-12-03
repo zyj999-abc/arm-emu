@@ -1070,6 +1070,123 @@ static int step(emu64 *e) {
         if (!ok) return -1;
         e->pc = next; return 0;
     }
+
+    /* --- AdvSIMD DUP（r34：busybox memset 零填充路径实测 dup v0.16b,w1
+     *      =0x4E010C20 停点）——公共头部 0Q0011100000（Q=bit30）：
+     *   bits15-10=000011 DUP(scalar)：Rd 向量全 lane 填 Rn 低 esize 位；
+     *   bits15-10=000001 DUP(element)：Rd 全 lane 填 Vn 第 index 个 lane。
+     *   imm5 最高置位 p → esize=1<<(p+3)，index=imm5>>(p+1)。 --- */
+    if ((((insn >> 21) & 0x7FF) == 0x270 || ((insn >> 21) & 0x7FF) == 0x070) &&
+        ((insn >> 26) & 1) == 1) {
+        uint32_t opc = (insn >> 10) & 0x3F;
+        if (opc == 3 || opc == 1) {
+            int q = (insn >> 30) & 1;
+            uint32_t imm5 = (insn >> 16) & 0x1F;
+            uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
+            int p = -1;
+            for (int i = 0; i < 5; i++)
+                if (imm5 & (1u << i)) { p = i; break; }
+            if (p < 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            int esize = 1 << (p + 3);              /* 8/16/32/64 */
+            int idx = imm5 >> (p + 1);
+            int bytes = q ? 16 : 8;
+            int nlane = bytes * 8 / esize;
+            uint8_t tmp[8] = {0};
+            if (opc == 3) {                        /* scalar：Rn 为通用寄存器 */
+                uint64_t v = rd_r(e, rn);
+                memcpy(tmp, &v, esize / 8);
+            } else {                               /* element：Rn 为向量 lane */
+                memcpy(tmp, e->fregs[rn] + idx * (esize / 8), esize / 8);
+            }
+            memset(e->fregs[rd], 0, 16);           /* Q=0 时上半清零（AArch64 SIMD 写零语义） */
+            for (int i = 0; i < nlane; i++)
+                memcpy(e->fregs[rd] + i * (esize / 8), tmp, esize / 8);
+            e->pc = next; return 0;
+        }
+    }
+
+    /* --- LDR / STR（SIMD imm12：r34 busybox memset 主体 str q0,[x0]=0x3D800020 实测）---
+     * 0qv111110 op imm12 Rn Rt：V=1；opc=00 STR b、01 LDR b、10/11 size=00 为 STR/LDR Q
+     * （16 字节）；其余宽度 1<<size。Q 形式整 16 字节搬运，读回时上半清零。 --- */
+    if (((insn >> 24) & 0x3F) == 0x3D && ((insn >> 26) & 1) == 1) {
+        uint32_t size = (insn >> 30) & 3, opc = (insn >> 22) & 3;
+        uint32_t rn = fld(insn, 9, 5), rt = insn & 31;
+        int q = (size == 0 && opc >= 2);
+        int bytes = q ? 16 : (1 << size);
+        uint64_t addr = base_r(e, rn) + (uint64_t)fld(insn, 21, 10) * (uint64_t)bytes;
+        uint8_t buf[16] = {0};
+        int ok = 1;
+        for (int off = 0; off < bytes && ok; off += 8) {
+            int chunk = (bytes - off) < 8 ? (bytes - off) : 8;
+            uint64_t v = 0;
+            if (opc & 1) {
+                ok = mem_read(e, addr + off, chunk, &v) == 0;
+                if (ok) memcpy(buf + off, &v, chunk);
+            } else {
+                memcpy(&v, e->fregs[rt] + off, chunk);
+                ok = mem_write(e, addr + off, chunk, v) == 0;
+            }
+        }
+        if (!ok) return -1;
+        if (opc & 1) { memset(e->fregs[rt], 0, 16); memcpy(e->fregs[rt], buf, bytes); }
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD MOVI（r35：busybox memset 停点 movi v31.4s,#0=0x4F00041F 实测）
+     * 0Q0011110 cmode 000000 abcdefgh 01 00000 Rd；.2d 形式 bit29=1（0Q1011110）。
+     * clang 单 bit 探针对拍（23 条）：imm8[4:0]=bits9:5、imm8[7:5]=bits18:16
+     * （不连续）、cmode=bits15:12、bits11:10=01 恒 1。Q 形式填 16 字节，
+     * 否则低 8 字节、上半清零。 --- */
+    if ((((insn >> 24) & 0xFF) == 0x0F || ((insn >> 24) & 0xFF) == 0x4F ||
+          ((insn >> 24) & 0xFF) == 0x6F) &&
+        ((insn >> 10) & 1) == 1) {
+        uint32_t cmode = (insn >> 12) & 0xF;
+        uint32_t imm8 = (insn >> 5 & 0x1F) | ((insn >> 16 & 7) << 5);
+        int q = (insn >> 30) & 1;
+        uint64_t val = 0;
+        int esize = 0;
+        switch (cmode) {
+        case 0x0: case 0x2: case 0x4: case 0x6:  /* 32 位 lane，imm8<<(8*n) */
+            esize = 32;
+            val = (uint32_t)(imm8 << (cmode >> 1) * 8);
+            break;
+        case 0xC: case 0xD: {                    /* 32 位 lane，MSL ones 形式 */
+            int ones = (cmode & 1) ? 16 : 8;
+            uint32_t mask = (cmode & 1) ? 0xFFFF : 0xFF;
+            esize = 32;
+            val = ((uint32_t)imm8 << ones) | mask;
+            break;
+        }
+        case 0x8: case 0xA:                      /* 16 位 lane，imm8<<(8*((c>>1)&1)) */
+            esize = 16;
+            val = (uint32_t)(imm8 << ((cmode >> 1) & 1) * 8);
+            break;
+        case 0xE:
+            if ((insn >> 29) & 1) {
+                /* .2d 移位/ones 形式：clang 实测语义与 imm8 复制不同（r35 未闭环），
+                 * 显式拒绝防止静默错执行 */
+                e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+            }
+            esize = 8;                           /* 字节 lane */
+            val = imm8;
+            break;
+        case 0xF:                                /* .2d 移位形式 imm8<<8 */
+            if (!((insn >> 29) & 1)) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            esize = 64;
+            val = imm8 << 8;
+            break;
+        default:
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        int nb = esize / 8;
+        int bytes = q ? 16 : 8;
+        uint8_t tmp[8];
+        memcpy(tmp, &val, 8);
+        memset(e->fregs[insn & 31], 0, 16);
+        for (int off = 0; off < bytes; off += nb)
+            memcpy(e->fregs[insn & 31] + off, tmp, nb);
+        e->pc = next; return 0;
+    }
     if ((insn & 0x1F000000u) == 0x10000000u) {
         /* --- ADR / ADRP（PC 相对页寻址） --- */
         uint64_t immlo = fld(insn, 30, 29);

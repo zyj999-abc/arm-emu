@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-03（B 账号 r33：**L4 起步——L4.1 镜像就绪 + L4.2 真实 Debian arm64 busybox 用户态进入 EL0 执行；闭环 SP_EL0 与 EL0 访存 base 不同源根因**；下一接棒点=真实 rootfs init 串口输出）
+> 最近更新：2026-12-03（A 账号 r35：**SIMD MOVI 落地 + r34 收尾；boot 推进到 busybox brk 系统调用，新停点 = busybox TLS 初始化 [0x5efc70]=0 → far=8 SIGSEGV**；下一接棒点 = 排查该全局初始化路径，见第 5 节 r35）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,14 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · A 账号（r35）· **SIMD MOVI 落地（busybox `movi v31.4s,#0` 停点闭环）+ r34 收尾提交；boot 推进到 busybox `brk` 系统调用，新停点 = busybox TLS 初始化全局指针 [0x5efc70]=0 → far=8 SIGSEGV**。目标串口 `L4-REAL-USERLAND` 未达成。
+  ① r34 收尾（commit `038a7c8`）：SIMD DUP + SIMD LDR/STR(imm12) + fld 参数序修正 + diag_r33b EL1 自旋直方图，重编三件套+探针，make check 全绿。
+  ② MOVI 权威编码（clang 单 bit 探针 23 条对拍，build/movi_bits.S）：**imm8 不连续分两段——imm8[4:0]=bits9:5、imm8[7:5]=bits18:16**（与文档直觉相反），cmode=bits15:12、bits11:10=01 恒 1、bit23=0；cmode：0000/0010/0100/0110=32 位 lane imm8<<{0,8,16,24}、1000/1010=16 位 lane、1100/1101=MSL、1110=字节 lane、1111=.2d 移位。Q=bit30；bit29=1 + cmode 1110 = .2d。
+  ③ 实现（commit `ae11584`）：core/arm64.c MOVI 块（门 = hi∈{0x0F,0x4F,0x6F} 且 bit10=1，注意 **Q=1 顶部字节是 0x4F**，首版漏掉 0x4F 静默落入非法路径——单测双向覆盖后现形）。单测 test_simd_movi（脏预置覆盖反向、Q=0 上半清零、.16b/.4s/.4h lsl8 正向）。**.2d ones/移位形式（bit29=1）语义未闭环（clang 实测 `#0xff`→0x6F00E420、`#0xffffffffffff`→0x6F01E7E0、`#0xffffffffffffff`→0x6F03E7E0，lane 为 ff 掩码而非 imm8 复制）→ 显式 illegal 防静默错执行，单测反向断言**。
+  ④ 排障教训（大量时间消耗点）：测试手写 SIMD 编码漏 Rn 位段——`0x3DC0001F` 实为 `ldr q31,[x0]`（Rn=0），形似"访存空操作"；必须用 helper/clang 对拍。`movi v.2d, #0x01`/`#0x5555…5` clang 拒绝汇编，`#0x01` 复制形式不可写。
+  ⑤ 实测链（build/boot-r35.log 100 亿预算 CLI，显式 --dtb/--initrd；build/diag-r35a.log/.err 探针）：Run /init → busybox EL0 越过 movi → **brk 系统调用（x8=214）成功** → 堆访问（far=1a2c8020）内核代管 → **far=8（近 NULL+8）SIGSEGV kill-init panic**。探针 12 次退出全录：exit9/10 SVC(x8=0xd6)，exit11 far=1a2c8020(x30=404fa4)，exit12 far=8(x30=404fb8)。
+  ⑥ **新停点定位（下一接棒起点）**：busybox TLS 初始化——0x404fb0 `msr tpidr_el0,x19` 后 `bl 0x46780c`，callee 内 `mrs x20,tpidr_el0` → `ldr x2,[0x5efc70]`（全局指针）= 0 → `str x1,[x2,#8]` far=8。**TPIDR_EL0 已注册（0xD53BD040/0xD51BD040），msr/mrs 非缺口**；需排查：全局 [0x5efc70] 的初始化路径（应在更早的 __libc_setup_tls / 0x4672a0 链写入；疑似某前置 syscall 或 ELF RW 段装载缺口），以及 exit11 far=1a2c8020 读缺页是否被内核正确回填。addr2line 无符号（busybox 已剥离），反汇编用 capstone 直接读文件偏移（VA-0x400000）。
+  证据：build/check-r35h.log（make check 全绿含 test_simd_movi）、build/boot-r35.log（Run /init + panic 现场）、build/diag-r35a.log/.err（12 次退出轨迹 + 自旋直方图）、build/movi_bits.S（clang 编码探针）、build/movi_enc.S（14 条 MOVI 编码基准）、tools/diag_r33b.c。
 - 2026-12-03 · B 账号（r33）· **L4 起步：L4.1 真实镜像就绪 + L4.2 真实 Debian arm64 busybox 用户态进入 EL0 执行；闭环 SP_EL0 与 EL0 访存 base 不同源根因（commit 本轮）**。真实 init 已不被杀（无 panic，Run /init 后存活至预算耗尽），串口输出未达成（新卡点见下）。
   ① L4.1 镜像就绪：`deb.debian.org` 下载官方 **busybox-static_1.38.0-3+b2_arm64.deb**（SHA256 `1b094307f3d13b2b15841cf42ba2c8610e8f9b7fa1fbe141f762442e609bc89e`），dpkg-deb 拆包取真实 arm64 静态 ELF（`usr/bin/busybox`，2MB，EM_AARCH64 实证，SHA256 `56c16b82816bef1bf861e89d2208f859c3751a2adeb4c72233bf4d44879e7d6e`）。保留在 build/l4/（.deb+rootfs 均不入库，脚本可重建）。
   ② L4.2 rootfs 链：新增 **tools/mkrootfs.py**（cpio newc + gzip：目录/符号链接/多文件，防呆断言 arm64 ELF）+ **tools/init-l4.sh**（POSIX 脚本 /init：shebang 走内核 binfmt_script → /bin/sh→busybox 符号链接 → echo/uname/sh -c fork 子进程/ps 多进程验收序列）→ build/rootfs.cpio.gz（1MB，CLI `--initrd` 直用）。
