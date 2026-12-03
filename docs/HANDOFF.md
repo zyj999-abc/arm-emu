@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-03（B 账号 r32：**L3 收官——CLI boot 串口实证 `L3-USERLAND: /init is running on arm-emu!`**，闭环 EL0 SVC 向量化 + SPSR.M 架构编码两根因 c2e1fbd；下一接棒点=L4 Android arm64 规划/推送）
+> 最近更新：2026-12-03（B 账号 r33：**L4 起步——L4.1 镜像就绪 + L4.2 真实 Debian arm64 busybox 用户态进入 EL0 执行；闭环 SP_EL0 与 EL0 访存 base 不同源根因**；下一接棒点=真实 rootfs init 串口输出）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · B 账号（r33）· **L4 起步：L4.1 真实镜像就绪 + L4.2 真实 Debian arm64 busybox 用户态进入 EL0 执行；闭环 SP_EL0 与 EL0 访存 base 不同源根因（commit 本轮）**。真实 init 已不被杀（无 panic，Run /init 后存活至预算耗尽），串口输出未达成（新卡点见下）。
+  ① L4.1 镜像就绪：`deb.debian.org` 下载官方 **busybox-static_1.38.0-3+b2_arm64.deb**（SHA256 `1b094307f3d13b2b15841cf42ba2c8610e8f9b7fa1fbe141f762442e609bc89e`），dpkg-deb 拆包取真实 arm64 静态 ELF（`usr/bin/busybox`，2MB，EM_AARCH64 实证，SHA256 `56c16b82816bef1bf861e89d2208f859c3751a2adeb4c72233bf4d44879e7d6e`）。保留在 build/l4/（.deb+rootfs 均不入库，脚本可重建）。
+  ② L4.2 rootfs 链：新增 **tools/mkrootfs.py**（cpio newc + gzip：目录/符号链接/多文件，防呆断言 arm64 ELF）+ **tools/init-l4.sh**（POSIX 脚本 /init：shebang 走内核 binfmt_script → /bin/sh→busybox 符号链接 → echo/uname/sh -c fork 子进程/ps 多进程验收序列）→ build/rootfs.cpio.gz（1MB，CLI `--initrd` 直用）。
+  ③ 根因闭环（SP_EL0 不同源）：首轮 boot 串口实证 `Run /init as init process` → **panic kill-init exitcode=0xb（SIGSEGV，el0_da）**。新探针 tools/diag_r33.c（step hook 盯 EL0→EL1 异常现场 + far/esr）实证：busybox 首条取指中止（far=0x400640，内核按需分页代管）→ 仅执行 4 条（bti c; mov x29,#0; mov x30,#0; mov x5,x0）后 `ldr x1,[sp]` 数据中止 **far=0** → SIGSEGV。反汇编对拍定位：EL0 访存 base_r(31) 读 `e->sp[0]`（恒 0），而内核 ERET 回用户前的 `msr sp_el0` 写到独立 `e->sp_el0` 字段——两个存储不同源（init.S 从不 sp 寻址，L3 未暴露）。修复：REG("sp_el0") 直接指向 `&e->sp[0]`（core/arm64.c，注释含实测依据）；双向单测 test_sp_el0_mem（内核标准序列 msr sp_el0+eret → EL0 `str x3,[sp]` 必落 SP_EL0 指向内存 + 反向断言旧版写 0）。教训：单测读回用 `emu64_mem`，**emu64_load 是写内存不是读**（首次编码踩坑：手写 movz imm16 位段又错一次，capstone 对拍修正）。
+  ④ 修复后（build/boot-r33b/c/d.log）：busybox 真实 EL0 执行实证——经 4 次内核代管缺页（0x400640 取指、栈页、0x5f8120/0x5ef9f8 数据页）推进到 `bl __libc_start_main` → 0x468e20，之后第 5 次取指中止（0x468e20 新页）内核代管后**未返回 EL0**，自旋在 arch_timer_read_cntvct_el0（vmlinux System.map 定位，autiasp/mrs cntvct_el0 反汇编实证）至预算耗尽；`Run /init as init process` 后无 panic、init 存活。
+  ⑤ **下一接棒点（L4.2 收口）**：①查第 5 次缺页后内核不返回 EL0 的自旋——探针 tools/diag_r33b.c（exit 轨迹：5 次退出 EC/FAR 全录）+ addr2line；②排查方向：ramfs page cache 缺页路径 vs initrd 尾页边界、PAC（busybox 与内核均带 paciasp/autiasp，模拟器 PAC 语义/NOP 化是否一致）、写 COW/零页映射；③init 输出注意 r29 教训+：busybox ash 的 `exec 0</dev/console` 疑阻塞在 tty open（等待载波），脚本已改 `exec 1>&0 2>&0` 复用内核 fd0；④达成串口输出后按计划推进 Android GKI 内核复跑（L4.0）。
+  证据：build/boot-r33.log（复现 SIGSEGV panic）、build/diag-r33b.err（far=0 中止现场）、build/boot-r33b/c/d.log（修复后三趟）、build/diag-r33e.err（5 次退出 EC/FAR 轨迹）、build/check-r33d.log（make check 全绿含 test_sp_el0_mem）、tools/mkrootfs.py、tools/init-l4.sh、tools/diag_r33.c、tools/diag_r33b.c、tests/test_core.c。
 - 2026-12-03 · B 账号（r32）· **🖥️ L3 正式收官：CLI boot 串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log，显式 --dtb build/board.dtb --initrd build/initramfs.cpio，30 亿预算 rc=1 err=0 预算耗尽正常停机）——init 的 dup3/write/pause 系统调用经 EL0 SVC 向量化→内核 syscall→tty→PL011 全链路上串口**。
   ① 定位（探针 tools/diag_r32.c：init 前 400 步 EL0 现场）：init 的 syscall 全部「原样返回」——dup3(0,2) 返回 x0=0（未变）、write 返回 x0=1（mov x0,#1 旧值）、pause 不阻塞立即回环；r31 的「FR 轮询/tx 中断等待」假设排除（trace 里逐字节写 DR 的字符实为内核 printk，非 init 输出；FR=0x10 轮询语义正常）。
   ② 根因 1（tools/diag_r32b.c：svc 窗口内核 EL1 指令流 **0 条**）：step() 把全部 SVC 吞进 semihost（x0 不匹配 op 仅前进 pc），EL0 syscall 从未向量化到 EL1。修复：EL0 SVC → VBAR_EL1+0x400（低 EL 同步异常向量），ESR_EL1=EC0x15|IL|ISS=imm16（**imm16 在 bits[20:5]，非 bits[15:0]——首版踩坑一次**），ELR=SVC+4，入口屏蔽 D/A/I/F；EL1/EL2 SVC 维持 semihosting 契约（test 程序退出依赖，EL 默认值=1 保住了全部单测）。

@@ -1639,6 +1639,33 @@ static void test_spsr_eret_el0(void) {
     emu64_free(e);
 }
 
+static void test_sp_el0_mem(void) {
+    printf("== test_sp_el0_mem\n");
+    /* r33：EL0 访存的 Rn=31 必须读 SP_EL0——内核 ERET 回用户前
+     * msr sp_el0 写入的用户栈，旧版落在独立 sp_el0 字段，而 base_r(31)
+     * 读 e->sp[0]=0 → 真实 busybox init 首条 ldr x1,[sp] 以 far=0 SIGSEGV。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 8, 0x2, 0));           /* x8 = 2：SPSR.M[3:2]=0 → EL0t */
+    emit(&p, 0xD5184008u);                  /* msr spsr_el1, x8 */
+    emit(&p, movz(1, 9, 0x30, 0));          /* x9 = 0x30：用户态目标 PC */
+    emit(&p, 0xD5184029u);                  /* msr elr_el1, x9 */
+    emit(&p, movz(1, 10, 0x2000, 0));       /* x10 = 0x2000：用户栈 */
+    emit(&p, 0xD518410Au);                  /* msr sp_el0, x10（capstone 对拍 S3_0_C4_C5_0） */
+    emit(&p, 0xD69F03E0u);                  /* eret */
+    emit_exit(&p);
+    /* EL0 @0x30：movz x3,#0x55; str x3,[sp]; brk #0（停机） */
+    uint32_t user[] = { 0xD2800AA3u, 0xF90003E3u, 0xD4200000u };
+    emu64_load(e, user, sizeof(user), 0x30);
+    emu64_load(e, p.buf, p.n, 0x1000);
+    emu64_run(e, 0x1000, 100000);
+    CHECK(emu64_sp(e) == 0x2000, "msr sp_el0 与 EL0 访存 base 同源（SP_EL0=0x2000）");
+    uint64_t cell;
+    memcpy(&cell, emu64_mem(e) + 0x2000, 8);
+    CHECK(cell == 0x55, "str x3,[sp] 写入 SP_EL0 指向的 0x2000（旧版写 0 → SIGSEGV far=0）");
+    emu64_free(e);
+}
+
 static void test_bfi_top(void) {
     printf("== test_bfi_top\n");
     emu64 *e = mk();
@@ -1919,6 +1946,7 @@ int main(void) {    test_add_sp_reg();
     test_el0_fault();
     test_esr_far_encoding();
     test_spsr_eret_el0();
+    test_sp_el0_mem();
     test_simd_ldp_stp();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;

@@ -72,7 +72,11 @@ emu64 *emu64_new(size_t mem_size) {
     REG("cntv_ctl_el0",  0xD53BE320u, 0xD51BE320u, &e->cntv_ctl);
     REG("cntv_cval_el0", 0xD53BE340u, 0xD51BE340u, &e->cntv_cval);
     REG("cntkctl_el1",   0xD538E100u, 0xD518E100u, &e->cntkctl_el1); /* arch_counter_set_user_access 实测路径 */
-    REG("sp_el0",      0xD5384100u, 0xD5184100u, &e->sp_el0);
+    /* r33：SP_EL0 与 EL0 访存的 base_r(31) 必须同一存储（e->sp[0]）——
+     * 旧版 sp_el0 独立字段，内核 ERET 回用户前 msr sp_el0 写入的
+     * 用户栈对 ldr/str [sp] 不可见（sp[0]=0 → far=0 SIGSEGV），真实
+     * busybox init 首次 _start 即被杀（build/diag-r33b.err 实证） */
+    REG("sp_el0",      0xD5384100u, 0xD5184100u, &e->sp[0]);
     REG("elr_el1",     0xD5384020u, 0xD5184020u, &e->elr_el[1]);
     REG("spsr_el1",    0xD5384000u, 0xD5184000u, &e->spsr_el[1]);
     /* r27：FP 控制寄存器读写两侧——内核上下文切换进出用户态必写，
