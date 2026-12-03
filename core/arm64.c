@@ -571,17 +571,14 @@ static int step(emu64 *e) {
              * 编码值成为 prepare_lsm 毒指针（diag-r21f 链实测）。 */
             if ((insn & 0xFFFFFFE0u) == 0xD50B7420u) {
                 uint64_t zva = rd_r(e, insn & 31) & ~63ull;
-                for (int i = 0; i < 64; i++) {
-                    uint64_t dst = zva + i;
-                    uint64_t pa;
-                    if (e->sctlr_el1 & 1) {
-                        if (mmu_walk(e, dst, &pa) != 0)
-                            pa = mmu_boot_translate(e, dst);
-                    } else {
-                        pa = mmu_boot_translate(e, dst);
-                    }
-                    if (pa < e->memsz) e->mem[pa] = 0;
-                }
+                /* r36：逐 qword 走 mem_write（而非直写 e->mem）——
+                 * r36 排障实测：直写绕过 mem_hook，busybox TLS 全局
+                 * [0x5f84c0] 被静默清零无法溯源；走 mem_write 后
+                 * 翻译失败可正确注入数据中止，hook 观测恢复。
+                 * r37：首次失败（如 EL0 翻译失败注入中止切到 EL1）即停，
+                 * 剩余 qword 不得继续清零（真实语义：异常注入即跳向量）。 */
+                for (int i = 0; i < 64; i += 8)
+                    if (mem_write(e, zva + i, 8, 0) != 0) break;
             }
             e->pc = next; return 0;
         }

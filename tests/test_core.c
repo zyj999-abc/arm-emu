@@ -1342,6 +1342,68 @@ static void test_dc_zva(void) {
     emu64_free(e);
 }
 
+/* r37：dc zva 经 mem_write 逐 qword 清零（r36 修复收尾）。
+ * 用例 2：清零必须走 mem_write → mem_hook 可观测（hook 全盲 = 回归直写路径）。
+ * 用例 3：EL0 + MMU 开 + 目标 VA 未映射 → 注入数据中止（ESR/FAR 校验）。 */
+struct zva_obs { int qwords; uint64_t last_va; };
+static void zva_hook(void *u, uint64_t va, uint64_t pa,
+                     int bytes, uint64_t val, int is_write, int walked) {
+    (void)pa; (void)walked;
+    struct zva_obs *o = u;
+    if (is_write && bytes == 8 && val == 0) { o->qwords++; o->last_va = va; }
+}
+static void test_dc_zva_memwrite(void) {
+    printf("== test_dc_zva_memwrite\n");
+    /* 用例 2：hook 可见性 */
+    emu64 *e = mk();
+    prog p = {0};
+    uint8_t *mem = emu64_mem(e);
+    for (int i = 0; i < 0x40; i++) mem[0x8000 + i] = 0xA5;
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = 0x8000 */
+    emit(&p, 0xD50B7420u | 1u);             /* dc zva, x1 */
+    emit_exit(&p);
+    struct zva_obs obs = {0, 0};
+    emu64_set_mem_hook(e, zva_hook, &obs);
+    run_prog(e, &p, 1);
+    CHECK(obs.qwords == 8, "dc zva 清零经 mem_write：mem_hook 观测到 8 次逐 qword 写");
+    CHECK(obs.last_va == 0x8038, "hook 最后一次写 = 块尾第 8 个 qword（va=0x8038）");
+    emu64_free(e);
+
+    /* 用例 3：EL0 + MMU 开 + 未映射 VA → 数据中止注入（翻译失败不静默清零） */
+    e = mk();
+    p = (prog){0};
+    for (int i = 0; i < 0x40; i++) mem[0x8000 + i] = 0xA5;
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = 0x8000（未映射 VA） */
+    emit(&p, 0xD50B7420u | 1u);             /* dc zva, x1 */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;                      /* MMU 开 */
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;                              /* 用户态 */
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003;
+    l1[0] = 0x22003;
+    l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1001;    /* 只映射代码页 VA 0x1000 */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "dc zva EL0 翻译失败 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x8000, "FAR_EL1 = dc zva 目标块 VA 0x8000");
+    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x5),
+          "ESR_EL1：IL + EC=0x24(数据中止) + FSC=0x05");
+    int nz2 = 1;
+    for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0xA5) nz2 = 0;
+    CHECK(nz2, "中止注入后目标块内存不被静默清零");
+    emu64_free(e);
+}
+
 /* r21：tpidrro_el0 写回环（tls_thread_switch 的 msr tpidrro_el0, xzr 路径） */
 static void test_tpidrro(void) {
     printf("== test_tpidrro\n");
@@ -2040,7 +2102,8 @@ static void test_svc_el0_vector(void) {
     }
 }
 
-int main(void) {    test_simd_movi(); return failures;  /* TEMP: 隔离调试 */
+int main(void) {
+    test_simd_movi();
     test_add_sp_reg();
     test_pl011_pidcid();
     test_pl011_txirq();
@@ -2066,6 +2129,7 @@ int main(void) {    test_simd_movi(); return failures;  /* TEMP: 隔离调试 */
     test_cache_sysregs();
     test_exception();
     test_dc_zva();
+    test_dc_zva_memwrite();
     test_tpidrro();
     test_contextidr();
     test_extr();

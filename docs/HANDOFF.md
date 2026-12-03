@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-03（A 账号 r35：**SIMD MOVI 落地 + r34 收尾；boot 推进到 busybox brk 系统调用，新停点 = busybox TLS 初始化 [0x5efc70]=0 → far=8 SIGSEGV**；下一接棒点 = 排查该全局初始化路径，见第 5 节 r35）
+> 最近更新：2026-12-03（A 账号 r37：**DC ZVA 走 mem_write 收尾 + 清零者归因 = busybox memset dc zva 经 PA 别名页抹 TLS 全局；真正缺口 = 匿名页与 .data 页 PA 别名**，见第 5 节 r37）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,12 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-03 · A 账号（r37）· **DC ZVA 修复收尾（commit `7f55af7`）+ 清零者归因闭环：busybox 用户态 memset 的 `dc zva` 经别名物理页抹掉 TLS 全局——真正缺口 = 匿名页与 .data 页 PA 别名（新接棒点）**。目标串口 `L4-REAL-USERLAND` 未达成。
+  ① r36 收尾（commit `7f55af7`）：DC ZVA 逐 qword 走 mem_write（mem_hook 恢复可见、EL0 翻译失败正确注入数据中止）+ r37 补充「首次失败即停」——EL0 注入中止切到 EL1 后剩余 qword 不得继续清零（此前 EL1 回落 boot_translate 静默续清）。双向单测 test_dc_zva_memwrite（8 次逐 qword hook 观测正向 + EL0 未映射 VA 中止注入 ESR/FAR/内存不清零反向）；移除 main 中 r36 遗留的 `/* TEMP: 隔离调试 */` 提前返回（复跑时 test_core 只跑第一个测试，此坑先查）。make check 全绿（单元 failures=0 / 差分 / 编码 53/53 / fdt / memguard）。
+  ② **r36 磁盘事故元凶找到**：tools/diag_r36.c 的 hook() 里 `[callee]` fprintf 在条件块外每步无条件打印（unbounded 全量输出）→ 28GB。已修复并入库存证；探针纪律再强调：任何 fprintf 必须自带计数上限。
+  ③ 清零者归因（tools/diag_r37.c，限容探针：PA 邻域任意宽度写 + tight 窗口 peek+sp；单次输出 1.3KB）：init 自环写（pc=4677f8，[0x5f84c0]=0x5f84c0，[G W] hook 可见）→ 467808 ret 时值完好 → **callee 入口 46780c 处值已为 0，且无任何 va=0x5f84c0 的 hook 可见写**。扩探针盯 PA∈[0x41f734b8,0x41f734d0) 任意宽度写后现形：**busybox EL0 pc=0x4026a4（反汇编 = memset 的 `dc zva, x3` 循环）以 va=0x32b174b8/c0/c8 写零 3 个 qword**，这些 va 被翻译到 pa=0x41f734b8/c0/c8——与 busybox .data 全局 [0x5f84c0]（pa=0x41f734c0）**同一物理页（PA 别名）**。r36 修复正是让这次写首次 hook 可见才得以归因（「dc zva 是清零者」结论保留，但机制 = 经别名页，非直抹全局 va）。
+  ④ **新接棒点（L4.2 收口）**：查 va=0x32b174b8（匿名页/mmap 区）为何翻译到 pa=0x41f73400（busybox .data 物理页）——①嫌疑：内核匿名页分配/缺页回填给出在用页（page allocator bitmap 或 pgtable 语义缺口）、mmu_walk 对某级 PTE 解析错位、或 COW/零页映射语义；②手法：diag_r37.c 基础上加 mmu_walk 逐级 dump va=0x32b174b8 的四级描述符（armemu_dbg_walk_dump 可用）+ 盯该 PTE 首次建立时的写入方（内核 set_pte 路径）；③另注意探针 [ZEROER] 前 3 条 = 内核 memset 的 dc zva（pc=0xffff800008c8e82c，r36 修复后 hook 可见，属正常清页，勿误判）。
+  证据：build/check-r37.log（make check 全绿）、build/diag-r37.log/.err（r36 探针修复后复跑，15KB）、build/diag-r37b.log/.err（r37 探针，1.3KB，[ZEROER]/[tight] 全录）、tools/diag_r37.c、commit `7f55af7`。
 - 2026-12-03 · A 账号（r35）· **SIMD MOVI 落地（busybox `movi v31.4s,#0` 停点闭环）+ r34 收尾提交；boot 推进到 busybox `brk` 系统调用，新停点 = busybox TLS 初始化全局指针 [0x5efc70]=0 → far=8 SIGSEGV**。目标串口 `L4-REAL-USERLAND` 未达成。
   ① r34 收尾（commit `038a7c8`）：SIMD DUP + SIMD LDR/STR(imm12) + fld 参数序修正 + diag_r33b EL1 自旋直方图，重编三件套+探针，make check 全绿。
   ② MOVI 权威编码（clang 单 bit 探针 23 条对拍，build/movi_bits.S）：**imm8 不连续分两段——imm8[4:0]=bits9:5、imm8[7:5]=bits18:16**（与文档直觉相反），cmode=bits15:12、bits11:10=01 恒 1、bit23=0；cmode：0000/0010/0100/0110=32 位 lane imm8<<{0,8,16,24}、1000/1010=16 位 lane、1100/1101=MSL、1110=字节 lane、1111=.2d 移位。Q=bit30；bit29=1 + cmode 1110 = .2d。
