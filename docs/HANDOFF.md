@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（B 账号 r45：**busybox SIMD 指令长尾批量闭环（12 条）+ MOVI/LDP-STP 两个门漏判根因修复**——init 越过全部已知 SIMD 停点在 EL0 持续推进（ERET-EL0 ×49），最终 init 用户态数据中止（el0_da）SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成。另证伪 r44 的 semihost 误判假设（CLI rc=0 为 CLI 层行为））
+> 最近更新：2026-12-04（A 账号 r47：**r46 插桩清理 + 干净构建复跑验证**——r46「每轮从 _start 重启、argc 垃圾」确证为探针伪影（误删 take_sync_abort 的 `e->elr_el[1] = e->pc;`，已恢复）；干净构建复现 r45 基线：ERET-EL0 ×49 推进后 init el0_da SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,11 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · A 账号（r47）· **r46 插桩清理 + 干净构建复跑验证：确认 r46「每轮从 _start 重启、argc 垃圾」全为探针伪影（根因 = r46 取证时误删 take_sync_abort 的 `e->elr_el[1] = e->pc;`，该行已恢复至 HEAD）；干净构建复跑完整复现 r45 基线行为（ERET-EL0 ×49 推进后 init 用户态 el0_da SIGSEGV 0xb panic），无新停点暴露，`L4-REAL-USERLAND` 未达成**。
+  ① 清理：`core/arm64.c` 的 r46 取证插桩（mem_write 五组栈区/fatalval/argc 槽/put_user/pt_regs 监视 + el1-user-fallback + take_sync_abort el0-da 补记 + elr 读写监视 + step mrs/msr elr 监视）全部移除，文件与 HEAD（r45 版）逐字节一致（elr 修复行本就在 HEAD 第 583 行，diff 中不含）。tools/diag_r46.c 探针入库留证（其依赖的 core 侧 [el0-da] 打印已随插桩移除，复用需按 HANDOFF r47 ①重新注入或改走 emu64_set_step_hook）。
+  ② 复跑验证（build/boot-r47.log/.err，干净构建，显式 --dtb build/board.dtb --initrd build/rootfs.cpio.gz，30 亿预算）：`Run /init as init process` → init EL0 推进（ERET-EL0 ×49，elr 终点 0x4244a4，新推进点）→ el0_da SIGSEGV panic（exitcode=0xb），与 r45 基线一致；make check 全绿（build/check-r47.log，failures=0）。**教训重申：改共享异常路径（take_sync_abort 等）前必须核对不破坏 elr/far/esr 写入次序——r46 的一整轮取证被单行误删污染**。
+  ③ 下一接棒建议：沿用 r45 ⑦——①探针取证 el0_da 现场时**勿改 take_sync_abort**，改用 step_hook 在 pc==异常向量入口时快照 elr_el[1]/far/esr（内核入口早期 mrs 之前）；②排查方向仍为按需分页对 SIMD 大块 store 的中止重试路径或栈边界；③达成后按 tools/init-l4.sh 验收并打 tag `milestone-l4-userland`；④CLI boot rc=0≠halted，以探针 rc/err 为准。
+  证据：build/check-r47.log（make check 全绿）、build/boot-r47.log/.err（干净构建复跑：r45 基线复现 + ERET-EL0 ×49 + panic 现场）、tools/diag_r46.c（r46 探针入库留证）。
 - 2026-12-04 · B 账号（r45）· **busybox SIMD 指令长尾批量闭环（12 条，commits `24539bd`/`ddb24f2`/`28174f1`/`ea3cb7d`/`772a851`）+ MOVI/LDP-STP 两个门漏判根因修复 + semihost 误判假设证伪**——init 越过全部已知 SIMD 停点在 EL0 持续推进（ERET-EL0 ×49，PC 覆盖 0x400640→0x56fa5c→0x4c2de4 动态初始化区），最终 init 用户态数据中止（el0_da）SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成。
   ① FMOV 标量两向 + CNT（`24539bd`）：D→X/GPR→Vn 双向（门 0xFF3FFC00，clang 对拍），CNT 字节 popcount（门 0xBF3FFC00==0x0E205800，q=0 上半保持）；EL1 SVC semihost 白名单（imm16==0 且 x0∈{0x03,0x04,0x18}）落地——但 r44 的"CLI rc=0 疑 semihost 误判"被证伪：diag_r45 探针证明 halted=0，CLI rc=0 为 CLI 层行为（探针 rc/err 才是权威，重申）。
   ② ADDV + LD1/ST1 多结构 + CMEQ#0/reg + SHRN（`ddb24f2`/`28174f1`）：ADDV 门 0xBF3FB800==0x0E31B800；LD1/ST1 门 0xBFBF0C00==0x0C000000（reg 数=b15:12 nibble 7/6/2/A→1/3/4/2，8 字节分块读写）；CMEQ#0 门 0xBF3FFC00==0x0E209800；CMEQ-reg 门 0xBFFCFC00==0x2E208C00；SHRN 门 0xBF00FC00==0x0F008400（shift=16esz−immh6）。

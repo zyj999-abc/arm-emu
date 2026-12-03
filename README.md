@@ -1,7 +1,7 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
 > 远程仓库：https://github.com/zyj999-abc/arm-emu （私有，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
-> 当前状态：**L4 推进（r45）**——busybox SIMD 指令长尾批量闭环（12 条：FMOV 双向/CNT/ADDV/LD1/ST1 多结构/CMEQ #0/reg/SHRN/BIT/EXT/CMHS）+ MOVI/LDP-STP 两个门漏判根因修复（0x0F/0x6F 顶字节类误截胡、3-same 误拦 LDP/STP）。init 越过全部已知 SIMD 停点在 EL0 持续推进（ERET-EL0 ×49），最终 init 用户态数据中止（el0_da）SIGSEGV 0xb panic，L4-REAL-USERLAND 未达成（见 docs/HANDOFF.md 第 5 节 r45）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
+> 当前状态：**L4 推进（r47）**——r46 插桩清理 + 干净构建复跑验证：确认 r46「每轮重启/argc 垃圾」为探针伪影（r46 误删 take_sync_abort 的 elr 写入行，已恢复）；干净构建复现 r45 基线——busybox SIMD 长尾 12 条闭环后 init 在 EL0 持续推进（ERET-EL0 ×49），最终 el0_da SIGSEGV 0xb panic，L4-REAL-USERLAND 未达成（见 docs/HANDOFF.md 第 5 节 r47）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、
 显示桌面、装 App、Frida hook，并具备反检测能力。
