@@ -1,6 +1,6 @@
 # arm-emu 阶段成果档案（Milestones）
 
-> 远程仓库：https://github.com/zyj999-abc/arm-emu （私有）
+> 远程仓库：https://github.com/zyj999-abc/arm-emu （公开）
 > 北极星：**完全模拟 ARM，做一台在电脑上运行的 root 真机**
 > 维护约定：每突破一个阶段，整理本文件并推送一次；每个阶段对应一个 git tag。
 
