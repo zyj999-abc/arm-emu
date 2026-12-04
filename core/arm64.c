@@ -1559,6 +1559,41 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- AdvSIMD LD1/ST1 多结构（后变址写回）（r49：busybox init 实测
+     * ld1 {v4.2d,v5.2d},[sp],#32=0x4CDFAFE4 capstone 对拍）。编码
+     * 0q001100 1 Rm 00L0 xxxx 11 Rn Rd（bit23=1、bits11:10=11），reg 数由
+     * b15:12（7/A/6/2→1/2/3/4），LD2/3/4 显式非法；Rm=11111 为立即写回
+     * （增量 = reg数×(q?16:8)），否则按 Rm 寄存器值写回 --- */
+    if ((insn & 0xBF800C00u) == 0x0C800C00u) {
+        uint32_t rt = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int L = (insn >> 22) & 1;
+        uint32_t nib = (insn >> 12) & 0xF;
+        int nregs = nib == 7 ? 1 : nib == 0xA ? 2 : nib == 6 ? 3 : nib == 2 ? 4 : 0;
+        if (nregs == 0) {
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        int bytes = nregs * (q ? 16 : 8);
+        uint8_t tmp[64];
+        int ok = 1;
+        for (int off = 0; ok && off < bytes; off += 8) {
+            int chunk = bytes - off < 8 ? bytes - off : 8;
+            uint64_t v;
+            if (L) {
+                ok = mem_read(e, base_r(e, rn) + off, chunk, &v) == 0;
+                if (ok) memcpy(tmp + off, &v, chunk);
+            } else {
+                memcpy(&v, e->fregs[rt] + off, chunk);
+                ok = mem_write(e, base_r(e, rn) + off, chunk, v) == 0;
+            }
+        }
+        if (!ok) return -1;
+        if (L) memcpy(e->fregs[rt], tmp, bytes);
+        /* 后变址写回在访存成功后进行（同 r41 LDP/STP 纪律） */
+        base_w(e, rn, base_r(e, rn) + (rm == 31 ? (uint64_t)bytes : rd_r(e, rm)));
+        e->pc = next; return 0;
+    }
+
     /* --- AdvSIMD CMEQ #0（2-reg-misc 零比较）（r45：busybox strlen 路径实测
      * cmeq v1.16b,v0.16b,#0=0x4E209801；clang 基准 8b=0x0E209801）。
      * 编码 0q001110 size 100000 100011 10 Rn Rd：lane==0 → 全 1 否则全 0 --- */
@@ -1674,6 +1709,99 @@ static int step(emu64 *e) {
             if (a >= b) memset(tmp + i * lb, 0xFF, lb);
         }
         memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD MAXP/MINP（3-same opcode 1010xx）（r49：busybox init 实测
+     * umaxp v4.16b,v3.16b,v3.16b=0x6E23A464 capstone 对拍）。成对取相邻 lane
+     * 最大/最小：result[2i]=result[2i+1]=max/min(n[2i],m[2i])；size=b23:22
+     * （B/H/S，.2d 显式非法），q 选 8/16 lane，U=b29 选无/有符号，
+     * bits11:10=01 MAXP / 11 MINP（00/10 未分配显式非法） --- */
+    if ((insn & 0x1F20F000u) == 0x0E20A000u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int u = (insn >> 29) & 1;
+        int lb = 1 << ((insn >> 22) & 3);
+        if (lb == 8) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int op10 = (insn >> 10) & 3;
+        if (op10 != 1 && op10 != 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int is_min = (op10 == 3);
+        int npairs = (q ? 16 : 8) / (2 * lb);
+        uint8_t tmp[16];
+        for (int i = 0; i < npairs; i++) {
+            /* pairwise：结果第 2i 对取 Vn 相邻 lane，第 2i+1 对取 Vm 相邻 lane
+             *（与 ADDP 同构：d[2i]=op(n[2i],n[2i+1])，d[2i+1]=op(m[2i],m[2i+1])） */
+            uint64_t a = 0, b = 0, c = 0, d = 0;
+            int off = i * 2 * lb;
+            memcpy(&a, e->fregs[rn] + off, lb);
+            memcpy(&b, e->fregs[rn] + off + lb, lb);
+            memcpy(&c, e->fregs[rm] + off, lb);
+            memcpy(&d, e->fregs[rm] + off + lb, lb);
+            /* 有符号路径用 int64_t 比较（SX 只是符号扩展，比较必须带符号） */
+            int64_t sa = u ? (int64_t)a : (int64_t)(lb == 1 ? (int8_t)a :
+                          lb == 2 ? (int16_t)a : lb == 4 ? (int32_t)a : (int64_t)a);
+            int64_t sb = u ? (int64_t)b : (int64_t)(lb == 1 ? (int8_t)b :
+                          lb == 2 ? (int16_t)b : lb == 4 ? (int32_t)b : (int64_t)b);
+            int64_t sc = u ? (int64_t)c : (int64_t)(lb == 1 ? (int8_t)c :
+                          lb == 2 ? (int16_t)c : lb == 4 ? (int32_t)c : (int64_t)c);
+            int64_t sd = u ? (int64_t)d : (int64_t)(lb == 1 ? (int8_t)d :
+                          lb == 2 ? (int16_t)d : lb == 4 ? (int32_t)d : (int64_t)d);
+            uint64_t r1 = is_min ? (u ? (a < b ? a : b) : (sa < sb ? a : b))
+                                 : (u ? (a > b ? a : b) : (sa > sb ? a : b));
+            uint64_t r2 = is_min ? (u ? (c < d ? c : d) : (sc < sd ? c : d))
+                                 : (u ? (c > d ? c : d) : (sc > sd ? c : d));
+            for (int k = 0; k < lb; k++) {
+                tmp[off + k] = (uint8_t)(r1 >> (8 * k));
+                tmp[off + lb + k] = (uint8_t)(r2 >> (8 * k));
+            }
+        }
+#undef SIMD_MAXP_SX
+        /* Q=0 只写低 64 位，高 64 位保持（ARM 64 位形式不动 Vd 上半，同 CNT 先例） */
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD BIC（3-same logical，size=01 区分 AND/BIC/EOR/ORR）---（r49：
+     * busybox init 实测 bic v2.16b,v7.16b,v0.16b=0x4E601CE2 capstone 对拍）。
+     * 编码 0Q001110 01 Rm 000111 Rn Rd：Vd = Vn & ~Vm；Q=0 高 64 位保持 --- */
+    if ((insn & 0x9FE0FC00u) == 0x0E601C00u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        uint8_t tmp[16];
+        for (int i = 0; i < 16; i++)
+            tmp[i] = (uint8_t)(e->fregs[rn][i] & ~e->fregs[rm][i]);
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD USHR/SSHR（向量移位立即数，bits15:10=000001）（r49：busybox
+     * init 实测 ushr v1.16b,v0.16b,#3=0x6F0D0401 clang 汇编对拍）。
+     * 编码 0QU0 1111 immh:immb(8) 000001 Rn Rd：immh:immb ∈ [esz,2*esz-1]，
+     * shift = 2*esz - immh:immb（esz = 8<<size）；U=1 无符号右移、U=0 算术右移；
+     * Q=0 高 64 位保持。SHL（bits15:10=010101）等其余移位形式未实现 --- */
+    if ((insn & 0x1F00FC00u) == 0x0F000400u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        int q = (insn >> 30) & 1;
+        int u = (insn >> 29) & 1;
+        int esz = 8 << ((insn >> 22) & 3);
+        int shift = 2 * esz - ((insn >> 16) & 0xFF);
+        if (shift < 1 || shift > esz) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = esz / 8;
+        int nlanes = (q ? 16 : 8) / lb;
+        uint8_t tmp[16]; memset(tmp, 0, 16);
+        for (int i = 0; i < nlanes; i++) {
+            uint64_t a = 0;
+            memcpy(&a, e->fregs[rn] + i * lb, lb);
+            uint64_t r;
+            if (u) r = a >> shift;
+            else {
+                int64_t s = (int64_t)(lb == 1 ? (int8_t)a : lb == 2 ? (int16_t)a :
+                             lb == 4 ? (int32_t)a : (int64_t)a);
+                r = (uint64_t)(s >> shift);
+            }
+            for (int k = 0; k < lb; k++) tmp[i * lb + k] = (uint8_t)(r >> (8 * k));
+        }
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
         e->pc = next; return 0;
     }
 

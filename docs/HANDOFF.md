@@ -2,7 +2,7 @@
 
 > 用途：**任何一次新的 agent 运行（无论哪个账号）先读本文件**，再按「6. 下一步」开工。
 > 每轮结束后必须由当轮 agent **更新本文件的进度区（第 5 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（A 账号 r47：**r46 插桩清理 + 干净构建复跑验证**——r46「每轮从 _start 重启、argc 垃圾」确证为探针伪影（误删 take_sync_abort 的 `e->elr_el[1] = e->pc;`，已恢复）；干净构建复现 r45 基线：ERET-EL0 ×49 推进后 init el0_da SIGSEGV 0xb panic，`L4-REAL-USERLAND` 未达成）
+> 最近更新：2026-12-04（A 账号 r49：**r48「EL0 取指 FETCH_FAULT」定性纠偏 + busybox SIMD 长尾再闭环 4 组**——0x400d4c 实为未实现指令 UMAXP（err=1=ILLEGAL_INSN，walk 全绿非取指缺页），实现 MAXP/MINP、LD1/ST1 多结构后变址、USHR/SSHR、BIC，init 推进至 pc=0x4010a4 新停点（TBL 未实现），`L4-REAL-USERLAND` 未达成）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -39,6 +39,13 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）、运行日志 `workspace/开发/tools/atomcode/run-*.log`
 
 ## 5. 进度区（当轮 agent 结束时更新，格式：日期 账号 · 事项 · 证据）
+- 2026-12-04 · A 账号（r49）· **r48「EL0 取指 FETCH_FAULT」定性纠偏 + busybox SIMD 长尾再闭环 4 组（MAXP/MINP、LD1/ST1 多结构后变址、USHR/SSHR、BIC）——0x400d4c 实为未实现指令 UMAXP（err=1=ARMEMU_ERR_ILLEGAL_INSN，r48 把 err 枚举误读成 FETCH_FAULT；diag_r49 探针 dump 四级描述符全绿：L3=PAGE、PA=0x4200bd4c 在界内）**。init 依次越过 0x400d4c(UMAXP)→0x40107c(LD1 post)→0x40109c(USHR)→0x4010a0(BIC) 停点推进至 **pc=0x4010a4 新停点（TBL v0.16b,{v4.16b,v5.16b},v1.16b=0x4E012080 未实现）**，`L4-REAL-USERLAND` 未达成。
+  ① 定性纠偏：diag_r49 探针（tools/diag_r49.c，emu64_run 停机后 armemu_dbg_walk_dump 逐级 dump）实证 0x400d4c 的 walk rc=0、L3=0x002000004200bfc3（PAGE）、PA=0x4200bd4c 在 memsz 内，PC 处指令字 = 0x6E23A464 = UMAXP v4.16b,v3.16b,v3.16b——r48 停点真实身份 = 未实现指令（err 枚举：1=ILLEGAL_INSN、2=FETCH_FAULT，勿再混淆）。
+  ② 四组实现（core/arm64.c，均 clang 汇编/capstone 对拍编码）：①MAXP/MINP：门 0x1F20F000==0x0E20A000，pairwise 语义 d[2i]=op(n[2i],n[2i+1])、d[2i+1]=op(m[2i],m[2i+1])（与 ADDP 同构），bits11:10=01 MAXP/11 MINP（00/10 非法），有符号比较必须 int64_t（曾因 uint64 宏比较丢符号翻车一轮）；②LD1/ST1 多结构后变址：门 0xBF800C00==0x0C800C00，bit23=1+bits11:10=11，Rm=31 立即写回（reg数×(q?16:8)）/否则寄存器写回（访存成功后写回，同 r41 纪律）；③USHR/SSHR：门 0x1F00FC00==0x0F000400，shift = 2*esz − immh:immb（8 位 bits[23:16]），Q=0 高半保持；④BIC：门 0x9FE0FC00==0x0E601C00（3-same size=01 区分 AND/BIC/EOR/ORR，bit21=1），Vd = Vn & ~Vm。
+  ③ 单测（tests/test_core.c 新增 test_simd_maxp_minp / test_simd_ldst_post / test_simd_ushr / test_simd_bic，双向含非法形式拒绝）；make check 全绿（build/check-r49m.log，failures=0）；三件套+探针重编。
+  ④ 教训重申：测试手写编码的 Rn/Rd/imm 位段连环踩坑 6 处（0x3CC00041 实为 [x2]、0x3C800042 实为 [x2]、0x4CDFA024 bits11:10=00 非后变址等）——**STUR/LDUR 的 imm9 与 Rn 共用低 12 位，一切编码必须 clang/capstone 对拍**；另 build/armemu 不在 make all 里，改 core 后必须显式 `make cli`（本轮曾用旧 armemu 跑空一轮 boot）。
+  ⑤ 下一接棒建议：①探针复跑（tools/diag_r49.c 30 亿预算）盯 pc=0x4010a4 新停点 TBL v0.16b,{v4.16b,v5.16b},v1.16b=0x4E012080（表寄存器对查找，2-reg 表 + index vector）——实现后继续沿 SIMD 长尾推进；②每次修复后直接探针定位新停点再实现（CLI boot rc 不可信）；③达成后按 tools/init-l4.sh 验收串口 `L4-REAL-USERLAND` 并打 tag `milestone-l4-userland`。
+  证据：build/check-r49m.log（make check 全绿）、build/boot-r49e.log/.err（boot 回归至 Run /init）、build/diag-r49b/f/g.log（三轮探针停点定位：UMAXP→LD1 post→USHR→BIC→TBL）、tools/diag_r49.c、commits 本轮。
 - 2026-12-04 · A 账号（r48）· **step_hook 入口快照取证闭环 + init SIGSEGV 根因修复（SIMD regoff 缩放 S 位）——r45 停点 `str s0,[x0,x3,lsl #2]`（0x402b98）的 far=x0+(x3<<32)=0x11a2ca610 实锤为缩放移位错（旧码 `amt=8ull<<size`=32），修复后 init 越过该停点（67 个入口事件、无 panic），新停点 = EL0 取指 pc=0x400d4c 以 FETCH_FAULT(err=1) 停机（mmu_walk 成功但 pa+4>memsz，未走中止注入），`L4-REAL-USERLAND` 未达成**。
   ① 取证基建两件：①新增探针 tools/diag_r48.c——step_hook 在 pc==VBAR_EL1+0x400（来自低 EL 的同步异常向量入口）时快照 elr_el[1]/far/esr/spsr + 用户态 x0..x8/sp + elr 处指令字（armemu_dbg_walk_dump 翻译取指，全在内核 mrs 之前），限容 MAX_EVT=160；②emu64_run 修复（core/arm64.c，纯增量）：中止注入路径 `continue` 前补调 step_hook——旧代码该路径跳过 hook，探针在向量入口永远看不到中止事件（r48b 首跑 18 个事件全为 SVC、零中止即此根因）。take_sync_abort 未动一字节。
   ② 根因闭环：r48b 补调 hook 后 55 事件全录，致命 EVT54 = ec=0x24 fsc=5 wnr=1 elr=402b98 far=0x11a2ca610 x0=0x1a2ca610 x3=1 insn=0xBC237800（capstone 解码 = `str s0,[x0,x3,lsl #2]`）。far = x0+2^32 与旧码 `amt = sh ? (8ull<<size) : 0`（size=2 → 32）精确吻合。修复 = `amt = sh ? size : 0`（S 位 == log2(访问宽度) == size，与整数块 shamt=size 一致）。
