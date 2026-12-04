@@ -1364,7 +1364,10 @@ static int step(emu64 *e) {
             /* 寄存器偏移：option 3=LSL/UXTX、2=UXTW、6=SXTW，S=0/1 缩放 */
             uint32_t rm = fld(insn, 20, 16);
             uint32_t opt = (insn >> 13) & 7, sh = (insn >> 12) & 1;
-            uint64_t amt = sh ? (8ull << size) : 0, off;
+            /* r48 修复：S 位 = lsl #S，S == log2(访问宽度) == size
+             * （str s0,[x0,x3,lsl #2] 应移 2；旧码 8ull<<size 得 32，
+             * far=x0+(x3<<32)=0x11a2ca610 → init SIGSEGV，diag_r48 实测） */
+            uint32_t amt = sh ? size : 0, off;
             uint64_t rv = rd_r(e, rm);
             if (opt == 3) off = rv << amt;
             else if (opt == 2) off = (rv & 0xFFFFFFFFu) << amt;
@@ -2203,8 +2206,14 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     for (uint64_t i = 0; i < max_insns; i++) {
         if (e->halted) return 0;              /* semihosting SYS_EXIT 停机 */
         if (step(e) != 0) {
-            /* r26：EL0 同步异常已注入（pc 已指向异常向量）→ 从向量续跑 */
-            if (e->abort_injected) { e->abort_injected = 0; continue; }
+            /* r26：EL0 同步异常已注入（pc 已指向异常向量）→ 从向量续跑。
+             * r48：续跑前补调 step_hook——否则取证探针在向量入口
+             * （elr/far/esr 已写好、内核 mrs 之前）永远看不到中止事件。 */
+            if (e->abort_injected) {
+                e->abort_injected = 0;
+                if (e->step_hook) e->step_hook(e->step_hook_user);
+                continue;
+            }
             return -1;
         }
         e->cycles++;

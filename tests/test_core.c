@@ -1686,6 +1686,37 @@ static void test_simd_ldst_regoff(void) {
     int rc = emu64_run(e, ENTRY, 1000000);
     CHECK(rc == -1 && emu64_last_error(e) != 0, "非法 option 拒绝");
     emu64_free(e);
+
+    /* r48：SIMD regoff 缩放 S 位 —— str s0,[x1,x3,lsl #2]（0xBC237820，busybox
+     * init 致命指令 0xBC237800 的 Rn=1 变体）。根因：旧码 amt=8ull<<size（size=2
+     * 得 32）→ 偏移 x3<<32（far=0x11a2ca610 SIGSEGV）；修复后 S=size=2。
+     * 正向：x3=1 → 落 [x1+4]；反向：x0/x3 基址寄存器不得被破坏；ldr s 读回往返。 */
+    e = mk();
+    prog r = {0};
+    emit(&r, movz(1, 1, 0x8200, 0));        /* x1 = 0x8200（基址） */
+    emit(&r, movz(1, 3, 0x0001, 0));        /* x3 = 1（缩放偏移 → +4） */
+    emit(&r, movz(1, 4, 0x005A, 0));        /* w4 = 0x5A（dup 字节源 → s0=0x5A5A5A5A） */
+    emit(&r, 0x4E010C80u);                  /* dup v0.16b, w4 */
+    emit(&r, 0xBC237820u);                  /* str s0,[x1,x3,lsl #2]（S=1, size=2 → lsl #2） */
+    emit(&r, movz(1, 5, 0x8204, 0));        /* x5 = 0x8204（落点） */
+    emit(&r, ldr_w(6, 5, 0));               /* x6 = [0x8204]（整数 word 读回，无高位歧义） */
+    emit(&r, 0xBC637826u);                  /* ldr s6,[x1,x3,lsl #2]（读回往返，落 [0x8204]） */
+    emit(&r, str_x(6, 5, 8));               /* [0x8204+8] = x6 转存断言 */
+    /* 反向：x1/x8 预置非零后再执行一次，基址/偏移寄存器不得被破坏 */
+    emit(&r, movz(1, 7, 0xBEEF, 0));
+    emit(&r, movz(1, 8, 0x0001, 0));
+    emit(&r, 0xBC237820u);                  /* str s0,[x1,x8,lsl #2]（Rm=x8，同址幂等） */
+    emit(&r, str_x(1, 5, 0x10));            /* 转存 x1 */
+    emit(&r, str_x(3, 5, 0x18));            /* 转存 x3 */
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    printf("  [dbg] x6=%llx x1=%llx x3=%llx\n", (unsigned long long)emu64_reg(e, 6),
+           (unsigned long long)emu64_reg(e, 1), (unsigned long long)emu64_reg(e, 3));
+    CHECK(emu64_reg(e, 6) == 0x5A5A5A5Aull,
+          "str s0,[x1,x3,lsl #2] 落 [x1+4]（S=size 修复，偏移=4 非 2^32）");
+    CHECK(emu64_reg(e, 1) == 0x8200 && emu64_reg(e, 3) == 0x0001,
+          "基址/偏移寄存器不被 SIMD 缩放 regoff store 破坏");
+    emu64_free(e);
 }
 
 static void test_simd_ldur_stur(void) {
