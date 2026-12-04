@@ -41,6 +41,16 @@ static void snap_event(emu64 *e) {
     ring[i].spsr = e->spsr_el[1]; ring[i].sp = e->sp[0];
     for (int k = 0; k < 9; k++) ring[i].x[k] = e->x[k];
     ring[i].insn = rd_user_insn(e, e->elr_el[1]);
+    /* 真 SVC（ec=0x15）且 x0 指向堆区：read/写拷贝类调用现场（限 24 条） */
+    if (((esr >> 26) & 0x3F) == 0x15 && n_svc < 24 &&
+        e->x[8] != 0x60 && e->x[8] != 0x63 && e->x[8] != 0xd6 &&
+        e->x[0] >= 0x1a2c8000ull && e->x[0] < 0x1a400000ull) {
+        printf("[SVC #%lld] pc=%llx x8=%llx x0=%llx x1=%llx x2=%llx\n",
+               n_svc, (unsigned long long)e->pc, (unsigned long long)e->x[8],
+               (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+               (unsigned long long)e->x[2]);
+        n_svc++;
+    }
     n_evt++;
 }
 static void ring_flush(void) {
@@ -62,7 +72,7 @@ static void ring_flush(void) {
 }
 
 static int cap = 0;
-static long long cap_n = 0;
+static long long cap_n = 0, cap_n401098 = 0, n_svc = 0;
 #define CAP_MAX 800
 static uint64_t cap_pc[CAP_MAX];
 
@@ -70,6 +80,18 @@ static void step_hook(void *user) {
     emu64 *e = (emu64 *)user;
     armemu_machine_tick(M);
     budget++;
+    /* vbar_el1 变更监视：抓改写指令（正常仅内核启动期一次） */
+    {
+        static uint64_t last_vbar = 0; static int vn = 0;
+        if (e->vbar_el1 != last_vbar) {
+            if (vn < 8)
+                printf("[VBAR %d] pc=%llx el=%d vbar=%llx\n", vn,
+                       (unsigned long long)e->pc, (int)(e->el & 3),
+                       (unsigned long long)e->vbar_el1);
+            vn++;
+            last_vbar = e->vbar_el1;
+        }
+    }
     /* 来自低 EL 的同步异常向量入口：此刻 elr/far/esr 已由模拟器写入、
      * 内核入口尚未 mrs —— 快照窗口正确 */
     if ((e->el & 3) == 1 && e->pc == (e->vbar_el1 + 0x400)) {
@@ -84,6 +106,38 @@ static void step_hook(void *user) {
     }
     if (cap && cap_n < CAP_MAX)
         cap_pc[cap_n++] = e->pc;
+    /* 扫描循环（elr=0x401098）首次进入现场：调用方 x30 + 缓冲区/字符集内容 */
+    if ((e->el & 3) == 0 && e->pc == 0x401098ull && cap_n401098 < 2) {
+        printf("[401098 #%lld] x30=%llx x0=%llx x1=%llx x6=%llx\n",
+               cap_n401098, (unsigned long long)e->x[30],
+               (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+               (unsigned long long)e->x[6]);
+        if (cap_n401098 == 0) {
+            printf("[BUF x0+0..31]:");
+            for (int i = 0; i < 32; i++) printf(" %02x", e->mem[e->x[0] + i]);
+            printf("\n[CS x1+0..31]:");
+            for (int i = 0; i < 32; i++) printf(" %02x", e->mem[e->x[1] + i]);
+            printf("\n");
+        }
+        cap_n401098++;
+    }
+    /* ubfx 计算链取证：0x515ff8（第一条 ubfx 后）与 0x516014（str 前） */
+    if ((e->el & 3) == 0 && cap_n401098 < 2) {
+        if (e->pc == 0x515ff8ull || e->pc == 0x516014ull)
+            printf("[UBFX pc=%llx] x19=%llx x0=%llx x1=%llx\n",
+                   (unsigned long long)e->pc, (unsigned long long)e->x[19],
+                   (unsigned long long)e->x[0], (unsigned long long)e->x[1]);
+    }
+    /* 堆区 SVC 取证：仅真 SVC（ec=0x15）、排除 brk(x8=0xd6)，限 24 条 */
+    if ((e->el & 3) == 0 && n_svc < 24 &&
+        ((e->esr_el1 >> 26) & 0x3F) == 0x15 && e->x[8] != 0xd6 &&
+        e->x[0] >= 0x1a2c8000ull && e->x[0] < 0x1a400000ull) {
+        printf("[SVC #%lld] pc=%llx x8=%llx x0=%llx x1=%llx x2=%llx\n",
+               n_svc, (unsigned long long)e->pc, (unsigned long long)e->x[8],
+               (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+               (unsigned long long)e->x[2]);
+        n_svc++;
+    }
 }
 
 static void out_cb(const char *s, void *user) { (void)user; fputs(s, stdout); }
@@ -119,6 +173,20 @@ int main(int argc, char **argv) {
         printf("[ENDWALK va=%llx rc=%d]\n", (unsigned long long)va,
                armemu_dbg_walk_dump(e, va, desc));
     }
+    /* 字符串内容取证：起点 128B + 尾部 128B + 区域内首个 0x00 字节位置 */
+    uint64_t s = 0x1a2c9988ull, e4k = 0x1a400000ull;
+    printf("[STR start]:");
+    for (int i = 0; i < 64; i++) printf(" %02x", e->mem[s + i]);
+    printf("\n[STR ascii start] %.64s\n", (char *)(e->mem + s));
+    printf("[STR tail]:");
+    for (int i = 0; i < 64; i++) printf(" %02x", e->mem[e4k - 128 + i]);
+    printf("\n[STR ascii tail] %.64s\n", (char *)(e->mem + e4k - 128));
+    long long first0 = -1, zeros = 0;
+    for (uint64_t a = s; a < e4k; a++) {
+        if (e->mem[a] == 0) { if (first0 < 0) first0 = (long long)(a - s); zeros++; }
+    }
+    printf("[STR zeros] first0_off=%lld zeros=%lld (region %llx..%llx)\n",
+           first0, zeros, (unsigned long long)s, (unsigned long long)e4k);
     printf("\n[rc=%d err=%d pc=%llx el=%d halted=%d budget>=%lld events=%lld]\n",
            rc, emu64_last_error(e), (unsigned long long)e->pc, (int)(e->el & 3),
            e->halted, budget, evt_n);
