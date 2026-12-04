@@ -145,24 +145,6 @@ static void step_hook(void *user) {
     }
 }
 
-static void (*old_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
-                        uint64_t val, int is_write, int walked);
-static void *old_user;
-static long long w_cnt;
-
-static void wr_hook(void *user, uint64_t va, uint64_t pa, int bytes,
-                    uint64_t val, int is_write, int walked) {
-    if (old_hook) old_hook(old_user, va, pa, bytes, val, is_write, walked);
-    /* 解析缓冲区物理页写入监视：PA [0x41ca4000,0x41ca5000)，跳过前 39 条清零 */
-    if (is_write && pa >= 0x41ca4000ull && pa < 0x41ca5000ull &&
-        w_cnt >= 39 && w_cnt < 90) {
-        printf("[WR %lld] pc=%llx va=%llx pa=%llx bytes=%d val=%llx\n",
-               w_cnt, (unsigned long long)((emu64 *)user)->pc, (unsigned long long)va,
-               (unsigned long long)pa, bytes, (unsigned long long)val);
-    }
-    if (is_write && pa >= 0x41ca4000ull && pa < 0x41ca5000ull && w_cnt < 90)
-        w_cnt++;
-}
 static void out_cb(const char *s, void *user) { (void)user; fputs(s, stdout); }
 
 int main(int argc, char **argv) {
@@ -179,8 +161,6 @@ int main(int argc, char **argv) {
     emu64 *e = emu64_new(0x44000000);
     emu64_on_output(e, out_cb, NULL);
     M = armemu_machine_default(e);
-    old_hook = e->mem_hook; old_user = e->mem_hook_user;
-    e->mem_hook = wr_hook; e->mem_hook_user = e;
     emu64_set_step_hook(e, step_hook, e);
     uint64_t entry;
     if (armemu_boot_setup_initrd(e, img, sz, dtb, dsz, ird, isz, &entry) != 0) {
