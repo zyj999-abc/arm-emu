@@ -1847,7 +1847,7 @@ static void test_simd_cmzero(void) {
     emit(&p, movz(1, 3, 0xFF01, 0));
     emit(&p, movk(1, 3, 0x0200, 1));
     emit(&p, movk(1, 3, 0x7F80, 2));
-    emit(&p, movk(1, 3, 0x0180, 3));
+    emit(&p, movk(1, 3, 0x0100, 3));
     emit(&p, str_x(3, 1, 0));
     emit(&p, str_x(3, 1, 8));
     emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
