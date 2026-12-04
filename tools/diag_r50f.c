@@ -30,7 +30,7 @@ static uint32_t rd_user_insn(emu64 *e, uint64_t va) {
 #define RING 160
 static struct { long long n; uint64_t esr, far, elr, spsr, sp;
     uint64_t x[9]; uint32_t insn; } ring[RING];
-static long long n_evt;
+static long long n_evt, n_svc;
 
 static void snap_event(emu64 *e) {
     /* 环形缓冲：保留最后 RING 条（含致命中止），停机后统一输出 */
@@ -41,10 +41,8 @@ static void snap_event(emu64 *e) {
     ring[i].spsr = e->spsr_el[1]; ring[i].sp = e->sp[0];
     for (int k = 0; k < 9; k++) ring[i].x[k] = e->x[k];
     ring[i].insn = rd_user_insn(e, e->elr_el[1]);
-    /* 真 SVC（ec=0x15）且 x0 指向堆区：read/写拷贝类调用现场（限 24 条） */
-    if (((esr >> 26) & 0x3F) == 0x15 && n_svc < 24 &&
-        e->x[8] != 0x60 && e->x[8] != 0x63 && e->x[8] != 0xd6 &&
-        e->x[0] >= 0x1a2c8000ull && e->x[0] < 0x1a400000ull) {
+    /* 真 SVC（ec=0x15）直接捕获前 40 条（read 的 buf 在 x1，按 x0 过滤会漏） */
+    if (((e->esr_el1 >> 26) & 0x3F) == 0x15 && n_svc < 40) {
         printf("[SVC #%lld] pc=%llx x8=%llx x0=%llx x1=%llx x2=%llx\n",
                n_svc, (unsigned long long)e->pc, (unsigned long long)e->x[8],
                (unsigned long long)e->x[0], (unsigned long long)e->x[1],
@@ -80,6 +78,23 @@ static void step_hook(void *user) {
     emu64 *e = (emu64 *)user;
     armemu_machine_tick(M);
     budget++;
+    /* read(fd=10) 返回值取证：SVC 入口记下，ERET 回用户（el 1→0）时打印返回值
+     * 与缓冲区即时内容 */
+    {
+        static uint64_t rd_buf = 0; static int rd_pending = 0, rd_print = 0;
+        if ((e->el & 3) == 1 && e->pc == (e->vbar_el1 + 0x400) &&
+            ((e->esr_el1 >> 26) & 0x3F) == 0x15 && e->x[8] == 0x3f) {
+            rd_buf = e->x[1]; rd_pending = 1;
+        } else if (rd_pending && (e->el & 3) == 0) {
+            rd_pending = 0;
+            if (rd_print < 8) {
+                printf("[READRET] x0=%llx buf[:32]:", (unsigned long long)e->x[0]);
+                for (int i = 0; i < 32; i++) printf(" %02x", e->mem[rd_buf + i]);
+                printf("\n");
+                rd_print++;
+            }
+        }
+    }
     /* vbar_el1 变更监视：抓改写指令（正常仅内核启动期一次） */
     {
         static uint64_t last_vbar = 0; static int vn = 0;
@@ -127,16 +142,6 @@ static void step_hook(void *user) {
             printf("[UBFX pc=%llx] x19=%llx x0=%llx x1=%llx\n",
                    (unsigned long long)e->pc, (unsigned long long)e->x[19],
                    (unsigned long long)e->x[0], (unsigned long long)e->x[1]);
-    }
-    /* 堆区 SVC 取证：仅真 SVC（ec=0x15）、排除 brk(x8=0xd6)，限 24 条 */
-    if ((e->el & 3) == 0 && n_svc < 24 &&
-        ((e->esr_el1 >> 26) & 0x3F) == 0x15 && e->x[8] != 0xd6 &&
-        e->x[0] >= 0x1a2c8000ull && e->x[0] < 0x1a400000ull) {
-        printf("[SVC #%lld] pc=%llx x8=%llx x0=%llx x1=%llx x2=%llx\n",
-               n_svc, (unsigned long long)e->pc, (unsigned long long)e->x[8],
-               (unsigned long long)e->x[0], (unsigned long long)e->x[1],
-               (unsigned long long)e->x[2]);
-        n_svc++;
     }
 }
 
@@ -187,6 +192,43 @@ int main(int argc, char **argv) {
     }
     printf("[STR zeros] first0_off=%lld zeros=%lld (region %llx..%llx)\n",
            first0, zeros, (unsigned long long)s, (unsigned long long)e4k);
+    /* read() 目标缓冲区（SVC#28 read(fd=10,buf=0x1a2ca150,0x3ff)）内容取证 */
+    printf("[RDBUF 0x1a2ca150]:");
+    for (int i = 0; i < 64; i++) printf(" %02x", e->mem[0x1a2ca150 + i]);
+    printf("\n[RDBUF ascii] %.64s\n", (char *)(e->mem + 0x1a2ca150));
+    /* 终态用户页 walk：0x1a2ca150 与扫描起点 0x1a2c9988 的映射+内容 */
+    {
+        uint64_t was[2] = { 0x1a2ca150ull, 0x1a2c9988ull };
+        for (int w = 0; w < 2; w++) {
+            uint64_t va = was[w];
+            uint64_t desc[4];
+            int wrc = armemu_dbg_walk_dump(e, va, desc);
+            printf("[USERWALK %llx rc=%d L3=%llx]\n", (unsigned long long)va, wrc,
+                   wrc == 0 ? (unsigned long long)desc[3] : 0ull);
+            if (wrc == 0) {
+                uint64_t pa = (desc[3] & 0xFFFFFFFFF000ull) | (va & 0xFFF);
+                printf("[USERPA %llx] mem[:64]:", (unsigned long long)pa);
+                for (int i = 0; i < 64; i++) printf(" %02x", e->mem[pa + i]);
+                printf("\n[USERPA ascii] %.64s\n", (char *)(e->mem + pa));
+            }
+        }
+    }
+    /* 物理内存全文搜索：init 脚本文本是否曾写入 RAM（initramfs 解包取证） */
+    {
+        const char *pats[2] = { "L4-REAL-USERLAND", "#!/bin/sh" };
+        for (int p = 0; p < 2; p++) {
+            int hits = 0;
+            printf("[MEMSEARCH '%s']:", pats[p]);
+            for (uint64_t a = 0; a + 64 <= e->memsz && hits < 8; a++) {
+                if (e->mem[a] == pats[p][0] &&
+                    memcmp(e->mem + a, pats[p], strlen(pats[p])) == 0) {
+                    printf(" %llx", (unsigned long long)a);
+                    hits++;
+                }
+            }
+            printf(" (hits=%d)\n", hits);
+        }
+    }
     printf("\n[rc=%d err=%d pc=%llx el=%d halted=%d budget>=%lld events=%lld]\n",
            rc, emu64_last_error(e), (unsigned long long)e->pc, (int)(e->el & 3),
            e->halted, budget, evt_n);
