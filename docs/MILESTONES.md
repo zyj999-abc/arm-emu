@@ -57,7 +57,7 @@
 - **r48** SIMD regoff 缩放 S 位修复（`str s0,[x0,x3,lsl #2]` 偏移误算 x3<<32），init SIGSEGV 根因闭环；新停点 0x400d4c。
 - **r49** 0x400d4c 定性纠偏（实为未实现指令，非取指缺页）+ 4 组 AdvSIMD 闭环：MAXP/MINP（pairwise+有/无符号）、LD1/ST1 多结构后变址写回、USHR/SSHR 向量移位立即数、BIC；init 越过 0x400d4c/0x40107c/0x40109c，推进至 **pc=0x4010a4**（`tbl v0.16b,{v4,v5},v1` 未实现）。
 
-当前停点与下一接棒点见 docs/HANDOFF.md 第 5 节 r49/r50。
+当前停点与下一接棒点见 docs/HANDOFF.md 第 4 节 r49/r50。
 证据：build/boot-r*/*.log、tools/diag_rXX.c、提交 f867a02 / 9d4b85f / cf9eb2e4 / 35daa014 / 3a381102 / 5b7097e4 / 1f99dd6c / 8dd6c866 / a64aae79 / 257150fa。
 
 ## 工程纪律（沿用）
