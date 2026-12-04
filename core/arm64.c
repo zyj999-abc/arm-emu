@@ -1712,6 +1712,44 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- AdvSIMD CMGT/CMGE/CMLT/CMLE #0（零比较立即数族，r50：busybox init
+     * 实测 cmlt v0.16b,v0.16b,#0=0x4E20A800 clang 汇编 7 条对拍）。
+     * 编码 0Q U 01110 size 100001 op15:11 Rn Rd：门 & 0x9F208C00==0x0E208800，
+     * op6=bits15:10：100000=CMGT/CMGE（U 区分）、100110 U=1=CMLE（U=0 为
+     * CMEQ#0 由 r45 门处理，此处放行）、101010 U=0=CMLT；size=b23:22
+     * （B/H/S 有符号逐 lane 与 0 比较，真 lane 全 1/假全 0），size=11 无 .2d
+     * 形式落 MAXP 非法分支显式拒绝。必须位于 MAXP 门之前（0xA800 形式
+     * bits11:10=00 会撞 MAXP op10=00 非法分支）。Q=0 只处理低 8 字节 --- */
+    if ((insn & 0x9F208C00u) == 0x0E208800u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        int q = (insn >> 30) & 1;
+        int u = (insn >> 29) & 1;
+        int op6 = (insn >> 10) & 0x3F;
+        int lb = 1 << ((insn >> 22) & 3);
+        int kind = -1;                      /* 0=CMGT 1=CMGE 2=CMLT 3=CMLE */
+        if (op6 == 0x22) kind = u ? 1 : 0;
+        else if (op6 == 0x2A && !u) kind = 2;
+        else if (op6 == 0x26 && u) kind = 3;
+        if (kind >= 0) {
+            int nlanes = (q ? 16 : 8) / lb;
+            uint8_t tmp[16];
+            memset(tmp, 0, 16);
+            for (int i = 0; i < nlanes; i++) {
+                int64_t n = 0;
+                memcpy(&n, e->fregs[rn] + i * lb, lb);
+                int64_t se = lb == 1 ? (int8_t)n : lb == 2 ? (int16_t)n
+                             : lb == 4 ? (int32_t)n : n;
+                int hit = kind == 0 ? se > 0 : kind == 1 ? se >= 0
+                          : kind == 2 ? se < 0 : se <= 0;
+                if (hit) memset(tmp + i * lb, 0xFF, lb);
+            }
+            /* Q=0 高 64 位保持 */
+            memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+            e->pc = next; return 0;
+        }
+        /* kind<0：族外形式（CMEQ#0/U=1 0x2A 等）落到后续既有门 */
+    }
+
     /* --- AdvSIMD MAXP/MINP（3-same opcode 1010xx）（r49：busybox init 实测
      * umaxp v4.16b,v3.16b,v3.16b=0x6E23A464 capstone 对拍）。成对取相邻 lane
      * 最大/最小：result[2i]=result[2i+1]=max/min(n[2i],m[2i])；size=b23:22
@@ -1771,6 +1809,62 @@ static int step(emu64 *e) {
         for (int i = 0; i < 16; i++)
             tmp[i] = (uint8_t)(e->fregs[rn][i] & ~e->fregs[rm][i]);
         memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD TBL/TBX（表查找，r50：busybox init 实测
+     * tbl v0.16b,{v4.16b,v5.16b},v1.16b=0x4E012080 clang 汇编 8 条对拍）。
+     * 编码 0Q001110 00 Rm 0000 0op 0 len? 形式：门 & 0xBFE08C00==0x0E000000，
+     * len=b14:13（表寄存器数=len+1），op=b12（0=TBL/1=TBX），Rn=表基址寄存器，
+     * Rm=索引向量，Rd=目的。表 = 自 Vn 起连续 len+1 个寄存器的 16B 级联
+     * （寄存器号 mod 32 回绕）；逐 lane 按 Vm 字节索引取表字节：
+     * TBL 越界 lane 填 0，TBX 越界 lane 保留 Vd 原值；Q=0 只取/写低 8 字节 --- */
+    if ((insn & 0xBFE08C00u) == 0x0E000000u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int len = (insn >> 13) & 3;        /* 表寄存器数 = len+1 */
+        int tbx = (insn >> 12) & 1;
+        int nbytes = q ? 16 : 8;
+        uint8_t tab[64];
+        for (int r = 0; r <= len; r++)
+            memcpy(tab + r * 16, e->fregs[(rn + r) & 31], 16);
+        uint8_t tmp[16];
+        for (int i = 0; i < nbytes; i++) {
+            unsigned idx = e->fregs[rm][i];
+            tmp[i] = (idx < (unsigned)(16 * (len + 1)))
+                     ? tab[idx] : (tbx ? e->fregs[rd][i] : 0);
+        }
+        /* Q=0 高 64 位保持（只回写低 8 字节，同 CNT/MOVI 先例） */
+        memcpy(e->fregs[rd], tmp, nbytes);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD SSHL/USHL（向量按 lane 寄存器移位，r50：busybox init 实测
+     * sshl v0.16b,v0.16b,v2.16b=0x4E224400 clang 汇编 5 条对拍）。
+     * 编码 0QU001110 size 1 Rm 010001 Rn Rd：门 & 0x9F20FC00==0x0E204400，
+     * U=b29 选无/有符号，size=b23:22（语义恒按字节 lane）。移位量取 Vm lane
+     * 的 int8 有符号值：m≥0 左移（m≥8 全 0），m<0 右移（SSHL 算术/USHL 逻辑，
+     * −m≥8 时按符号全 0/全 F）。Q=0 高 64 位保持 --- */
+    if ((insn & 0x9F20FC00u) == 0x0E204400u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int u = (insn >> 29) & 1;
+        int nbytes = q ? 16 : 8;
+        uint8_t tmp[16];
+        for (int i = 0; i < nbytes; i++) {
+            int m = (int8_t)e->fregs[rm][i];
+            int r;
+            if (m >= 0)
+                /* 左移按无符号字节（有符号 n<<m 为 UB，截断语义等价） */
+                r = (m < 8) ? (int)(((uint32_t)e->fregs[rn][i] << m) & 0xFF) : 0;
+            else if (-m < 8)
+                r = (u ? e->fregs[rn][i] >> -m
+                       : (int8_t)e->fregs[rn][i] >> -m) & 0xFF;
+            else
+                r = (!u && (e->fregs[rn][i] & 0x80)) ? 0xFF : 0;
+            tmp[i] = (uint8_t)r;
+        }
+        memcpy(e->fregs[rd], tmp, nbytes);
         e->pc = next; return 0;
     }
 

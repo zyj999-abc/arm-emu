@@ -1631,6 +1631,268 @@ static void test_simd_bic(void) {
     emu64_free(e);
 }
 
+static void test_simd_tbl(void) {
+    printf("== test_simd_tbl\n");
+    /* r50：busybox init 停点 tbl v0.16b,{v4.16b,v5.16b},v1.16b=0x4E012080
+     *（clang 汇编 8 条对拍：len=b14:13 表寄存器数=len+1、op=b12 TBL/TBX、
+     * Rn=表基址、Rm=索引向量；表寄存器号 mod 32 回绕）。
+     * 期望值全部由 capstone 反解 + 字节语义脚本计算，非手写。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = 暂存基址 */
+    /* v4 = 字节 0x10..0x1F，v5 = 字节 0x20..0x2F → 表 {v4,v5} = 0x10..0x2F */
+    emit(&p, movz(1, 3, 0x1110, 0));
+    emit(&p, movk(1, 3, 0x1312, 1));
+    emit(&p, movk(1, 3, 0x1514, 2));
+    emit(&p, movk(1, 3, 0x1716, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0x1918, 0));
+    emit(&p, movk(1, 4, 0x1B1A, 1));
+    emit(&p, movk(1, 4, 0x1D1C, 2));
+    emit(&p, movk(1, 4, 0x1F1E, 3));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC00024u);                  /* ldur q4,[x1] */
+    emit(&p, movz(1, 3, 0x2120, 0));
+    emit(&p, movk(1, 3, 0x2322, 1));
+    emit(&p, movk(1, 3, 0x2524, 2));
+    emit(&p, movk(1, 3, 0x2726, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0x2928, 0));
+    emit(&p, movk(1, 4, 0x2B2A, 1));
+    emit(&p, movk(1, 4, 0x2D2C, 2));
+    emit(&p, movk(1, 4, 0x2F2E, 3));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC00025u);                  /* ldur q5,[x1] */
+    /* v1 = 索引向量：低 8 = {00,05,0F,10,1F,20,1A,05}（含 16/31/32 边界），
+     * 高 8 = 全 0xFF（越界） */
+    emit(&p, movz(1, 3, 0x0500, 0));
+    emit(&p, movk(1, 3, 0x100F, 1));
+    emit(&p, movk(1, 3, 0x201F, 2));
+    emit(&p, movk(1, 3, 0x051A, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0xFFFF, 0));
+    emit(&p, movk(1, 4, 0xFFFF, 1));
+    emit(&p, movk(1, 4, 0xFFFF, 2));
+    emit(&p, movk(1, 4, 0xFFFF, 3));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC00021u);                  /* ldur q1,[x1] */
+    /* 正向 1（busybox 停点原编码）：tbl v0.16b,{v4,v5},v1 —— 越界 lane 填 0 */
+    emit(&p, 0x4E012080u);
+    emit(&p, 0x3C810020u);                  /* stur q0,[x1,#16] */
+    /* 正向 2：tbx v2.16b,{v4,v5},v1 —— 越界 lane 保留 Vd 原值（先置 0xAA×16） */
+    emit(&p, movz(1, 3, 0xAAAA, 0));
+    emit(&p, movk(1, 3, 0xAAAA, 1));
+    emit(&p, movk(1, 3, 0xAAAA, 2));
+    emit(&p, movk(1, 3, 0xAAAA, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00022u);                  /* ldur q2,[x1] */
+    emit(&p, 0x4E013082u);                  /* tbx v2.16b,{v4.16b,v5.16b},v1.16b */
+    emit(&p, 0x3C820022u);                  /* stur q2,[x1,#32] */
+    /* 正向 3：tbl v3.8b,{v4.16b},v1.8b（单表寄存器，Q=0）—— idx≥16 填 0，
+     * 高 64 位保持脏预置 0xBB×16（先置 v3） */
+    emit(&p, movz(1, 3, 0xBBBB, 0));
+    emit(&p, movk(1, 3, 0xBBBB, 1));
+    emit(&p, movk(1, 3, 0xBBBB, 2));
+    emit(&p, movk(1, 3, 0xBBBB, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00023u);                  /* ldur q3,[x1] */
+    emit(&p, 0x0E010083u);                  /* tbl v3.8b,{v4.16b},v1.8b */
+    emit(&p, 0x3C830023u);                  /* stur q3,[x1,#48] */
+    /* 正向 4：表基址回绕 —— tbl v7.16b,{v31.16b,v0.16b},v1.16b：
+     * 表 = v31(0xC0..0xCF) 级联 v0(0xD0..0xD7|0xE0..0xE7)，idx16 → v0[0] */
+    emit(&p, movz(1, 3, 0xC1C0, 0));
+    emit(&p, movk(1, 3, 0xC3C2, 1));
+    emit(&p, movk(1, 3, 0xC5C4, 2));
+    emit(&p, movk(1, 3, 0xC7C6, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0xC9C8, 0));
+    emit(&p, movk(1, 4, 0xCBCA, 1));
+    emit(&p, movk(1, 4, 0xCDCC, 2));
+    emit(&p, movk(1, 4, 0xCFCE, 3));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC0003Fu);                  /* ldur q31,[x1] */
+    emit(&p, movz(1, 3, 0xD1D0, 0));
+    emit(&p, movk(1, 3, 0xD3D2, 1));
+    emit(&p, movk(1, 3, 0xD5D4, 2));
+    emit(&p, movk(1, 3, 0xD7D6, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0xE1E0, 0));
+    emit(&p, movk(1, 4, 0xE3E2, 1));
+    emit(&p, movk(1, 4, 0xE5E4, 2));
+    emit(&p, movk(1, 4, 0xE7E6, 3));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1]（覆盖测试 1 的目的寄存器） */
+    emit(&p, 0x4E0123E7u);                  /* tbl v7.16b,{v31.16b,v0.16b},v1.16b */
+    emit(&p, 0x3C840027u);                  /* stur q7,[x1,#64] */
+    /* 四组结果一次性载入独立寄存器（避免中途读 x6/x7 被后续组覆盖） */
+    emit(&p, ldr_x(6, 1, 0x10));
+    emit(&p, ldr_x(7, 1, 0x18));
+    emit(&p, ldr_x(8, 1, 0x20));
+    emit(&p, ldr_x(9, 1, 0x28));
+    emit(&p, ldr_x(10, 1, 0x30));
+    emit(&p, ldr_x(11, 1, 0x38));
+    emit(&p, ldr_x(12, 1, 0x40));
+    emit(&p, ldr_x(13, 1, 0x48));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 6) == 0x152A002F201F1510ull && emu64_reg(e, 7) == 0,
+          "tbl v0.16b,{v4,v5},v1：idx0/5/15/16/31/26 查表正确，idx32 与 0xFF 越界填 0");
+    CHECK(emu64_reg(e, 8) == 0x152AAA2F201F1510ull &&
+          emu64_reg(e, 9) == 0xAAAAAAAAAAAAAAAAull,
+          "tbx v2.16b：同表同索引，越界 lane 保留 Vd 原值 0xAA（反向）");
+    CHECK(emu64_reg(e, 10) == 0x15000000001F1510ull &&
+          emu64_reg(e, 11) == 0xBBBBBBBBBBBBBBBBull,
+          "tbl v3.8b,{v4},v1.8b：单表寄存器 idx≥16 填 0，Q=0 高 64 位保持 0xBB");
+    CHECK(emu64_reg(e, 12) == 0xC5E200E7D0CFC5C0ull && emu64_reg(e, 13) == 0,
+          "tbl v7.16b,{v31,v0},v1：Rn=31 表寄存器 mod 32 回绕到 v0");
+    emu64_free(e);
+}
+
+static void test_simd_ushl_sshl(void) {
+    printf("== test_simd_ushl_sshl\n");
+    /* r50：busybox init 停点 sshl v0.16b,v0.16b,v2.16b=0x4E224400（clang 汇编
+     * 5 条对拍）。编码 0QU001110 size 1 Rm 010001 Rn Rd：移位量 = Vm lane int8
+     * 有符号值；SSHL 左移（≥8 全 0）/算术右移（−m≥8 符号填充），
+     * USHL 同左移/逻辑右移（越界全 0）。期望值由字节语义脚本计算。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = 暂存基址 */
+    /* v0 = 低/高同模式 {80,7F,01,FF,40,02,80,01} */
+    emit(&p, movz(1, 3, 0x7F80, 0));
+    emit(&p, movk(1, 3, 0xFF01, 1));
+    emit(&p, movk(1, 3, 0x0240, 2));
+    emit(&p, movk(1, 3, 0x0180, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
+    /* v1 = 低 8 移位量 {02,02,08,FF,80,00,81,01}（含 +2/+8/0/−1/−127/−128），
+     * 高 8 全 0（Q=1 时高 lane 原样保持的对照） */
+    emit(&p, movz(1, 3, 0x0202, 0));
+    emit(&p, movk(1, 3, 0xFF08, 1));
+    emit(&p, movk(1, 3, 0x0080, 2));
+    emit(&p, movk(1, 3, 0x0181, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, movz(1, 4, 0, 0));
+    emit(&p, str_x(4, 1, 8));
+    emit(&p, 0x3CC00021u);                  /* ldur q1,[x1] */
+    /* 正向 1：sshl v3.16b,v0.16b,v1.16b */
+    emit(&p, 0x4E214403u);
+    emit(&p, 0x3C810023u);                  /* stur q3,[x1,#16] */
+    /* 正向 2：ushl v4.16b,v0.16b,v1.16b —— 负移位量走逻辑右移（0xFF>>1=0x7F） */
+    emit(&p, 0x6E214404u);
+    emit(&p, 0x3C820024u);                  /* stur q4,[x1,#32] */
+    /* 正向 3：Q=0 —— v5 预置 0xBB×16，sshl v5.8b 只动低 8 字节 */
+    emit(&p, movz(1, 3, 0xBBBB, 0));
+    emit(&p, movk(1, 3, 0xBBBB, 1));
+    emit(&p, movk(1, 3, 0xBBBB, 2));
+    emit(&p, movk(1, 3, 0xBBBB, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00025u);                  /* ldur q5,[x1] */
+    emit(&p, 0x0E214405u);                  /* sshl v5.8b,v0.8b,v1.8b */
+    emit(&p, 0x3C830025u);                  /* stur q5,[x1,#48] */
+    emit(&p, ldr_x(6, 1, 0x10));
+    emit(&p, ldr_x(7, 1, 0x18));
+    emit(&p, ldr_x(8, 1, 0x20));
+    emit(&p, ldr_x(9, 1, 0x28));
+    emit(&p, ldr_x(10, 1, 0x30));
+    emit(&p, ldr_x(11, 1, 0x38));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 6) == 0x02FF0200FF00FC00ull &&
+          emu64_reg(e, 7) == 0x01800240FF017F80ull,
+          "sshl v3.16b：左移截断 0x80<<2=0x00/0x7F<<2=0xFC、m=8 全 0、"
+          "算术右移 -1>>1=0xFF、−m≥8 符号填充 0xFF/0x00，m=0 高半保持");
+    CHECK(emu64_reg(e, 8) == 0x020002007F00FC00ull &&
+          emu64_reg(e, 9) == 0x01800240FF017F80ull,
+          "ushl v4.16b：同左移结果，逻辑右移 0xFF>>1=0x7F、0x80>>127=0x00");
+    CHECK(emu64_reg(e, 10) == 0x02FF0200FF00FC00ull &&
+          emu64_reg(e, 11) == 0xBBBBBBBBBBBBBBBBull,
+          "sshl v5.8b（Q=0）：低 8 字节同 .16b 结果，高 64 位保持 0xBB");
+    emu64_free(e);
+}
+
+static void test_simd_cmzero(void) {
+    printf("== test_simd_cmzero\n");
+    /* r50：busybox init 停点 cmlt v0.16b,v0.16b,#0=0x4E20A800（clang 汇编 7 条
+     * 对拍）。族 op6=bits15:10：100000 CMGT/CMGE（U 区分）、101010 U=0 CMLT、
+     * 100110 U=1 CMLE（U=0 同编码为 CMEQ#0 由 r45 门处理）。期望值由语义脚本
+     * 计算；U=0 op6=100110（CMEQ#0 编码）必须放行到 r45 门（反向由既有
+     * test 覆盖）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = 暂存基址 */
+    /* v7 预置 0xDD×16（Q=0 保持对照） */
+    emit(&p, movz(1, 3, 0xDDDD, 0));
+    emit(&p, movk(1, 3, 0xDDDD, 1));
+    emit(&p, movk(1, 3, 0xDDDD, 2));
+    emit(&p, movk(1, 3, 0xDDDD, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00027u);                  /* ldur q7,[x1] */
+    /* v6 半字 {0001,FFFF,0000,8000}（含 +1/−1/0/−32768） */
+    emit(&p, movz(1, 3, 0x0001, 0));
+    emit(&p, movk(1, 3, 0xFFFF, 1));
+    emit(&p, movk(1, 3, 0x0000, 2));
+    emit(&p, movk(1, 3, 0x8000, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00026u);                  /* ldur q6,[x1] */
+    /* size=01：cmlt v7.4h,v6.4h,#0（Q=0 高半保持 0xDD） */
+    emit(&p, 0x0E60A8C7u);
+    emit(&p, 0x3C850027u);                  /* stur q7,[x1,#80] */
+    /* v0 = 字节 {01,FF,00,02,80,7F,00,01}（int8: 1,−1,0,2,−128,127,0,1），低/高同 */
+    emit(&p, movz(1, 3, 0xFF01, 0));
+    emit(&p, movk(1, 3, 0x0200, 1));
+    emit(&p, movk(1, 3, 0x7F80, 2));
+    emit(&p, movk(1, 3, 0x0180, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
+    emit(&p, 0x4E20A803u);                  /* cmlt v3.16b,v0.16b,#0 */
+    emit(&p, 0x3C810023u);                  /* stur q3,[x1,#16] */
+    emit(&p, 0x4E208804u);                  /* cmgt v4.16b,v0.16b,#0 */
+    emit(&p, 0x3C820024u);                  /* stur q4,[x1,#32] */
+    emit(&p, 0x6E208805u);                  /* cmge v5.16b,v0.16b,#0 */
+    emit(&p, 0x3C830025u);                  /* stur q5,[x1,#48] */
+    emit(&p, 0x6E209806u);                  /* cmle v6.16b,v0.16b,#0 */
+    emit(&p, 0x3C840026u);                  /* stur q6,[x1,#64] */
+    emit(&p, ldr_x(6, 1, 0x10));
+    emit(&p, ldr_x(7, 1, 0x18));
+    emit(&p, ldr_x(8, 1, 0x20));
+    emit(&p, ldr_x(9, 1, 0x28));
+    emit(&p, ldr_x(10, 1, 0x30));
+    emit(&p, ldr_x(11, 1, 0x38));
+    emit(&p, ldr_x(12, 1, 0x40));
+    emit(&p, ldr_x(13, 1, 0x48));
+    emit(&p, ldr_x(14, 1, 0x50));
+    emit(&p, ldr_x(15, 1, 0x58));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    fprintf(stderr, "[dbg] x6=%016llx x8=%016llx x10=%016llx x12=%016llx x14=%016llx\n",
+            (unsigned long long)emu64_reg(e, 6), (unsigned long long)emu64_reg(e, 8),
+            (unsigned long long)emu64_reg(e, 10), (unsigned long long)emu64_reg(e, 12),
+            (unsigned long long)emu64_reg(e, 14));
+    CHECK(emu64_reg(e, 6) == 0x000000FF0000FF00ull &&
+          emu64_reg(e, 7) == 0x000000FF0000FF00ull,
+          "cmlt v3.16b,#0：仅负 lane（−1/−128）全 1，正/零全 0，高半同");
+    CHECK(emu64_reg(e, 8) == 0xFF00FF00FF0000FFull &&
+          emu64_reg(e, 9) == 0xFF00FF00FF0000FFull,
+          "cmgt v4.16b,#0：仅正 lane（1/2/127/1）全 1");
+    CHECK(emu64_reg(e, 10) == 0xFFFFFF00FFFF00FFull &&
+          emu64_reg(e, 11) == 0xFFFFFF00FFFF00FFull,
+          "cmge v5.16b,#0：非负 lane（含 0）全 1，负全 0");
+    CHECK(emu64_reg(e, 12) == 0x00FF00FF00FFFF00ull &&
+          emu64_reg(e, 13) == 0x00FF00FF00FFFF00ull,
+          "cmle v6.16b,#0：非正 lane（含 0/−1/−128）全 1，正全 0");
+    CHECK(emu64_reg(e, 14) == 0xFFFF0000FFFF0000ull &&
+          emu64_reg(e, 15) == 0xDDDDDDDDDDDDDDDDull,
+          "cmlt v7.4h,#0（size=01）：半字 −1/−32768 lane 全 1，Q=0 高半保持 0xDD");
+    emu64_free(e);
+}
+
 static void test_simd_ldp_stp(void) {
     printf("== test_simd_ldp_stp\n");
     emu64 *e = mk();
@@ -2998,6 +3260,9 @@ int main(void) {
     test_simd_movi();
     test_simd_ldp_stp();
     test_simd_bic();
+    test_simd_tbl();
+    test_simd_ushl_sshl();
+    test_simd_cmzero();
     test_simd_ushr();
     test_simd_ldst_post();
     printf("----\nfailures = %d\n", failures);
