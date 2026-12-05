@@ -74,10 +74,17 @@ static long long cap_n = 0, cap_n401098 = 0, n_svc = 0;
 #define CAP_MAX 800
 static uint64_t cap_pc[CAP_MAX];
 
+static int tr_mode;
+static long long t_cnt;
 static void step_hook(void *user) {
     emu64 *e = (emu64 *)user;
     armemu_machine_tick(M);
     budget++;
+    /* EL0 轨迹：脚本读取停止后 300 条 */
+    if (tr_mode && t_cnt < 300 && (e->el & 3) == 0) {
+        printf("[T %lld] %llx\n", t_cnt, (unsigned long long)e->pc);
+        t_cnt++;
+    }
     /* read(fd=10) 返回值取证：SVC 入口记下，ERET 回用户（el 1→0）时打印返回值
      * 与缓冲区即时内容 */
     {
@@ -145,6 +152,34 @@ static void step_hook(void *user) {
     }
 }
 
+static void (*old_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
+                        uint64_t val, int is_write, int walked);
+static void *old_user;
+static long long w_cnt, r_cnt, t_cnt;
+
+static void wr_hook(void *user, uint64_t va, uint64_t pa, int bytes,
+                    uint64_t val, int is_write, int walked) {
+    if (old_hook) old_hook(old_user, va, pa, bytes, val, is_write, walked);
+    /* CTL 缓冲区本体写入监视：PA [0x41ca4988,0x41ca4b50)，全量 0-200 */
+    if (is_write && pa >= 0x41ca4988ull && pa < 0x41ca4b50ull &&
+        w_cnt < 200) {
+        printf("[WR %lld] pc=%llx va=%llx pa=%llx bytes=%d val=%llx\n",
+               w_cnt, (unsigned long long)((emu64 *)user)->pc, (unsigned long long)va,
+               (unsigned long long)pa, bytes, (unsigned long long)val);
+    }
+    if (is_write && pa >= 0x41ca4988ull && pa < 0x41ca4b50ull && w_cnt < 200)
+        w_cnt++;
+    /* 脚本数据页读取监视：仅 EL0 读取（pc<0x1000000），看 ash 是否消费脚本 */
+    if (!is_write && pa >= 0x41ca2150ull && pa < 0x41ca22b8ull &&
+        ((emu64 *)user)->pc < 0x1000000ull) {
+        if (r_cnt < 200)
+            printf("[RD %lld] pc=%llx va=%llx pa=%llx bytes=%d\n",
+                   r_cnt, (unsigned long long)((emu64 *)user)->pc,
+                   (unsigned long long)va, (unsigned long long)pa, bytes);
+        r_cnt++;
+        if (r_cnt == 40) tr_mode = 1;
+    }
+}
 static void out_cb(const char *s, void *user) { (void)user; fputs(s, stdout); }
 
 int main(int argc, char **argv) {
@@ -161,6 +196,8 @@ int main(int argc, char **argv) {
     emu64 *e = emu64_new(0x44000000);
     emu64_on_output(e, out_cb, NULL);
     M = armemu_machine_default(e);
+    old_hook = e->mem_hook; old_user = e->mem_hook_user;
+    e->mem_hook = wr_hook; e->mem_hook_user = e;
     emu64_set_step_hook(e, step_hook, e);
     uint64_t entry;
     if (armemu_boot_setup_initrd(e, img, sz, dtb, dsz, ird, isz, &entry) != 0) {
