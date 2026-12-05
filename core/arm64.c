@@ -93,6 +93,12 @@ emu64 *emu64_new(size_t mem_size) {
     REG("revidr_el1",      0xD53800C0u, 0, &e->revidr_el1);
     e->revidr_el1 = 0ull;
     REG("id_aa64pfr0_el1", 0xD5380400u, 0, &e->id_pfr0);
+    /* r50 ⑩：暴露 FEAT_RNG（PFR0.RNG bits24-27=1）供内核/glibc 走 RNDR
+     * 熵源——模拟器无其他熵源时 crng 不初始化，glibc getrandom 持续
+     * -EAGAIN → abort() → brk（init 验收后首个 echo 即死） */
+    e->id_pfr0 = 1ull << 24;
+    /* r50 ⑩：RNDR/RNDRRS（S3_3_C2_C4_0/1）每次读取返回新随机值 */
+    e->rndr_state = 0x9E3779B97F4A7C15ull;
     /* cpuinfo.c:425 读链（r16）：ID_AA64PFR1/ID_AA64ISAR1，0 = 无扩展特性 */
     REG("id_aa64pfr1_el1", 0xD5380520u, 0, &e->id_pfr1);
     REG("id_aa64isar1_el1",0xD5380620u, 0, &e->id_isar1);
@@ -758,6 +764,17 @@ static int step(emu64 *e) {
         int is_mrs = (insn >> 21) & 1;
         int rt = insn & 31;
         uint32_t pat = insn & 0xFFFFFFE0u;
+        /* r50 ⑩：RNDR（S3_3_C2_C4_0=0xD5332800）/RNDRRS（…20）——每次读取
+         * 返回新随机值（xorshift64），配合 id_pfr0 FEAT_RNG 位 + bootargs
+         * random.trust_cpu=on 供内核 crng 初始化（模拟器无其他熵源，
+         * getrandom 持续 -EAGAIN → glibc abort() → brk 实测链） */
+        if (is_mrs && (pat == 0xD5332800u || pat == 0xD5332820u)) {
+            uint64_t v = e->rndr_state;
+            v ^= v << 13; v ^= v >> 7; v ^= v << 17;
+            e->rndr_state = v;
+            rd_w(e, rt, v);
+            e->pc = next; return 0;
+        }
         int found = -1;
         for (int i = 0; i < e->nsysregs; i++)
             if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||

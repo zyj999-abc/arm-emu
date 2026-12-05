@@ -75,6 +75,7 @@ struct emu64 {
 
     /* 只读标识/定时器寄存器（合理默认值，供内核早期探测） */
     uint64_t midr, mpidr, id_pfr0, id_isar0, id_mmfr0, ctr_el0;
+    uint64_t rndr_state;         /* r50 ⑩：RNDR xorshift 状态 */
     uint64_t id_pfr1, id_isar1, id_isar2;
     /* ID 空间兜底：CRn=0/op1=0 的 (CRm,op2) 组合统一只读注册，值 0 = 无特性 */
     uint64_t id_space[64];

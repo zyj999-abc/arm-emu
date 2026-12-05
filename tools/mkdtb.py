@@ -78,6 +78,9 @@ def build(mem_size: int, bootargs: str, mem_base: int = 0x40000000) -> bytes:
     # /chosen
     st += node_open(b"chosen\0")
     st += prop("bootargs", bootargs.encode() + b"\0")
+    # r50 ⑩：/chosen rng-seed——bootloader 熵种子，内核 6.1 配合
+    # random.trust_cpu=on 立即初始化 crng（模拟器无其他熵源）
+    st += prop("rng-seed", bytes((0xA5, 0x3C, 0x7E, 0x11, 0x9D, 0x42, 0x68, 0xB7)))
     st += prop("stdout-path", b"uart0\0")
     # initrd 占位（r26）：boot.c armemu_boot_setup_initrd 运行期原地回填实际地址。
     # 无 initrd 时保持 0/0，内核按无 initrd 处理（沿用旧 DTB 语义）
@@ -166,7 +169,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", default="build/board.dtb")
     ap.add_argument("--mem-mb", type=int, default=64)
-    ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000")
+    ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000 random.trust_cpu=on random.trust_bootloader=on")
     a = ap.parse_args()
     blob = build(a.mem_mb * 1024 * 1024, a.bootargs)
     with open(a.o, "wb") as f:
