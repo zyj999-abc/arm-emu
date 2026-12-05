@@ -2322,6 +2322,32 @@ static void test_simd_fmov_cnt(void) {
           "shrn v2.8b,v1.8h,#4：lane (0xA5A5>>4)&0xFF=0x5A（v1 低 32 位为模式）");
     emu64_free(e);
 
+    /* 正向 6b：shrn 就地形式（rn==rd）——busybox strcspn 位图打包实测
+     * shrn v0.8b,v0.8h,#4（0x0F0C8400，源目标同 v0）。r50 缺口：实现先
+     * memset 目标再逐 lane 读源 → 源被提前清零 → 打包全零 → ash 解析器
+     * 逐 NUL 步进 4MB SIGSEGV（kill-init 根因）。修复后就地打包须保真：
+     * cmlt 成员位模式 00 00 00 00 FF FF FF FF FF FF FF FF FF FF FF FF
+     * → (0xFFFF>>4)&0xFF=0xFF → 低 8 字节 = 00 00 00 00 FF FF FF FF */
+    e = mk();
+    prog p6b = {0};
+    {   /* C 侧预置 cmlt 输出位模式 @0x8100（勿用运行时 store 覆盖） */
+        unsigned char pat[16] = { 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+                                  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        emu64_load(e, pat, 16, 0x8100);
+    }
+    emit(&p6b, movz(1, 2, 0x8100, 0));      /* x2 = 模式缓冲 */
+    emit(&p6b, 0x3CC00040u);                /* ldur q0,[x2]（v0 = cmlt 输出模式） */
+    emit(&p6b, 0x0F0C8400u);                /* shrn v0.8b, v0.8h, #4（就地 rn==rd） */
+    emit(&p6b, 0x3C800040u);                /* stur q0,[x2]（回存） */
+    emit(&p6b, ldr_x(6, 2, 0));
+    emit(&p6b, ldr_x(7, 2, 8));
+    emit_exit(&p6b);
+    run_prog(e, &p6b, 1);
+    CHECK(emu64_reg(e, 6) == 0xFFFFFFFFFFFF0000ull && emu64_reg(e, 7) == 0,
+          "shrn 就地 rn==rd：cmlt 位模式 00 00 00 00 FF×12 → 00 00 00 00 FF FF FF FF"
+          "（r50 strcspn kill-init 根因回归保护）");
+    emu64_free(e);
+
     /* 正向 7：CMEQ 寄存器版 + BIT —— busybox strlen 路径（capstone 对拍）。
      * v1=v2=0x41 模式 → cmeq v3,v1,v2 全 1；bit v2,v3,v4（v4=0xF0 模式）
      * → 每字节 = (0x41&0xF0)|(0xF0&~0xF0)?? 用 v4=0xFF：v2 = v3 = 0xFF×16 */

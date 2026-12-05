@@ -1627,13 +1627,17 @@ static int step(emu64 *e) {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
         uint64_t mask = (1ull << (8 * esz)) - 1;
-        memset(e->fregs[rd], 0, 16);
+        /* r50：rn==rd 就地形式须先算入临时区再回写——此前 memset 先清目标
+         * 寄存器，源（cmlt 成员位）被提前摧毁 → busybox strcspn 位图打包
+         * 全零 → ash 解析器逐 NUL 步进 4MB SIGSEGV（kill-init 根因） */
+        uint8_t sres[16] = { 0 };
         for (int i = 0; i < 8; i++) {             /* q=0：源 .8h/.4s/.2d = 8 lane */
             uint64_t v = 0;
             memcpy(&v, e->fregs[rn] + i * 2 * esz, 2 * esz);
             uint64_t res = (v >> shift) & mask;
-            memcpy(e->fregs[rd] + i * esz, &res, esz);
+            memcpy(sres + i * esz, &res, esz);
         }
+        memcpy(e->fregs[rd], sres, 16);
         e->pc = next; return 0;
     }
 

@@ -85,6 +85,17 @@ static void step_hook(void *user) {
         printf("[T %lld] %llx\n", t_cnt, (unsigned long long)e->pc);
         t_cnt++;
     }
+    /* EL0 数据中止捕获（r50 ⑤）：内核 el0_da 向量入口 dump far/esr */
+    {
+        static int da_cnt = 0;
+        if ((e->el & 3) == 1 && e->pc == (e->vbar_el1 + 0x400) &&
+            ((e->esr_el1 >> 26) & 0x3F) == 0x24 && da_cnt < 8) {
+            printf("[EL0-DA %d] far=%llx esr=%llx\n", da_cnt,
+                   (unsigned long long)e->far_el1,
+                   (unsigned long long)e->esr_el1);
+            da_cnt++;
+        }
+    }
     /* read(fd=10) 返回值取证：SVC 入口记下，ERET 回用户（el 1→0）时打印返回值
      * 与缓冲区即时内容 */
     {
@@ -155,11 +166,41 @@ static void step_hook(void *user) {
 static void (*old_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
                         uint64_t val, int is_write, int walked);
 static void *old_user;
-static long long w_cnt, r_cnt, t_cnt;
+static long long w_cnt, r_cnt, t_cnt, e_cnt, b_cnt;
 
 static void wr_hook(void *user, uint64_t va, uint64_t pa, int bytes,
                     uint64_t val, int is_write, int walked) {
+    emu64 *user_e = (emu64 *)user;
     if (old_hook) old_hook(old_user, va, pa, bytes, val, is_write, walked);
+    /* strcspn 位图取证：0x40107c（ld1 前栈位图）与 0x401098（ld1 后 v4/v5） */
+    if ((user_e->el & 3) == 0 &&
+        (user_e->pc == 0x40107cull || user_e->pc == 0x401098ull ||
+         user_e->pc == 0x401080ull) && b_cnt < 30) {
+        uint64_t sp_real = user_e->sp[user_e->el & 3];
+        printf("[BMP pc=%llx sp=%llx sp32(PA-translated)]:",
+               (unsigned long long)user_e->pc, (unsigned long long)sp_real);
+        uint64_t wdesc[4];
+        if (armemu_dbg_walk_dump(user_e, sp_real, wdesc) == 0) {
+            uint64_t spa = (wdesc[3] & 0xFFFFFFFFF000ull) | (sp_real & 0xFFF);
+            for (int i = 0; i < 32; i++)
+                printf(" %02x", user_e->mem[spa + i]);
+        } else {
+            printf(" (walk fail)");
+        }
+        printf("\n[V4V5] v4:");
+        for (int i = 0; i < 16; i++) printf(" %02x", user_e->fregs[4][i]);
+        printf(" v5:");
+        for (int i = 0; i < 16; i++) printf(" %02x", user_e->fregs[5][i]);
+        printf("\n");
+        b_cnt++;
+    }
+    /* 编码器输出序列监视：pc=0x518834 的全部写（重建编码流） */
+    if (is_write && ((emu64 *)user)->pc == 0x518834ull && e_cnt < 80) {
+        printf("[ENC %lld] x19=%llx w26=%llx\n",
+               e_cnt, (unsigned long long)((emu64 *)user)->x[19],
+               (unsigned long long)((emu64 *)user)->x[26]);
+        e_cnt++;
+    }
     /* CTL 缓冲区本体写入监视：PA [0x41ca4988,0x41ca4b50)，全量 0-200 */
     if (is_write && pa >= 0x41ca4988ull && pa < 0x41ca4b50ull &&
         w_cnt < 200) {
