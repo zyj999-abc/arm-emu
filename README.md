@@ -1,6 +1,6 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
-> 远程仓库：https://github.com/zyj999-abc/arm-emu （公开，阶段归档见 [docs/MILESTONES.md](docs/MILESTONES.md)）
+> 当前状态：**L4 验收达成（r50）**——串口实证 `L4-REAL-USERLAND: busybox init started on arm-emu (pid 1)`（build/diag-r50-final3.log）；r50 闭环 SHRN rn==rd 就地清零（dbba4c7）与 SIMD regoff 负偏移 32 位截断（7520f1c）双缺口，init 以真实 Debian arm64 busybox 用户态启动（见 docs/HANDOFF.md 第 4 节 r50）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 > 当前状态：**L4 推进（r50）**——r50 再闭环 3 组 AdvSIMD：TBL/TBX 表查找（len=b14:13、寄存器号 mod 32 回绕、越界填 0/保留）、SSHL/USHL 寄存器移位（int8 移位量、算术/逻辑右移）、CMGT/CMGE/CMLT/CMLE #0 零比较族；init 越过 0x4010a4/0x4010a8/0x4010ac 停点推进至 0x401098 读循环，far 逐页按需分页至 0x1a400000（4MB 边界）处内核拒绝映射 → SIGSEGV kill-init（见 docs/HANDOFF.md 第 4 节 r50）。L3 收官（M5，r32）串口实证 `L3-USERLAND: /init is running on arm-emu!`（build/boot-r32.log）。
 
 目标：在 Linux 上从 0 实现一台「真机级」ARM 设备——可引导真实内核、跑真实用户态、

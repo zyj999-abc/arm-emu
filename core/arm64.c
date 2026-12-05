@@ -1367,8 +1367,11 @@ static int step(emu64 *e) {
             /* r48 修复：S 位 = lsl #S，S == log2(访问宽度) == size
              * （str s0,[x0,x3,lsl #2] 应移 2；旧码 8ull<<size 得 32，
              * far=x0+(x3<<32)=0x11a2ca610 → init SIGSEGV，diag_r48 实测） */
-            uint32_t amt = sh ? size : 0, off;
-            uint64_t rv = rd_r(e, rm);
+            /* r50 修复：off 须为 64 位——此前 uint32_t 截断负偏移（UXTX
+             * 语义）致 32 位和不回绕（far=x3+x5=0x11a2c9a81 → init
+             * 14.8s SIGSEGV，diag-r50-da5 实测） */
+            uint32_t amt = sh ? size : 0;
+            uint64_t rv = rd_r(e, rm), off;
             if (opt == 3) off = rv << amt;
             else if (opt == 2) off = (rv & 0xFFFFFFFFu) << amt;
             else if (opt == 6) off = ((uint64_t)(int64_t)(int32_t)(rv & 0xFFFFFFFFu)) << amt;

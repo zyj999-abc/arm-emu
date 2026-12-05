@@ -2091,6 +2091,35 @@ static void test_simd_ldst_regoff(void) {
     CHECK(emu64_reg(e, 8) == 0x5A5A5A5A5A5A5A5Aull, "第二次 store 结果一致");
     emu64_free(e);
 
+    /* r50：SIMD regoff 负偏移 64 位回绕——busybox strcspn memcpy 尾部
+     * ldr q0,[x3,x5]（x5=-0x1050）实测 far=0x11a2c9a81（32 位和不回绕
+     * bit32 污染）→ init 14.8s SIGSEGV。修复后 off 须按 64 位加：
+     * x1=0x8200、x3=-0x100 → 有效地址 0x8100（旧的 uint32_t off 则
+     * 0x8200+0xffffff00=0x1_00008100 越界）。 */
+    e = mk();
+    prog p2r = {0};
+    {   unsigned char pat[16];
+        memset(pat, 0x5A, 16);
+        emu64_load(e, pat, 16, 0x8100);     /* 目标页预置 0x5A 模式 */
+    }
+    emit(&p2r, movz(1, 1, 0x8200, 0));      /* x1 = 0x8200（基址） */
+    emit(&p2r, movz(1, 3, 0xff00, 0));
+    emit(&p2r, movk(1, 3, 0xffff, 1));
+    emit(&p2r, movk(1, 3, 0xffff, 2));
+    emit(&p2r, movk(1, 3, 0xffff, 3));      /* x3 = 0xffffffffffffff00（=-0x100） */
+    emit(&p2r, 0x3CE36820u);                /* ldr q0,[x1,x3]（regoff opt=011，busybox 0x400c00 实测改编） */
+    emit(&p2r, movz(1, 2, 0x8300, 0));
+    emit(&p2r, 0x3C800040u);                /* stur q0,[x2]（转存） */
+    emit(&p2r, ldr_x(6, 2, 0));
+    emit(&p2r, ldr_x(7, 2, 8));
+    emit_exit(&p2r);
+    run_prog(e, &p2r, 1);
+    CHECK(emu64_reg(e, 6) == 0x5A5A5A5A5A5A5A5Aull &&
+          emu64_reg(e, 7) == 0x5A5A5A5A5A5A5A5Aull,
+          "ldr q0,[x1,x3] 负偏移 64 位回绕：0x8200+(-0x100)=0x8100"
+          "（r50 strcspn bit32 污染回归保护）");
+    emu64_free(e);
+
     /* 反向 2：非法 option 须拒绝（opt=1 保留编码） */
     e = mk();
     prog q = {0};
