@@ -89,10 +89,14 @@ static void step_hook(void *user) {
     {
         static int da_cnt = 0;
         if ((e->el & 3) == 1 && e->pc == (e->vbar_el1 + 0x400) &&
-            ((e->esr_el1 >> 26) & 0x3F) == 0x24 && da_cnt < 8) {
-            printf("[EL0-DA %d] far=%llx esr=%llx\n", da_cnt,
+            ((e->esr_el1 >> 26) & 0x3F) == 0x24 && da_cnt < 64) {
+            printf("[EL0-DA %d] far=%llx esr=%llx elr=%llx x3=%llx x4=%llx x5=%llx\n",
+                   da_cnt,
                    (unsigned long long)e->far_el1,
-                   (unsigned long long)e->esr_el1);
+                   (unsigned long long)e->esr_el1,
+                   (unsigned long long)e->elr_el[1],
+                   (unsigned long long)e->x[3], (unsigned long long)e->x[4],
+                   (unsigned long long)e->x[5]);
             da_cnt++;
         }
     }
