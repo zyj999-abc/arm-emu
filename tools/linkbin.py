@@ -4,9 +4,14 @@
 为什么存在：本机无 aarch64 链接器（无 ld.lld / cross-binutils）。
 clang 集成汇编器可产出 ELF64 目标文件，节内分支已被就地解析，
 剩余重定位仅 MOVW_UABS_G0_NC / MOVW_UABS_G1_NC（绝对地址分两段 movz/movk）。
-本工具完成：节布局 + 重定位 + 输出裸二进制（加载基址 = Image text_offset）。
+本工具完成：节布局 + 重定位 + 输出裸二进制。
 
-用法: linkbin.py in.o out.bin [--base 0x80000]
+链接基址契约：boot.c 把 Image 装载在 ARMEMU_PHYS_BASE + Image 头 text_offset，
+因此绝对符号（MOVW_UABS_G*）必须按同一地址链接。默认从 .text.boot 起始的
+Image 头读取 text_offset（偏移 0x08），基址 = --phys-base + text_offset；
+也可用 --base 显式覆盖。
+
+用法: linkbin.py in.o out.bin [--phys-base 0x40000000] [--base 0x40080000]
 """
 import argparse
 import struct
@@ -59,7 +64,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("obj")
     ap.add_argument("out")
-    ap.add_argument("--base", type=lambda x: int(x, 0), default=0x80000)
+    ap.add_argument("--base", type=lambda x: int(x, 0), default=None,
+                    help="显式绝对链接基址；缺省 = --phys-base + Image 头 text_offset")
+    ap.add_argument("--phys-base", type=lambda x: int(x, 0), default=0x40000000,
+                    help="DRAM 物理基址，须与 core/arm64.h ARMEMU_PHYS_BASE 一致")
     a = ap.parse_args()
 
     data = open(a.obj, "rb").read()
@@ -68,6 +76,14 @@ def main():
     text = by_name.get(".text.boot") or by_name[".text"]
     rodata = by_name.get(".rodata")
     img = bytearray(data[text["offset"]:text["offset"] + text["size"]])
+
+    # 链接基址 = DRAM 物理基址 + Image 头 text_offset（缺省自动推导，
+    # 保证与 boot.c 的装载地址一致；曾经固定 0x80000 导致 ERET 落零页）
+    if a.base is None:
+        if len(img) < 16:
+            raise SystemExit("linkbin: image too small for Image header text_offset")
+        text_off = int.from_bytes(img[8:16], "little")
+        a.base = a.phys_base + text_off
 
     # .rodata 放在 .text 之后 8 字节对齐处
     ro_off = (len(img) + 7) & ~7

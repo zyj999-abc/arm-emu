@@ -9,7 +9,10 @@ L4.2：真实多进程用户态（Debian arm64 busybox-static）。
   /proc /tmp     目录
 
 用法: mkrootfs.py --busybox build/l4/rootfs/usr/bin/busybox \
-                   --init tools/init-l4.sh -o build/rootfs.cpio.gz
+                   --init tools/init-l4.sh [-o build/rootfs.cpio.gz] \
+                   [--extra /path=in/file] ...
+  --extra 可重复：向 rootfs 增加文件（如 L4A-02 的 /undef_test）；
+  名称须为绝对路径，父目录必须已在包内存在。
 """
 import argparse
 import gzip
@@ -51,6 +54,9 @@ def main():
     ap.add_argument("--busybox", required=True)
     ap.add_argument("--init", required=True)
     ap.add_argument("-o", default="build/rootfs.cpio.gz")
+    ap.add_argument("--extra", action="append", default=[],
+                    metavar="/path=in/file",
+                    help="向 rootfs 增加文件（可重复）")
     a = ap.parse_args()
 
     with open(a.busybox, "rb") as f:
@@ -73,6 +79,15 @@ def main():
     out += newc(b"proc", 0o40755, b"", nlink=2)
     out += newc(b"tmp", 0o40755, b"", nlink=2)
     out += newc(b"init", 0o100755, initscript)
+    for spec in a.extra:
+        if "=" not in spec:
+            ap.error("--extra 需为 /path=in/file 形式: %s" % spec)
+        name, path = spec.split("=", 1)
+        if not name.startswith("/") or name.endswith("/"):
+            ap.error("--extra 名称须为非空绝对路径: %s" % name)
+        with open(path, "rb") as f:
+            blob = f.read()
+        out += newc(name[1:].encode(), 0o100755, blob)
     out += newc(b"TRAILER!!!", 0, b"")
     out = pad512(out)
 

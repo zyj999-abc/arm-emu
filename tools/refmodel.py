@@ -327,6 +327,10 @@ class RefModel:
     def __init__(self, memsize=1 << 20, with_machine=True):
         self.mem = bytearray(memsize)
         self.x = [0] * 32
+        # AdvSIMD/FP：32 × 128 位向量寄存器 + FPCR/FPSR
+        self.fregs = [bytearray(16) for _ in range(32)]
+        self.fpcr = 0
+        self.fpsr = 0
         self.pc = 0
         self.sp = memsize
         self.nzcv = 0
@@ -456,6 +460,11 @@ class RefModel:
             self.pc = nxt
             return
         if (w & 0xFFFFF000) in (0xD5033000, 0xD5032000):  # 屏障/hint：nop 语义
+            self.pc = nxt
+            return
+        # AdvSIMD/FP 族：独立参考执行器（tools/simd_ref.py，延迟导入避免环）
+        import simd_ref
+        if simd_ref.exec_insn(self, w):
             self.pc = nxt
             return
         if (w & 0xFFE0001F) == 0xD4000001:  # SVC semihosting
@@ -983,6 +992,7 @@ class RefModel:
         return {
             "pc": self.pc,
             "regs": self.x[:],
+            "fregs": [bytes(b) for b in self.fregs],
             "nzcv": self.nzcv,
             "out": list(self.out),
             "mem_sha": hashlib.sha256(bytes(self.mem)).hexdigest(),

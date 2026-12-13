@@ -4,10 +4,20 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "arm64.h"
 
 #define ARMEMU_MAX_MMIO 8
+
+/* 诊断开关：ARMEMU_DIAG 非空时恢复全部取证/限容探针的 stderr 输出。
+ * 默认静默，避免污染正常 boot 的串口/日志；环境变量只读取一次并缓存。
+ * 用法：ARMEMU_DIAG=1 ./build/armemu boot ... */
+static inline int armemu_diag_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ARMEMU_DIAG") ? 1 : 0;
+    return on;
+}
 
 typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
 typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
@@ -38,6 +48,11 @@ struct emu64 {
     void (*step_hook)(void *user);       /* 每步回调（设备模型计时/中断源） */
     void *step_hook_user;
 
+    /* r50 D13：当前访存是否来自 LDTR/STTR（unprivileged load/store）。
+     * 为 1 时按 EL0 翻译域（TTBR0）与 EL0 AP 权限检查——即使执行在 EL1。
+     * 内核 copy_from/to_user 与信号 sigframe 落盘依赖此语义。 */
+    int unpriv_access;
+
     /* 访存观测 hook（r18 诊断用，未设置零开销）：va=翻译前 VA，pa=翻译后 PA，
      * walked=1 表示 mmu_walk 成功、0 表示走了 legacy 回落（探针据此分辨翻译路径） */
     void (*mem_hook)(void *user, uint64_t va, uint64_t pa, int bytes,
@@ -62,9 +77,17 @@ struct emu64 {
      * 的 LDP/STP q 形式与用户态 NEON 使用；fpcr/fpsr 走 sysreg 表 */
     uint8_t  fregs[32][16];
     /* r26：EL0 同步异常注入（用户页按需分页）——FAR/ESR_EL1 与“已注入”标记
-     * （emu64_run 见 1 则从异常向量续跑而非停机） */
+     * （emu64_run 见 1 则从异常向量续跑而非停机）。L4A-02 起该标记泛化为
+     * 「刚注入的同步异常，续跑时不得当作 fatal」。 */
     uint64_t far_el1, esr_el1;
-    int      abort_injected;
+    int      exc_injected;
+    /* L4A-02：取指到的当前指令快照（非法指令注入 ISS 用） */
+    uint32_t cur_insn;
+    /* L4A-02：异步/调试异常 pending（设备模型或测试置位，指令边界采样路由 EL1） */
+    int      serror_pending;
+    uint32_t serror_iss;
+    int      debug_kind;         /* 0=无；非 0=ARMEMU_DBG_* */
+    uint32_t debug_iss;
     uint64_t cntp_ctl, cntp_cval, cntv_ctl, cntv_cval; /* architected timer（r20） */
     uint64_t cntkctl_el1;                              /* EL1 定时器控制（r20） */
     uint64_t sp_el0;

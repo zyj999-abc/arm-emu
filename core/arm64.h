@@ -74,11 +74,27 @@ void    emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user);
 /* 诊断：按 mmu_walk 同路径 dump 某VA 的四级描述符（返回 mmu_walk 的结果码） */
 int     armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]);
 
+/* ---- 引导装载契约（全链路唯一来源）----
+ * 约定：Image 装载地址 = ARMEMU_PHYS_BASE + Image 头 text_offset；
+ * 测试内核的链接基址必须等于该值（tools/linkbin.py 从 Image 头自动推导）；
+ * mkdtb 的 /memory size 必须为 ARMEMU_DRAM_SIZE，后备内存 memsz
+ * 不得小于 ARMEMU_PHYS_BASE + ARMEMU_DRAM_SIZE（boot.c RAM 守卫依据）。
+ * Makefile 可用 BOOT_PHYS_BASE / BOOT_MEM_MB 经 -D 覆盖，三处（C 编译、
+ * linkbin --phys-base、mkdtb --mem-mb）由同一组变量驱动。 */
+#ifndef ARMEMU_PHYS_BASE
+#define ARMEMU_PHYS_BASE 0x40000000
+#endif
+#ifndef ARMEMU_DRAM_MB
+#define ARMEMU_DRAM_MB 64
+#endif
+#define ARMEMU_DRAM_SIZE ((uint64_t)ARMEMU_DRAM_MB * 1024u * 1024u)
+#define ARMEMU_TEXT_OFFSET 0x80000
+
 /* ---- L3 引导协议层（core/boot.c） ---- */
 typedef struct {
     uint64_t text_offset;   /* Image 头 0x08：代码段相对 RAM 基址偏移（2M 对齐） */
     uint64_t image_size;    /* Image 头 0x10：镜像总大小 */
-    uint64_t entry;         /* 装载后入口（平坦 RAM 基址 0：= text_offset） */
+    uint64_t entry;         /* 装载后入口 = ARMEMU_PHYS_BASE + text_offset */
 } armemu_image_info;
 
 /* 解析 Image 头；成功返回 0，magic 不符/过小返回 -1 */
@@ -98,6 +114,47 @@ int     armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
  * 找不到返回 -1。boot_setup 用它校验 guest RAM 不超出后备内存（r14 根因防护） */
 int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
                              uint64_t *base, uint64_t *ramsize);
+
+/* ---- L4A-02 异常/调试注入骨架 ----
+ * EL0 执行未实现编码时，内核在指令边界自动注入 EL1 同步 Undefined Instruction
+ * 异常（EC=0x00, IL=1, ISS=指令编码），使真实 Linux 的 do_undefinstr /
+ * send_sig(SIGILL) 路径可被触发；EL1 及更高 EL 仍保持「非法指令 = 停机」语义。
+ *
+ * ESR_ELx 字段布局：EC=bits[31:26]、IL=bit25、ISS=bits[24:0]（Linux esr.h：
+ * ESR_ELx_EC_SHIFT=26/WIDTH=6、ESR_ELx_IL=1<<25）。向量偏移以 Linux
+ * entry.S 为准：同步 0x400（低 EL AArch64）、异步 SError 0x580/0x380、
+ * 当前 EL 同步 0x200。
+ */
+#define ARMEMU_EC_UNDEF        0x00u  /* Unknown reason / 未定义指令 */
+#define ARMEMU_EC_SERROR       0x2Fu  /* System Error（异步外部中止） */
+#define ARMEMU_EC_BREAKPT_LOW  0x30u  /* 断点异常，来自低 EL */
+#define ARMEMU_EC_BREAKPT_CUR  0x31u  /* 断点异常，来自当前 EL */
+#define ARMEMU_EC_SOFTSTP_LOW  0x32u  /* 单步异常，来自低 EL */
+#define ARMEMU_EC_SOFTSTP_CUR  0x33u  /* 单步异常，来自当前 EL */
+#define ARMEMU_EC_WATCHPT_LOW  0x34u  /* 观察点异常，来自低 EL */
+#define ARMEMU_EC_WATCHPT_CUR  0x35u  /* 观察点异常，来自当前 EL */
+#define ARMEMU_EC_BRK64        0x3Cu  /* AArch64 BRK 指令 */
+
+/* SError pending：下个指令边界路由到 EL1（DAIF.A 未屏蔽时）。
+ * iss 为 ESR ISS 字段（AET/SAS/SRT 等，默认 0）。 */
+int emu64_raise_serror(emu64 *e);
+int emu64_inject_serror(emu64 *e, uint32_t iss);
+
+/* EL1 现场读取（异常向量 handler 可经 MRS 读到同址寄存器）。 */
+uint64_t emu64_esr_el1(const emu64 *e);
+uint64_t emu64_elr_el1(const emu64 *e);
+uint64_t emu64_far_el1(const emu64 *e);
+uint64_t emu64_spsr_el1(const emu64 *e);
+uint32_t emu64_el(const emu64 *e);
+
+/* Debug 注入最小骨架：kind 决定 EC（LOW/CUR 按来源 EL）。
+ * 硬件断点匹配与单步计数不在本波范围（见 docs/research/exceptions-debug.md）。 */
+#define ARMEMU_DBG_BREAKPOINT 1
+#define ARMEMU_DBG_WATCHPOINT 2
+#define ARMEMU_DBG_SOFTSTEP   3
+int emu64_raise_debug(emu64 *e, int kind, uint32_t iss);
+int     emu64_set_mdscr_el1(emu64 *e, uint64_t v);
+uint64_t emu64_get_mdscr_el1(const emu64 *e);
 
 void armemu_trace_every(emu64 *e, unsigned every); /* 每执行 every 步输出一行 PC（诊断用） */
 
@@ -127,6 +184,7 @@ int     emu64_set_bug_table(emu64 *e, const uint32_t *off, const uint16_t *flags
 /* ---- 错误码 ---- */
 enum {
     ARMEMU_OK = 0,
+    ARMEMU_ERR_NONE         = 0,
     ARMEMU_ERR_ILLEGAL_INSN = 1,   /* 未实现/非法编码 */
     ARMEMU_ERR_FETCH_FAULT  = 2,   /* 取指越界 */
     ARMEMU_ERR_MEM_FAULT    = 3,   /* 数据访存越界 */

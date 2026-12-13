@@ -1397,7 +1397,7 @@ static void test_dc_zva_memwrite(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "dc zva EL0 翻译失败 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x8000, "FAR_EL1 = dc zva 目标块 VA 0x8000");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x5),
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x5),
           "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
     int nz2 = 1;
     for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0xA5) nz2 = 0;
@@ -1607,7 +1607,8 @@ static void test_simd_bic(void) {
     emit(&p, 0x3C800022u);                  /* stur q2,[x1]（Rn=1 Rd=2） */
     emit(&p, ldr_x(6, 1, 0));
     emit(&p, ldr_x(7, 1, 8));
-    /* 正向 2：Q=0 上半保持 —— v3 预置 AA×16，bic v3.8b → 低 8=F0、高 8=AA */
+    /* 正向 2：Q=0 —— v3 预置 AA×16，bic v3.8b → 低 8=F0，高 64 位按
+     * AArch64 SIMD 写零语义清零 */
     emit(&p, movz(1, 4, 0xAAAA, 0));
     emit(&p, movk(1, 4, 0xAAAA, 1));
     emit(&p, movk(1, 4, 0xAAAA, 2));
@@ -1626,8 +1627,8 @@ static void test_simd_bic(void) {
           "bic v2.16b,v1(FF),v0(0F)：全 0xF0");
     CHECK(emu64_reg(e, 8) == 0xF0F0F0F0F0F0F0F0ull,
           "bic v3.8b：低 8 字节 = 0xF0");
-    CHECK(emu64_reg(e, 9) == 0xAAAAAAAAAAAAAAAAull,
-          "bic Q=0：v3 上半保持脏预置 0xAA（反向，不清零）");
+    CHECK(emu64_reg(e, 9) == 0,
+          "bic Q=0：高 64 位清零（AArch64 SIMD 写≤64 位结果语义）");
     emu64_free(e);
 }
 
@@ -1743,8 +1744,8 @@ static void test_simd_tbl(void) {
           emu64_reg(e, 9) == 0xAAAAAAAAAAAAAAAAull,
           "tbx v2.16b：同表同索引，越界 lane 保留 Vd 原值 0xAA（反向）");
     CHECK(emu64_reg(e, 10) == 0x15000000001F1510ull &&
-          emu64_reg(e, 11) == 0xBBBBBBBBBBBBBBBBull,
-          "tbl v3.8b,{v4},v1.8b：单表寄存器 idx≥16 填 0，Q=0 高 64 位保持 0xBB");
+          emu64_reg(e, 11) == 0,
+          "tbl v3.8b,{v4},v1.8b：单表寄存器 idx≥16 填 0，Q=0 高 64 位清零");
     CHECK(emu64_reg(e, 12) == 0xC5E200E7D0CFC5C0ull && emu64_reg(e, 13) == 0,
           "tbl v7.16b,{v31,v0},v1：Rn=31 表寄存器 mod 32 回绕到 v0");
     emu64_free(e);
@@ -1809,8 +1810,8 @@ static void test_simd_ushl_sshl(void) {
           emu64_reg(e, 9) == 0x01800240FF017F80ull,
           "ushl v4.16b：同左移结果，逻辑右移 0xFF>>1=0x7F、0x80>>127=0x00");
     CHECK(emu64_reg(e, 10) == 0x02FF0200FF00FC00ull &&
-          emu64_reg(e, 11) == 0xBBBBBBBBBBBBBBBBull,
-          "sshl v5.8b（Q=0）：低 8 字节同 .16b 结果，高 64 位保持 0xBB");
+          emu64_reg(e, 11) == 0,
+          "sshl v5.8b（Q=0）：低 8 字节同 .16b 结果，高 64 位清零");
     emu64_free(e);
 }
 
@@ -1888,8 +1889,191 @@ static void test_simd_cmzero(void) {
           emu64_reg(e, 13) == 0x00FF00FF00FFFF00ull,
           "cmle v6.16b,#0：非正 lane（含 0/−1/−128）全 1，正全 0");
     CHECK(emu64_reg(e, 14) == 0xFFFF0000FFFF0000ull &&
-          emu64_reg(e, 15) == 0xDDDDDDDDDDDDDDDDull,
-          "cmlt v7.4h,#0（size=01）：半字 −1/−32768 lane 全 1，Q=0 高半保持 0xDD");
+          emu64_reg(e, 15) == 0,
+          "cmlt v7.4h,#0（size=01）：半字 −1/−32768 lane 全 1，Q=0 高半清零");
+    emu64_free(e);
+}
+
+static void test_simd_and_bic_imm(void) {
+    printf("== test_simd_and_bic_imm\n");
+    /* r50 D14：busybox applet exec SIGILL 捕获两类未实现编码：
+     * and v1.16b,v1.16b,v0.16b=0x4E201C21（3-same logical size=00）；
+     * bic v4.8h,#0xf0=0x6F079604（modified immediate op=1/cmode=9）。
+     * 期望值经 Unicorn(QEMU) oracle 逐 lane 对拍。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 暂存基址 */
+    /* v4 = 半字 {1234,FFFF,00FF,F0F0}×2（低 8B = 0xF0F000FFFFFF1234） */
+    emit(&p, movz(1, 3, 0x1234, 0));
+    emit(&p, movk(1, 3, 0xFFFF, 1));
+    emit(&p, movk(1, 3, 0x00FF, 2));
+    emit(&p, movk(1, 3, 0xF0F0, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00024u);                  /* ldur q4,[x1] */
+    emit(&p, 0x6F079604u);                  /* bic v4.8h,#0xf0（清每半字低字节） */
+    emit(&p, 0x3C810024u);                  /* stur q4,[x1,#16] */
+    emit(&p, ldr_x(6, 1, 16));
+    emit(&p, ldr_x(7, 1, 24));
+    /* v0/v1 = 0xF0…/0xCC…；and v2.16b,v1.16b,v0.16b → 0xC0… */
+    emit(&p, movz(1, 3, 0x00CC, 0));
+    emit(&p, 0x4E010C60u);                  /* dup v0.16b,w3（0xCC×16） */
+    emit(&p, movz(1, 3, 0x00F0, 0));
+    emit(&p, 0x4E010C61u);                  /* dup v1.16b,w3（0xF0×16） */
+    emit(&p, 0x4E201C22u);                  /* and v2.16b,v1.16b,v0.16b */
+    emit(&p, 0x3C800022u);                  /* stur q2,[x1] */
+    emit(&p, ldr_x(8, 1, 0));
+    /* orr v0.4s,#0x11 / mvni v0.4s,#0x11 */
+    emit(&p, movz(1, 3, 0x0000, 0));
+    emit(&p, movk(1, 3, 0x8000, 3));        /* x3=0x8000000000000000 */
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
+    emit(&p, 0x4F001620u);                  /* orr v0.4s,#0x11 */
+    emit(&p, 0x3C810020u);                  /* stur q0,[x1,#16] */
+    emit(&p, ldr_x(9, 1, 16));
+    emit(&p, ldr_x(10, 1, 24));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 6) == 0xf000000fff0f1204ull &&
+          emu64_reg(e, 7) == 0xf000000fff0f1204ull,
+          "bic v4.8h,#0xf0：逐半字清低字节，高字节保留（Unicorn 对拍）");
+    CHECK(emu64_reg(e, 8) == 0xC0C0C0C0C0C0C0C0ull,
+          "and v2.16b,v1.16b,v0.16b：逐字节与");
+    CHECK(emu64_reg(e, 9) == 0x8000001100000011ull &&
+          emu64_reg(e, 10) == 0x8000001100000011ull,
+          "orr v0.4s,#0x11：32 位 lane 复制 imm8");
+    emu64_free(e);
+}
+
+static void test_simd_addp(void) {
+    printf("== test_simd_addp\n");
+    /* r50 D15：busybox applet exec SIGILL 捕获 addp v0.16b,v1.16b,v2.16b
+     * =0x4E22BC20；期望值经 Unicorn(QEMU) 对拍（前半=Vn 相邻和、后半=Vm）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));
+    emit(&p, movz(1, 3, 0x00FF, 0));
+    emit(&p, 0x4E010C61u);                  /* dup v1.16b,w3（0xFF×16） */
+    emit(&p, movz(1, 3, 0x0003, 0));
+    emit(&p, 0x4E010C62u);                  /* dup v2.16b,w3（0x03×16） */
+    emit(&p, 0x4E22BC20u);                  /* addp v0.16b,v1.16b,v2.16b */
+    emit(&p, 0x3C800020u);                  /* stur q0,[x1] */
+    emit(&p, ldr_x(5, 1, 0));
+    emit(&p, ldr_x(6, 1, 8));
+    /* .4s 环绕：v1 字 {FFFFFFFF,0,FFFFFFFF,0}，v2 全 2 →
+     * out = {FFFFFFFF,FFFFFFFF,4,4}（每 32 位 lane 回绕） */
+    emit(&p, movz(1, 3, 0xFFFF, 0));
+    emit(&p, 0xF2800000u | (1u << 21) | (0xFFFFu << 5) | 3); /* movk x3,#0xFFFF,LSL#16 */
+    emit(&p, str_x(3, 1, 0));               /* 低 8B: FFFFFFFF 00000000 */
+    emit(&p, str_x(3, 1, 8));               /* 高 8B 同 */
+    emit(&p, 0x3CC00021u);                  /* ldur q1,[x1] */
+    emit(&p, movz(1, 3, 0x0002, 0));
+    emit(&p, 0x4E010C62u);                  /* dup v2.16b,w3（全 2） */
+    emit(&p, 0x4EA2BC20u);                  /* addp v0.4s,v1.4s,v2.4s */
+    emit(&p, 0x3C810020u);                  /* stur q0,[x1,#16] */
+    emit(&p, ldr_x(7, 1, 16));
+    emit(&p, ldr_x(8, 1, 24));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0xFEFEFEFEFEFEFEFEull &&
+          emu64_reg(e, 6) == 0x0606060606060606ull,
+          "addp v0.16b：Vn 相邻对 0xFF+0xFF=0xFE、Vm 对 0x03+0x03=0x06");
+    CHECK(emu64_reg(e, 7) == 0xFFFFFFFFFFFFFFFFull &&
+          emu64_reg(e, 8) == 0x0404040404040404ull,
+          "addp v0.4s：Vn 字对回绕 FFFFFFFF+0；Vm 字节 02 对 02+02=04040404");
+    emu64_free(e);
+}
+
+static void test_ldtr_sttr_highva(void) {
+    printf("== test_ldtr_sttr_highva\n");
+    /* r50 D13：LDTR/STTR（unprivileged）在 EL1 执行必须用 EL0 翻译域 TTBR0。
+     * 旧实现按 va>>48 选 TTBR1，内核 copy_to_user/sigframe 写高地址用户栈
+     * （如 0xffffffffec10）必失败（do_notify_resume 实测 MEM_FAULT）。
+     * 取高位用户 VA 0xfffffffff000 → PA 0x8000（RW user）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 0xEF, 0));          /* x4 = 0xEF */
+    emit(&p, movz(1, 5, 0xF000, 0));        /* x5 = 0xfffffffff000 */
+    emit(&p, movk(1, 5, 0xFFFF, 1));
+    emit(&p, movk(1, 5, 0xFFFF, 2));
+    emit(&p, movk(1, 5, 0xFFFF, 3));
+    emit(&p, 0xF80008A4u);                  /* sttr x4,[x5] */
+    emit(&p, 0xF84008A6u);                  /* ldtr x6,[x5] */
+    emit(&p, 0xF80108A4u);                  /* sttr x4,[x5,#16] */
+    emit(&p, 0xF84108A7u);                  /* ldtr x7,[x5,#16] */
+    emit(&p, 0x38000824u);                  /* sttrb w4,[x5]（写低字节） */
+    emit(&p, 0x784008A9u);                  /* ldtrh w9,[x5]（读半字） */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 1;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    /* 代码页 0x1000（run_prog 入口）与高位 VA 0xfffffffff000 共用 l0/l1/l2 链 */
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;
+    l0[0x1FF] = 0x21003; l1[0x1FF] = 0x22003; l2[0x1FF] = 0x23003;
+    l3[0x1FF] = 0x8000 | 0x40 | 0x1;         /* RW user */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0x8000] == 0xEF, "sttr x4,[高VA]：经 TTBR0 落 PA 0x8000");
+    CHECK(emu64_reg(e, 6) == 0xEF, "ldtr x6,[高VA]：经 TTBR0 读回");
+    CHECK(e->mem[0x8010] == 0xEF && emu64_reg(e, 7) == 0xEF,
+          "sttr/ldtr [x5,#16]：imm9 偏移（bits20:12）正确");
+    CHECK(emu64_reg(e, 9) == 0x00EF,
+          "ldtrh w9,[x5]：半字加载零扩展到 32 位");
+    emu64_free(e);
+}
+
+static void test_simd_cmeq0_inplace(void) {
+    printf("== test_simd_cmeq0_inplace\n");
+    /* r50 D12：CMEQ#0 就地形式（Rn==Rd，glibc strlen 的 cmeq v0.8b,v0.8b,#0）。
+     * 旧实现先 memset 目的再读源 → 源被清零、恒判零 → strlen 把 57B 串算成 32，
+     * join 少分配 → strcpy 溢出覆盖 malloc top chunk。此用例双向锁语义。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));        /* x1 = 暂存基址 */
+    /* v0 = lane{20,62,20,00,61,7F,00,2D} ×2（u64 = 0x2d007f6100206220） */
+    emit(&p, movz(1, 3, 0x6220, 0));
+    emit(&p, movk(1, 3, 0x0020, 1));
+    emit(&p, movk(1, 3, 0x617f, 2));
+    emit(&p, movk(1, 3, 0x2d00, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
+    emit(&p, 0x0E209800u);                  /* cmeq v0.8b, v0.8b, #0（就地） */
+    emit(&p, 0x3C810020u);                  /* stur q0,[x1,#16] */
+    emit(&p, ldr_x(6, 1, 16));
+    emit(&p, ldr_x(7, 1, 24));
+    /* 非就地对照：v1=同模式，cmeq v2.8b,v1.8b,#0（Rd!=Rn） */
+    emit(&p, 0x3CC00021u);                  /* ldur q1,[x1] */
+    emit(&p, 0x0E209822u);                  /* cmeq v2.8b, v1.8b, #0 */
+    emit(&p, 0x3C820022u);                  /* stur q2,[x1,#32] */
+    emit(&p, ldr_x(8, 1, 32));
+    /* .16b 就地：v0 两半相同 → 每半仅 lane3/lane6 置 FF */
+    emit(&p, 0x3CC00020u);                  /* ldur q0,[x1] */
+    emit(&p, 0x4E209800u);                  /* cmeq v0.16b, v0.16b, #0（就地） */
+    emit(&p, 0x3C810020u);                  /* stur q0,[x1,#16] */
+    emit(&p, ldr_x(9, 1, 16));
+    emit(&p, ldr_x(10, 1, 24));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    /* lane3/lane6 为零 → 结果字节 00 00 00 FF 00 00 FF 00；Q=0 高 8B 清零 */
+    CHECK(emu64_reg(e, 6) == 0x00FF0000FF000000ull && emu64_reg(e, 7) == 0,
+          "cmeq v0.8b,v0.8b,#0 就地：零 lane 置 FF、其余 00，高 8B 清零");
+    CHECK(emu64_reg(e, 8) == 0x00FF0000FF000000ull,
+          "cmeq v2.8b,v1.8b,#0 非就地对照：结果一致（不回归）");
+    CHECK(emu64_reg(e, 9) == 0x00FF0000FF000000ull &&
+          emu64_reg(e, 10) == 0x00FF0000FF000000ull,
+          "cmeq v0.16b,v0.16b,#0 就地：两半各自零 lane 置 FF");
     emu64_free(e);
 }
 
@@ -2250,7 +2434,8 @@ static void test_simd_fmov_cnt(void) {
     emu64_free(e);
 
     /* 正向 3：CNT —— dup 0xFF 后 cnt v31.16b → 每字节 popcount=8；
-     * 反向：cnt v31.8b（q=0）上半保持 dup 原值不变 */
+     * 反向：cnt v1.8b（q=0）低 8 字节为 popcount，高 64 位按 AArch64
+     * SIMD 写零语义清零（不得保留 dup 原值）。 */
     e = mk();
     prog p3 = {0};
     emit(&p3, movz(1, 1, 0x8100, 0));
@@ -2259,7 +2444,7 @@ static void test_simd_fmov_cnt(void) {
     emit(&p3, 0x4E205800u);                 /* cnt v0.16b,v0.16b（=0x4E205800|Rn<<5|Rd） */
     emit(&p3, 0x9E660005u);                 /* fmov x5,d0 */
     emit(&p3, 0x4E010C81u);                 /* dup v1.16b, w4（预置脏上半 0xFF） */
-    emit(&p3, 0x0E205821u);                 /* cnt v1.8b,v1.8b（q=0：上半保持 0xFF） */
+    emit(&p3, 0x0E205821u);                 /* cnt v1.8b,v1.8b（q=0：低 8B popcount，高 64 位清零） */
     emit(&p3, 0x9E660026u);                 /* fmov x6,d1 → 低 64 位 */
     emit(&p3, 0x3C800021u);                 /* stur q1,[x1]（dump 16 字节验上半） */
     emit(&p3, ldr_x(8, 1, 0));
@@ -2277,14 +2462,15 @@ static void test_simd_fmov_cnt(void) {
     CHECK(emu64_reg(e, 6) == 0x0808080808080808ull,
           "cnt v1.8b：低 8 字节=8（popcount(0xFF)）");
     CHECK(emu64_reg(e, 8) == 0x0808080808080808ull &&
-          emu64_reg(e, 9) == 0xFFFFFFFFFFFFFFFFull,
-          "cnt q=0：上半保持 dup 原值 0xFF（不清零）");
+          emu64_reg(e, 9) == 0,
+          "cnt q=0：高 64 位清零（AArch64 SIMD 写≤64 位结果语义）");
     CHECK(emu64_reg(e, 7) == 0x04040404, "cnt v3.8b：popcount(0xA5)=4");
     emu64_free(e);
 
     /* 正向 4：ADDV —— cnt 后接 addv b31,v31.8b（busybox 停点序列，capstone 对拍
-     * 0x0E31BBFF）。16 字节全 0x08 → 横向和 0x80（8B）；.16b（0x4E31B821）→ 0x80；
-     * 反向：结果零扩展（fmov x 读回高 48 位为 0） */
+     * 0x0E31BBFF）。cnt Q=0 后 v1=[08×8,00×8]（高 64 位已清零）→
+     * addv b1,v1.16b 对 16 lane 求和得 0x40 并零扩展；.16b 形式同理。
+     * 反向：addv b31,v31.8b 只取 v31 低 8 字节（v31 未预置=0 → 和=0） */
     e = mk();
     prog p4 = {0};
     emit(&p4, movz(1, 1, 0x8100, 0));
@@ -2297,8 +2483,8 @@ static void test_simd_fmov_cnt(void) {
     emit(&p4, 0x9E6603E5u);                 /* fmov x5,d31 */
     emit_exit(&p4);
     run_prog(e, &p4, 1);
-    CHECK(emu64_reg(e, 6) == 0x38,
-          "addv b1,v1.16b：16 lane 全求和 0x838 截断 B lane（mod 256）且零扩展");
+    CHECK(emu64_reg(e, 6) == 0x40,
+          "addv b1,v1.16b：cnt Q=0 后 16 lane 和=8×8=0x40，零扩展");
     /* 反向：addv b31,v31.8b 只取 v31 低 8 字节（v31 未预置=0 → 和=0） */
     CHECK(emu64_reg(e, 5) == 0, "addv b31,v31.8b：8B 源域求和（未触碰即 0）");
     emu64_free(e);
@@ -2418,7 +2604,8 @@ static void test_simd_fmov_cnt(void) {
     emit(&p8, 0x4E010CA1u);                 /* dup v1.16b, w5（0xFF） */
     emit(&p8, movz(1, 6, 0x000F, 0));
     emit(&p8, 0x4E010CC2u);                 /* dup v2.16b, w6（0x0F） */
-    emit(&p8, 0x6E001C22u);                 /* bit v2.16b, v1.16b, v0.16b（Rn=1 Rm=0） */
+    emit(&p8, 0x6EA01C22u);                 /* bit v2.16b, v1.16b, v0.16b（Rn=1 Rm=0；
+                                                 * 旧用例 0x6E001C22 未分配，曾依赖过松门执行） */
     emit(&p8, 0x9E660044u);                 /* fmov x4,d2（Rd=4） */
     emit_exit(&p8);
     run_prog(e, &p8, 1);
@@ -2439,11 +2626,12 @@ static void test_simd_fmov_cnt(void) {
     emit(&p9, str_x(4, 1, 0));
     emit(&p9, str_x(5, 1, 8));
     emit(&p9, 0x4C407021u);                 /* ld1 {v1.16b}, [x1] */
-    emit(&p9, 0x6E104022u);                 /* ext v2.16b, v1.16b, v1.16b, #8（Rn=Rm=1 Rd=2） */
+    emit(&p9, 0x6E014022u);                 /* ext v2.16b, v1.16b, v1.16b, #8（Rn=Rm=1 Rd=2；
+                                                 * 旧用例 0x6E104022 的 Rm=16 与注释不符，已按 clang 基准纠正） */
     emit(&p9, 0x9E660044u);                 /* fmov x4,d2（Rd=4） */
     emit_exit(&p9);
     run_prog(e, &p9, 1);
-    CHECK(emu64_reg(e, 4) == 0x1111111100000000ull,
+    CHECK(emu64_reg(e, 4) == 0x0000000011111111ull,
           "ext v2,v1,v1,#8：低 64 = 源高 64（0x1111…，32 位填充模式）");
     emu64_free(e);
 
@@ -2574,7 +2762,8 @@ static void test_simd_maxp_minp(void) {
     emit(&p, str_x(3, 1, 0));
     emit(&p, str_x(3, 1, 8));
     emit(&p, 0x3CC00021u);                  /* ldur q1,[x1]（v1 = 0x01..0x08 ×2） */
-    /* 正向 1：umaxp v4.16b,v1.16b,v1.16b —— 相邻成对取大 → 0x0202,0x0404,0x0606,0x0808 */
+    /* 正向 1：umaxp v4.16b,v1.16b,v1.16b —— 目的布局前半 = Vn 成对结果，
+     * 后半 = Vm 成对结果（本例 Vn==Vm）；Vn 成对为 02/04/06/08（重复两遍） */
     emit(&p, 0x6E21A424u);                  /* U=1 op1010 Rm=1 Rn=1 Rd=4 */
     emit(&p, 0x9E660090u);                  /* fmov x16,d4 */
     /* 正向 2：uminp v5.16b,v1.16b,v1.16b —— 成对取小 → 0x0101..0x0707 */
@@ -2595,17 +2784,17 @@ static void test_simd_maxp_minp(void) {
     emit(&p, 0x9E660108u);                  /* fmov x8,d8 */
     emit_exit(&p);
     run_prog(e, &p, 1);
-    CHECK(emu64_reg(e, 16) == 0x0808060604040202ull,
-          "umaxp v4.16b,v1,v1：成对取大 0202/0404/0606/0808");
-    CHECK(emu64_reg(e, 17) == 0x0707050503030101ull,
-          "uminp v5.16b,v1,v1：成对取小 0101/0303/0505/0707");
-    CHECK(emu64_reg(e, 7) == 0x0801060104010201ull,
-          "smaxp v7.8b：偶对有符号 max(1,255)=1、奇对取 v1 相邻对");
-    CHECK(emu64_reg(e, 8) == 0x08FF06FF04FF02FFull,
-          "umaxp v8.8b：偶对无符号 max(1,255)=255（U 位语义反向）");
+    CHECK(emu64_reg(e, 16) == 0x0806040208060402ull,
+          "umaxp v4.16b,v1,v1：低半=Vn 成对 02/04/06/08（块布局）");
+    CHECK(emu64_reg(e, 17) == 0x0705030107050301ull,
+          "uminp v5.16b,v1,v1：低半=Vn 成对 01/03/05/07（块布局）");
+    CHECK(emu64_reg(e, 7) == 0x0806040201010101ull,
+          "smaxp v7.8b：前半 Vn 有符号成对 max(1,-1)=1，后半 Vm 成对 02/04/06/08");
+    CHECK(emu64_reg(e, 8) == 0x08060402FFFFFFFFull,
+          "umaxp v8.8b：前半 Vn 无符号成对 max(1,255)=255，后半 Vm 成对");
     emu64_free(e);
 
-    /* 反向 1：Q=0 上半不得清零（脏预置保持） */
+    /* 反向 1：Q=0 高 64 位按 AArch64 SIMD 写零语义清零 */
     e = mk();
     prog p3 = {0};
     emit(&p3, movz(1, 1, 0x8100, 0));
@@ -2631,8 +2820,8 @@ static void test_simd_maxp_minp(void) {
     run_prog(e, &p3, 1);
     CHECK(emu64_reg(e, 6) == 0x0202020202020202ull,
           "umaxp v4.8b：低 8 字节成对取大 0x02");
-    CHECK(emu64_reg(e, 7) == 0xAAAAAAAAAAAAAAAAull,
-          "umaxp Q=0：v4 上半保持脏预置 0xAAAA（反向，不清零）");
+    CHECK(emu64_reg(e, 7) == 0,
+          "umaxp Q=0：v4 高 64 位清零");
     emu64_free(e);
 
     /* 反向 2：未分配 size=11（.2d 形式）与 bits11:10=01/10 → 显式非法 */
@@ -2728,7 +2917,7 @@ static void test_el0_fault(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "EL0 缺页 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 缺页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x5),
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x5),
           "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
     CHECK(emu64_pc(e) == 0, "SYS_EXIT 停机（pc=0 约定）");
     emu64_free(e);
@@ -2862,7 +3051,7 @@ static void test_el0_perm(void) {
     CHECK(e->mem[0x5000] == 0, "EL0 写 RO 页被拦，内存未变（反向）");
     CHECK(e->el == 1, "RO 写 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = RO 页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | (1ull << 6) | 0x0F),
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x0F),
           "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x0F(L3 权限错误,r42 纠偏)");
     emu64_free(e);
 
@@ -2891,7 +3080,7 @@ static void test_el0_perm(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "EL0 读内核页 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x7000, "FAR_EL1 = 内核页 VA");
-    CHECK(e->esr_el1 == ((1ull << 31) | (0x24ull << 26) | 0x0F),
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | 0x0F),
           "ESR_EL1：FSC=0x0F(权限错误,r42 纠偏)");
     emu64_free(e);
 
@@ -3262,6 +3451,211 @@ static void test_svc_el0_vector(void) {
     }
 }
 
+/* ---------- L4A-02：EL0 未定义指令 → EL1 异常注入 ---------- */
+static void test_undef_el0_vector(void) {
+    printf("== test_undef_el0_vector\n");
+    /* 正向1：EL0 udf #0 → EL1 同步异常（EC=0x00, IL=1, ISS=指令编码）。
+     * ELR = faulting 指令地址（非 +4，区别于 SVC）。handler 用 SYS_EXIT 收尾。 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0x00000000u);                  /* udf #0 */
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x3000; e->daif = 0;
+        prog h = {0};
+        emit(&h, 0xD2800300u);                  /* movz x0,#0x18 */
+        emit(&h, 0xD4000001u);                  /* svc #0 → SYS_EXIT */
+        emu64_load(e, h.buf, h.n, 0x3000 + 0x400);
+        int rc = emu64_run(e, ENTRY, 100000);
+        CHECK(rc == 0 && e->halted, "EL0 udf 不停机：注入后进入 EL1 handler 并 SYS_EXIT");
+        CHECK(e->el == 1, "EL0 udf → EL1");
+        CHECK(emu64_pc(e) == 0, "handler SYS_EXIT 停机（pc=0）");
+        CHECK(emu64_elr_el1(e) == ENTRY, "ELR_EL1 = faulting udf 地址（非 +4）");
+        CHECK(emu64_esr_el1(e) == ((0x00ull << 26) | (1ull << 25) | 0u),
+              "ESR_EL1 = EC=0x00(Undef) | IL=1 | ISS=udf#0");
+        CHECK((emu64_daif(e) & 0xF) == 0xF, "入口屏蔽 D/A/I/F");
+        CHECK((emu64_spsr_el1(e) & 0xF) == 0, "SPSR.M = EL0t(0)");
+        emu64_free(e);
+    }
+    /* 正向2：另一条未分配编码 0xFFFFFFFF，ISS=编码低 25 位 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xFFFFFFFFu);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x3000; e->daif = 0;
+        prog h = {0};
+        emit(&h, 0xD2800300u);
+        emit(&h, 0xD4000001u);
+        emu64_load(e, h.buf, h.n, 0x3000 + 0x400);
+        emu64_run(e, ENTRY, 100000);
+        CHECK(e->el == 1, "EL0 未分配编码 → EL1");
+        CHECK(emu64_esr_el1(e) == ((0x00ull << 26) | (1ull << 25) | 0x1FFFFFFu),
+              "ISS = 指令编码低 25 位（0xFFFFFFFF → 0x1FFFFFF）");
+        emu64_free(e);
+    }
+    /* 反向1：EL1 非法指令仍 fatal，不注入 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0x00000000u);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 1; e->vbar_el1 = 0x3000;
+        int rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+              "EL1 udf 仍报 ILLEGAL_INSN（不注入）");
+        CHECK(e->el == 1 && emu64_pc(e) == ENTRY, "EL1 udf 停机且不迁移 EL/pc");
+        emu64_free(e);
+    }
+    /* 反向2：BRK 不是未定义指令，保留既有 BUG/WARN 分流语义 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD4200000u);                  /* brk #0 */
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x3000;
+        int rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1, "EL0 brk #0 不走未定义指令注入");
+        CHECK(e->el == 0, "EL0 brk 不迁移 EL1（既有语义）");
+        emu64_free(e);
+    }
+}
+
+/* ---------- L4A-02：SError 注入骨架 ---------- */
+static void test_serror_injection(void) {
+    printf("== test_serror_injection\n");
+    /* 正向1：EL0 pending SError → VBAR+0x580，EC=0x2F，IL=0 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD503201Fu);                  /* nop */
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x4000; e->daif = 0;
+        uint32_t eret = 0xD69F03E0u;
+        memcpy(emu64_mem(e) + 0x4000 + 0x580, &eret, 4);
+        CHECK(emu64_raise_serror(e) == 0, "raise_serror 置 pending");
+        int rc = emu64_run(e, ENTRY, 1);
+        CHECK(rc == 1, "单步预算耗尽返回 1（pending 不当作 fatal）");
+        CHECK(e->el == 1, "SError → EL1");
+        CHECK(emu64_pc(e) == 0x4000 + 0x580, "向量 = VBAR+0x580（低 EL AArch64 SError）");
+        CHECK(((emu64_esr_el1(e) >> 26) & 0x3F) == ARMEMU_EC_SERROR, "EC=0x2F SError");
+        CHECK(((emu64_esr_el1(e) >> 25) & 1) == 0, "异步异常 IL=0");
+        CHECK(emu64_elr_el1(e) == ENTRY + 4, "ELR_EL1 = 被打断的下一条指令");
+        CHECK((emu64_daif(e) & 0xF) == 0xF, "入口屏蔽 D/A/I/F");
+        emu64_free(e);
+    }
+    /* 正向2：EL1 → VBAR+0x380；自定义 ISS 可读 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 1; e->vbar_el1 = 0x5000; e->daif = 0;
+        uint32_t eret = 0xD69F03E0u;
+        memcpy(emu64_mem(e) + 0x5000 + 0x380, &eret, 4);
+        CHECK(emu64_inject_serror(e, 0x1234) == 0, "inject_serror(iss) 置 pending");
+        emu64_run(e, ENTRY, 1);
+        CHECK(e->el == 1 && emu64_pc(e) == 0x5000 + 0x380, "EL1 SError 向量 = VBAR+0x380");
+        CHECK(((emu64_esr_el1(e) >> 26) & 0x3F) == ARMEMU_EC_SERROR, "EC=0x2F SError");
+        CHECK((emu64_esr_el1(e) & 0x1FFFFFFu) == 0x1234, "自定义 ISS 原样可读");
+        emu64_free(e);
+    }
+    /* 反向：DAIF.A 屏蔽时 pending 保持、不投递 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        for (int i = 0; i < 5; i++) emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x4000; e->daif = 0x4;   /* A=1 */
+        emu64_raise_serror(e);
+        int rc = emu64_run(e, ENTRY, 5);
+        CHECK(rc == 1 && e->el == 0 && emu64_pc(e) == ENTRY + 20,
+              "DAIF.A 屏蔽 SError：pending 不投递");
+        CHECK(e->serror_pending == 1, "被屏蔽的 SError pending 保留");
+        emu64_free(e);
+    }
+}
+
+/* ---------- L4A-02：Debug 注入最小骨架 ---------- */
+static void test_debug_injection(void) {
+    printf("== test_debug_injection\n");
+    /* MDSCR_EL1 可配置、可读 */
+    {
+        emu64 *e = mk();
+        CHECK(emu64_set_mdscr_el1(e, 0x1234u) == 0, "set_mdscr_el1 成功");
+        CHECK(emu64_get_mdscr_el1(e) == 0x1234u, "MDSCR_EL1 读写回环");
+        emu64_free(e);
+    }
+    /* 正向1：EL0 breakpoint → EC=0x30、VBAR+0x400 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x6000; e->daif = 0;
+        uint32_t eret = 0xD69F03E0u;
+        memcpy(emu64_mem(e) + 0x6000 + 0x400, &eret, 4);
+        CHECK(emu64_raise_debug(e, ARMEMU_DBG_BREAKPOINT, 0) == 0, "raise_debug(breakpoint)");
+        emu64_run(e, ENTRY, 1);
+        CHECK(e->el == 1 && emu64_pc(e) == 0x6000 + 0x400, "EL0 调试异常向量 = VBAR+0x400");
+        CHECK(((emu64_esr_el1(e) >> 26) & 0x3F) == ARMEMU_EC_BREAKPT_LOW, "EC=0x30 Breakpoint LOW");
+        CHECK(emu64_elr_el1(e) == ENTRY + 4, "ELR_EL1 = 被打断指令");
+        emu64_free(e);
+    }
+    /* 正向2：EL1 softstep → EC=0x33、VBAR+0x200 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 1; e->vbar_el1 = 0x7000; e->daif = 0;
+        uint32_t eret = 0xD69F03E0u;
+        memcpy(emu64_mem(e) + 0x7000 + 0x200, &eret, 4);
+        emu64_raise_debug(e, ARMEMU_DBG_SOFTSTEP, 0x1F);
+        emu64_run(e, ENTRY, 1);
+        CHECK(e->el == 1 && emu64_pc(e) == 0x7000 + 0x200, "EL1 调试异常向量 = VBAR+0x200");
+        CHECK(((emu64_esr_el1(e) >> 26) & 0x3F) == ARMEMU_EC_SOFTSTP_CUR, "EC=0x33 Softstep CUR");
+        CHECK((emu64_esr_el1(e) & 0x1FFFFFFu) == 0x1F, "调试 ISS 可读");
+        emu64_free(e);
+    }
+    /* 正向3：EL0 watchpoint → EC=0x34 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x8000; e->daif = 0;
+        uint32_t eret = 0xD69F03E0u;
+        memcpy(emu64_mem(e) + 0x8000 + 0x400, &eret, 4);
+        emu64_raise_debug(e, ARMEMU_DBG_WATCHPOINT, 0);
+        emu64_run(e, ENTRY, 1);
+        CHECK(((emu64_esr_el1(e) >> 26) & 0x3F) == ARMEMU_EC_WATCHPT_LOW, "EC=0x34 Watchpoint LOW");
+        emu64_free(e);
+    }
+    /* 反向：DAIF.D 屏蔽时 debug pending 保持 */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        for (int i = 0; i < 5; i++) emit(&p, 0xD503201Fu);
+        emit_exit(&p);
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        e->el = 0; e->vbar_el1 = 0x6000; e->daif = 0x8;   /* D=1 */
+        emu64_raise_debug(e, ARMEMU_DBG_BREAKPOINT, 0);
+        int rc = emu64_run(e, ENTRY, 5);
+        CHECK(rc == 1 && e->el == 0 && emu64_pc(e) == ENTRY + 20,
+              "DAIF.D 屏蔽 debug：pending 不投递");
+        CHECK(e->debug_kind == ARMEMU_DBG_BREAKPOINT, "被屏蔽的 debug pending 保留");
+        CHECK(emu64_raise_debug(e, 99, 0) == -1, "非法 kind 拒绝");
+        emu64_free(e);
+    }
+}
+
 int main(void) {
     test_simd_movi();
     test_add_sp_reg();
@@ -3304,6 +3698,9 @@ int main(void) {
     test_stnp_ldnp();
     test_el0_perm();
     test_esr_far_encoding();
+    test_undef_el0_vector();
+    test_serror_injection();
+    test_debug_injection();
     test_spsr_eret_el0();
     test_sp_el0_mem();
     test_simd_dup();
@@ -3318,6 +3715,10 @@ int main(void) {
     test_simd_tbl();
     test_simd_ushl_sshl();
     test_simd_cmzero();
+    test_simd_cmeq0_inplace();
+    test_simd_and_bic_imm();
+    test_simd_addp();
+    test_ldtr_sttr_highva();
     test_simd_ushr();
     test_simd_ldst_post();
     printf("----\nfailures = %d\n", failures);

@@ -16,10 +16,11 @@
 
 #define ARM64_IMAGE_MAGIC   0x644D5241u   /* "ARM\x64" 小端 u32 */
 #define ARMEMU_DTB_ALIGN    4096
-/* 真机惯例：内核装载在 DRAM 基址 0x40000000（QEMU virt 同此值）。
- * 内核自建页表/线性映射的 __pa 计算依赖该基址（曾因装载在 PA 0
- * 致 TTBR1/init_pg_dir 指针整体偏低 0x40000000、fixmap 遍历失败）。 */
-#define ARMEMU_PHYS_BASE    0x40000000ull
+/* DRAM 基址来自 arm64.h 的引导装载契约（ARMEMU_PHYS_BASE）：内核装载在
+ * PHYS_BASE + text_offset；内核自建页表/线性映射的 __pa 计算依赖该基址
+ * （曾因装载在 PA 0 致 TTBR1/init_pg_dir 指针整体偏低 0x40000000、
+ * fixmap 遍历失败）。测试内核链接基址、DTB /memory size、后备 memsz
+ * 均由同一组常量/构建变量驱动，见 Makefile BOOT_PHYS_BASE/BOOT_MEM_MB。 */
 
 /* 从 FDT 结构块取大端 u32/u64 */
 static uint32_t fdt_be32(const uint8_t *p) {
@@ -161,7 +162,6 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     if (!e || !img || !dtb || !entry) return -1;
     armemu_image_info info;
     if (armemu_boot_parse_image(img, size, &info) != 0) return -1;
-    if (info.text_offset + size > e->memsz) return -1;
 
     /* guest RAM 声明必须落在后备内存内：DTB 声明的 RAM 顶超出 memsz 时，
      * 内核顶部分配的页（memblock 首页等）首次访问即宿主 OOB（r14 根因） */

@@ -35,11 +35,13 @@
 static const uint8_t uart_pid[8] = {0x11, 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
 static const uint8_t uart_cid[4] = {0x0D, 0xF0, 0x05, 0xB1};
 
-/* 诊断 trace（r30）：ARMEMU_UART_TRACE=1 时输出 UART MMIO 读写流水，
- * 用于观测内核 tty 层是否写 DR、是否使能 TXIM（探针证据通道） */
+/* 诊断 trace：ARMEMU_DIAG 非空（或旧开关 ARMEMU_UART_TRACE）时输出 UART
+ * MMIO 读写流水，用于观测内核 tty 层是否写 DR、是否使能 TXIM（探针证据通道）。
+ * 环境变量一次性读取并缓存，默认静默。 */
 static int uart_trace_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("ARMEMU_UART_TRACE") ? 1 : 0;
+    if (on < 0)
+        on = (getenv("ARMEMU_DIAG") || getenv("ARMEMU_UART_TRACE")) ? 1 : 0;
     return on;
 }
 static void uart_trace(const char *op, uint64_t off, uint64_t val) {

@@ -100,6 +100,133 @@ static void step_hook(void *user) {
             da_cnt++;
         }
     }
+    /* r50 ⑧/⑨：SVC 号+ERET 返回值跟踪（定位 abort 上游失败系统调用） */
+    {
+        static long long svc_x8 = -1, svc_pc = 0;
+        static int svcc = 0;
+        if ((e->el & 3) == 1 && e->pc == (e->vbar_el1 + 0x400) &&
+            ((e->esr_el1 >> 26) & 0x3F) == 0x15) {
+            svc_x8 = e->x[8]; svc_pc = e->elr_el[1];
+        } else if ((e->el & 3) == 0 && svc_x8 >= 0) {
+            if (svcc < 48) {
+                printf("[SVC %lld] x8=%llx from=%llx ret=%llx\n", svcc,
+                       (unsigned long long)svc_x8,
+                       (unsigned long long)svc_pc,
+                       (unsigned long long)e->x[0]);
+                svcc++;
+            }
+            svc_x8 = -1;
+        }
+    }
+    /* r50 ⑩j：memset 越界检查——范围越过当前 brk（0x3d6deb20）即记录 */
+    {
+        static int ms_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x402640ull && ms_cnt < 32) {
+            uint64_t end = e->x[0] + e->x[2];
+            if (end > 0x3d6deb20ull) {
+                printf("[MSTRAP %d] x0=%llx x2=%llx end=%llx lr=%llx\n",
+                       ms_cnt, (unsigned long long)e->x[0],
+                       (unsigned long long)e->x[2],
+                       (unsigned long long)end,
+                       (unsigned long long)e->x[30]);
+                ms_cnt++;
+            }
+        }
+    }
+    /* r50 ⑩k：__libc_message_impl 入口捕获——还原 glibc 报错上下文 */
+    {
+        static int lm_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x41a100ull && lm_cnt < 2) {
+            uint64_t a0 = e->x[0], a1 = e->x[1];
+            printf("[LIBMSG %d] x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx\n",
+                   lm_cnt, (unsigned long long)a0, (unsigned long long)a1,
+                   (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+                   (unsigned long long)e->x[4], (unsigned long long)e->x[5]);
+            for (int b = 0; b < 3; b++) {
+                uint64_t p = b == 2 ? e->x[2] : (b ? a1 : a0), wdesc[4];
+                printf("[LIBMSG str%d @%llx] ", b, (unsigned long long)p);
+                if (armemu_dbg_walk_dump(e, p, wdesc) != 0) {
+                    printf("(walk fail)\n");
+                    continue;
+                }
+                uint64_t pa = (wdesc[3] & 0xFFFFFFFFF000ull) | (p & 0xFFF);
+                for (int i = 0; i < 96; i++) {
+                    uint8_t c = e->mem[pa + i];
+                    if (c == 0) break;
+                    putchar(c >= 0x20 && c < 0x7f ? c : '?');
+                }
+                printf("\n");
+            }
+            lm_cnt++;
+        }
+    }
+    /* r50 ⑩n：memcpy 入口捕获——dest 落堆区且长度≥0x40 的调用者 */
+    {
+        static int mc_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x401b80ull && mc_cnt < 32) {
+            uint64_t d = e->x[0], n = e->x[2];
+            if (d >= 0x3d6de000ull && d < 0x3d6deb20ull && n >= 0x40) {
+                printf("[MC %d] dst=%llx src=%llx len=%llx lr=%llx\n",
+                       mc_cnt, (unsigned long long)d,
+                       (unsigned long long)e->x[1],
+                       (unsigned long long)n,
+                       (unsigned long long)e->x[30]);
+                mc_cnt++;
+            }
+        }
+    }
+    /* r50 ⑩o：abort 时刻堆区快照——TLS 块周边 256B（chunk 头+top size） */
+    {
+        static int hs_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x400404ull && hs_cnt < 1) {
+            printf("[HEAPSNAP] 0x3d6de700-800:\n");
+            for (uint64_t a = 0x3d6de700ull; a < 0x3d6de800ull; a += 32) {
+                uint64_t wdesc[4];
+                if (armemu_dbg_walk_dump(e, a, wdesc) != 0) continue;
+                uint64_t pa = (wdesc[3] & 0xFFFFFFFFF000ull) | (a & 0xFFF);
+                printf("  %llx:", (unsigned long long)a);
+                for (int i = 0; i < 32; i++)
+                    printf(" %02x", e->mem[pa + i]);
+                printf("\n");
+            }
+            hs_cnt++;
+        }
+    }
+    /* r50 ⑩p：堆内 memset 调用点捕获——定位重叠分配（0x730B calloc）调用链 */
+    {
+        static int hm_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x402640ull && hm_cnt < 16) {
+            uint64_t st = e->x[0], n = e->x[2];
+            if (st >= 0x3d6de000ull && st < 0x3d6deb20ull) {
+                printf("[HMSET %d] x0=%llx x2=%llx lr=%llx\n",
+                       hm_cnt, (unsigned long long)st,
+                       (unsigned long long)n,
+                       (unsigned long long)e->x[30]);
+                hm_cnt++;
+            }
+        }
+    }
+    /* r50 ⑩c：abort() 入口捕获——抓调用者 lr 定位 abort 上游 */
+    {
+        static int ab_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x400380ull && ab_cnt < 4) {
+            printf("[ABORT %d] lr=%llx x0=%llx\n", ab_cnt,
+                   (unsigned long long)e->x[30], (unsigned long long)e->x[0]);
+            ab_cnt++;
+        }
+    }
+    /* r50 ⑦：brk 停点返回现场——glibc rt_sigprocmask svc 后的 brk */
+    {
+        static int brk_cnt = 0;
+        if ((e->el & 3) == 0 && e->pc == 0x400404ull && brk_cnt < 2) {
+            printf("[BRKRET %d] x0=%llx x1=%llx x2=%llx x8=%llx lr=%llx\n",
+                   brk_cnt,
+                   (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                   (unsigned long long)e->x[2], (unsigned long long)e->x[8],
+                   (unsigned long long)e->x[30]);
+            brk_cnt++;
+        }
+    }
     /* read(fd=10) 返回值取证：SVC 入口记下，ERET 回用户（el 1→0）时打印返回值
      * 与缓冲区即时内容 */
     {
@@ -176,6 +303,29 @@ static void wr_hook(void *user, uint64_t va, uint64_t pa, int bytes,
                     uint64_t val, int is_write, int walked) {
     emu64 *user_e = (emu64 *)user;
     if (old_hook) old_hook(old_user, va, pa, bytes, val, is_write, walked);
+    /* r50 ⑩g：堆顶 chunk size 字段写入监视（定位 corrupted top size 越写者） */
+    {
+        static int ht_cnt = 0;
+        if (ht_cnt < 64 && val != 0 &&
+            va >= 0x5f9000ull && va < 0x5f9b20ull) {
+            printf("[HEAPTOP %d] va=%llx w=%d val=%llx pc=%llx el=%d\n",
+                   ht_cnt, (unsigned long long)va,
+                   is_write, (unsigned long long)val,
+                   (unsigned long long)user_e->pc, user_e->el & 3);
+            ht_cnt++;
+        }
+    }
+    /* r50 ⑩d：全局 0x5f38d8（abort 触发检查位）访问序列监视 */
+    {
+        static int g_cnt = 0;
+        if (g_cnt < 24 && va >= 0x5f38d0ull && va < 0x5f38e0ull) {
+            printf("[GFLAG %d] va=%llx pa=%llx w=%d val=%llx pc=%llx el=%d\n",
+                   g_cnt, (unsigned long long)va, (unsigned long long)pa,
+                   is_write, (unsigned long long)val,
+                   (unsigned long long)user_e->pc, user_e->el & 3);
+            g_cnt++;
+        }
+    }
     /* strcspn 位图取证：0x40107c（ld1 前栈位图）与 0x401098（ld1 后 v4/v5） */
     if ((user_e->el & 3) == 0 &&
         (user_e->pc == 0x40107cull || user_e->pc == 0x401098ull ||

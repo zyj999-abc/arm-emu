@@ -1,8 +1,9 @@
 /* boot_test.S — L3.1 引导协议层测试内核
  *
  * 仅使用解释内核已实现的指令子集（与 tools/enc_conformance.py 对拍过的编码）。
- * 由 clang(--target=aarch64) 汇编，tools/linkbin.py 完成重定位并产出裸 Image，
- * 链接在 0x80000（Linux Image text_offset 惯例）。
+ * 由 clang(--target=aarch64) 汇编，tools/linkbin.py 完成重定位并产出裸 Image。
+ * 链接基址 = ARMEMU_PHYS_BASE + Image 头 text_offset（linkbin 自动推导），
+ * 与 boot.c 的装载地址严格一致。
  *
  * 验证链路：
  *   1. 以 EL2 启动（引导层设置）→ 经 ERET 完成 EL2→EL1 降落

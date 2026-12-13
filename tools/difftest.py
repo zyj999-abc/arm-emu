@@ -1,20 +1,49 @@
 #!/usr/bin/env python3
 """difftest.py — C 内核 vs Python 参考模型 差分测试
 
-对每个程序：同一二进制分别交给 core/arm64.c（经 ctypes 桥）与 refmodel.py
-执行，比较 返回码/PC/寄存器/NZCV/输出/内存哈希，全部一致才通过。
+对每个程序：同一二进制分别交给 core/*.c（经 tools/simd_shim.c 暴露向量寄存器，
+build/libsimdshim.so）与 refmodel.py + simd_ref.py 执行，比较
+返回码/PC/X0-X30/V0-V31/NZCV/输出/内存哈希；非法指令要求两侧同判非法。
+程序可在 0x7FF0 写「进度标记」，失败时随差异一并打印以定位到块。
 """
 import ctypes
 import hashlib
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 import asm
-from refmodel import RefModel
+from refmodel import RefModel, RefError
 
-LIB = ctypes.CDLL(os.path.normpath(os.path.join(HERE, "..", "build", "libarmemu.so")))
+CC = os.environ.get("CC", "clang")
+PHYS = os.environ.get("BOOT_PHYS_BASE", "0x40000000")
+MEMMB = os.environ.get("BOOT_MEM_MB", "64")
+SHIM = os.path.join(ROOT, "build", "libsimdshim.so")
+TRACE_ADDR = 0x7FF0
+
+
+def _ensure_shim():
+    """TD-03：把 simd_shim.c 与 core/*.c 编入独立 .so（core 只读复用）。"""
+    srcs = [os.path.join(ROOT, "core", f) for f in ("arm64.c", "machine.c", "boot.c")]
+    srcs.append(os.path.join(HERE, "simd_shim.c"))
+    if os.path.exists(SHIM) and all(os.path.getmtime(s) <= os.path.getmtime(SHIM) for s in srcs):
+        return
+    cmd = [CC, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-fPIC", "-shared",
+           "-I" + os.path.join(ROOT, "core"),
+           "-DARMEMU_PHYS_BASE=" + PHYS, "-DARMEMU_DRAM_MB=" + MEMMB,
+           "-o", SHIM] + srcs
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+    with open(os.path.join(ROOT, "build", "simdshim_build.log"), "w") as f:
+        f.write(" ".join(cmd) + "\n" + r.stdout + r.stderr)
+    if r.returncode != 0:
+        raise RuntimeError("libsimdshim.so 构建失败，见 build/simdshim_build.log")
+
+
+_ensure_shim()
+LIB = ctypes.CDLL(SHIM, mode=ctypes.RTLD_GLOBAL)
 LIB.emu64_new.restype = ctypes.c_void_p
 LIB.emu64_new.argtypes = [ctypes.c_size_t]
 LIB.emu64_free.argtypes = [ctypes.c_void_p]
@@ -36,11 +65,17 @@ LIB.emu64_last_error.restype = ctypes.c_int
 LIB.emu64_last_error.argtypes = [ctypes.c_void_p]
 LIB.armemu_machine_default.restype = ctypes.c_void_p
 LIB.armemu_machine_default.argtypes = [ctypes.c_void_p]
-LIB.armemu_machine_free.argtypes = [ctypes.c_void_p]
 LIB.armemu_uart_putc.restype = ctypes.c_int
 LIB.armemu_uart_putc.argtypes = [ctypes.c_void_p, ctypes.c_char]
+LIB.emu64_simd_dump.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
 
 OUT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
+
+
+def _dump_fregs(e):
+    buf = (ctypes.c_uint8 * 512)()
+    LIB.emu64_simd_dump(e, buf)
+    return [bytes(buf[i * 16:(i + 1) * 16]) for i in range(32)]
 
 
 def run_c(blob, base=0x1000, memsize=1 << 20, push_char=None):
@@ -60,12 +95,15 @@ def run_c(blob, base=0x1000, memsize=1 << 20, push_char=None):
         "rc": rc,
         "pc": LIB.emu64_pc(e),
         "regs": [LIB.emu64_reg(e, i) for i in range(31)],
+        "fregs": _dump_fregs(e),
         "nzcv": LIB.emu64_nzcv(e),
         "out": outs,
         "err": LIB.emu64_last_error(e),
         "mem_sha": hashlib.sha256(
             ctypes.string_at(LIB.emu64_mem(e), LIB.emu64_memsize(e))).hexdigest(),
     }
+    mem = ctypes.string_at(LIB.emu64_mem(e), 0x8000)
+    res["marker"] = int.from_bytes(mem[TRACE_ADDR:TRACE_ADDR + 8], "little")
     LIB.emu64_free(e)
     return res
 
@@ -75,12 +113,34 @@ def run_py(blob, base=0x1000, memsize=1 << 20, push_char=None):
     if push_char is not None:
         m.machine.uart.putc(push_char)
     m.load(blob, base)
-    r = m.run(base)
-    return {"rc": 0 if r["pc"] == 0 else 1, "pc": r["pc"], "regs": r["regs"],
-            "nzcv": r["nzcv"], "out": r["out"], "err": 0, "mem_sha": r["mem_sha"]}
+    try:
+        r = m.run(base)
+        illegal = False
+    except RefError:
+        r = None
+        illegal = True
+    res = {
+        "rc": 0 if (r and r["pc"] == 0) else 1,
+        "pc": r["pc"] if r else -1,
+        "regs": r["regs"] if r else [],
+        "fregs": r["fregs"] if r else [],
+        "nzcv": r["nzcv"] if r else 0,
+        "out": r["out"] if r else [],
+        "err": 0,
+        "mem_sha": r["mem_sha"] if r else "",
+        "marker": int.from_bytes(m.mem[TRACE_ADDR:TRACE_ADDR + 8], "little"),
+        "illegal": illegal,
+    }
+    return res
 
 
 def compare(a, b):
+    ca_illegal = bool(a["rc"] == -1 or a.get("illegal"))
+    py_illegal = bool(b["rc"] == -1 or b.get("illegal"))
+    if ca_illegal != py_illegal:
+        return ["legality(core=%s/%d py=%s)" % (a["rc"], a.get("err", 0), b["rc"])]
+    if ca_illegal:
+        return []                       # 双侧同判非法即一致
     diffs = []
     for k in ("rc", "pc", "nzcv", "out", "mem_sha"):
         if a[k] != b[k]:
@@ -88,6 +148,9 @@ def compare(a, b):
     for i, (x, y) in enumerate(zip(a["regs"], b["regs"])):
         if x != y:
             diffs.append(f"x{i}")
+    for i, (x, y) in enumerate(zip(a["fregs"], b["fregs"])):
+        if x != y:
+            diffs.append(f"v{i}")
     return diffs
 
 
@@ -107,8 +170,10 @@ def main():
         ra, rb = run_c(blob, push_char=push), run_py(blob, push_char=push)
         d = compare(ra, rb)
         tag = "PASS" if not d else "FAIL"
-        print(f"[{tag}] {f}  out={ra['out']}  nzcv={ra['nzcv']:#x}  pc={ra['pc']:#x}"
-              + (f"  diffs={d}" if d else ""))
+        extra = f"  marker={ra['marker']} vx_marker={rb['marker']}"
+        if d:
+            extra += f"  diffs={d[:12]}{'...' if len(d) > 12 else ''}"
+        print(f"[{tag}] {f}  out={ra['out']}  nzcv={ra['nzcv']:#x}  pc={ra['pc']:#x}{extra}")
         if d:
             bad += 1
     print(f"---- {len(files) - bad}/{len(files)} passed")

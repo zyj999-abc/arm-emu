@@ -169,7 +169,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", default="build/board.dtb")
     ap.add_argument("--mem-mb", type=int, default=64)
-    ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000 random.trust_cpu=on random.trust_bootloader=on")
+    ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000 random.trust_cpu=on random.trust_bootloader=on norandmaps")
     a = ap.parse_args()
     blob = build(a.mem_mb * 1024 * 1024, a.bootargs)
     with open(a.o, "wb") as f:

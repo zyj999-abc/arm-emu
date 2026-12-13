@@ -13,7 +13,9 @@
 #include "arm64.h"
 #include "machine.h"
 
-#define MEM_SIZE   (256 * 1024 * 1024u)   /* 256MB 客户机内存 */
+/* 后备内存必须覆盖 DTB /memory 声明：PHYS_BASE + DRAM_SIZE。
+ * 二者由 arm64.h 引导装载契约与 Makefile BOOT_MEM_MB 同步（-D 覆盖）。 */
+#define MEM_SIZE   (ARMEMU_PHYS_BASE + ARMEMU_DRAM_SIZE)
 #define MAX_INSNS  (10u * 1000 * 1000)
 
 static char outbuf[65536];
@@ -84,7 +86,7 @@ int main(int argc, char **argv) {
     uint64_t entry = 0;
     if (armemu_boot_setup(e, img, img_sz, dtb, dtb_sz, &entry) != 0)
         return fail("boot setup");
-    if (entry != info.text_offset) return fail("entry != text_offset");
+    if (entry != info.entry) return fail("entry != PHYS_BASE+text_offset");
 
     /* 3. 运行并断言 UART 输出 */
     int rc = emu64_run(e, entry, MAX_INSNS);

@@ -14,7 +14,8 @@
 | M3 · **L3.2-B 真实内核横幅** | ✅ | 2026-12-02 05:38 | `milestone-l3.2b-banner` |
 | M4 · 内核语义深挖（r4–r23） | ✅ 批次 | 2026-12-02 | — |
 | M5 · L3 收尾（Run /init） | ✅ | 2026-12-03 | `milestone-l3-userland` `milestone-l3-console` |
-| M6 · **L4 真实用户态** | 🔄 在途（r49 停点 pc=0x4010a4，TBL 未实现） | 2026-12-04 起 | 达成后打 `milestone-l4-userland` |
+| M6 · **L4a 真实 Debian 用户态** | 🚩 tag `milestone-l4-userland`@e499bfd；当前 HEAD 同脚本未稳定复现（停点 pc=0x400404） | 2026-12-04 起 | `milestone-l4-userland` |
+| M7 · **技术债与可复现基线** | 🔄 本轮收口（TD-01/02/05/06；SIMD 差分 TD-03、perf 分支 TD-04 待定） | 2026-12-13 | — |
 
 ## M0 · L1 AArch64 解释内核 + L2 设备模型
 - C 内核 + Python 独立参考模型 + clang 官方编码对拍，三实现互为基准；差分 9/9、编码 53/53、单元 failures=0。
@@ -43,7 +44,7 @@
 - 待闭环（下一接棒点）：init `write` 输出仍未上串口——tty 写路径为中断驱动 TX（PL011 TXIM/TXRIS + GIC），模拟器侧未实现；console 打开（无 "unable to open an initial console" 警告）与 pl011 probe（`no DMA platform data` 行）均已实证。
 - 证据：build/boot-r29a/b/c.log（三次 CLI boot 对比：PID/CID 修复前后、fd dup 前后）、tests/test_core.c（test_pl011_pidcid/test_esr_far_encoding）、tools/init.S、tools/diag_r28.c、提交 e7878ae/11a77a1/5801b04。
 
-## M6 · L4 真实用户态（在途，r24–r49 主线）
+## M6 · L4a 真实 Debian 用户态（在途，r24–r50 主线；L4b Android 自 M11 起）
 目标：自研机器上运行**真实 Debian arm64 busybox-static 用户态**（execve 深入 libc），验收串口出现 `L4-REAL-USERLAND`（tools/init-l4.sh）。
 
 代表性闭环链（全程实测、双向单测入库、`make check` 全绿）：
@@ -59,6 +60,17 @@
 
 当前停点与下一接棒点见 docs/HANDOFF.md 第 4 节 r49/r50。
 证据：build/boot-r*/*.log、tools/diag_rXX.c、提交 f867a02 / 9d4b85f / cf9eb2e4 / 35daa014 / 3a381102 / 5b7097e4 / 1f99dd6c / 8dd6c866 / a64aae79 / 257150fa。
+
+## 后续里程碑（M8–M13，规划见 docs/PLAN-NEXT.md §5）
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| M8 · L4a | Debian 精简 rootfs + shell 完整 init 序列 | ⬜ |
+| M9 · 设备模型改造 | SP804 迁址、DRAM ≥1GiB、virtio-mmio/net、DIY framebuffer | ⬜ |
+| M10 · JIT 原型 | 线程化解释 → 块级 TCG v1 + SMC 页失效 | ⬜ |
+| M11 · L4b | ACK 内核 + GSI + binder | ⬜ |
+| M12 · L5 | root + Frida | ⬜ |
+| M13 · 反检测与度量 | 指纹对齐 + 性能落地 | ⬜ |
 
 ## 工程纪律（沿用）
 三实现互为基准；「理论上能跑」不算完成，必须有本机可复现实测；每修一处补双向单测（taken true/false、sf 0/1）；改 C 必重编 libarmemu.so 与 CLI 与探针；所有改动限定项目目录内。

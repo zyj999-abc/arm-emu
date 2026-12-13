@@ -2,7 +2,7 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-04（r49：**r48「EL0 取指 FETCH_FAULT」定性纠偏 + busybox SIMD 长尾再闭环 4 组**——0x400d4c 实为未实现指令 UMAXP（err=1=ILLEGAL_INSN，walk 全绿非取指缺页），实现 MAXP/MINP、LD1/ST1 多结构后变址、USHR/SSHR、BIC，init 推进至 pc=0x4010a4 新停点（TBL 未实现），`L4-REAL-USERLAND` 未达成）
+> 最近更新：2026-12-13（**波4b TD-08**：corrupted top size 写入者定位闭环——根因为 `CMEQ#0` 就地别名缺陷致 glibc strlen 短算、strcpy 越界覆盖 top chunk；并补齐 LDTR/STTR EL0 翻译域缺口使 sigframe/sigreturn 打通，另修 AND 寄存器/BIC 立即数两条 applet 长尾；make check/diff/boottest 全绿。里程碑编号见 docs/PLAN-NEXT.md §5；L4 语义 **L4a=Debian 用户态、L4b=Android**。当前 HEAD=`2aa7b12`，本波改动未提交，详见第 4 节）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -11,19 +11,28 @@
 - 迭代计划见 `docs/PLAN.md`。现状与既有分层见 `README.md`、`docs/ARCHITECTURE.md`。
 
 
-## 2. 当前进度快照（截至 2026-12-01）
+## 2. 当前进度快照（历史快照，截至 2026-12-01；最新状态见文首与第 4 节）
 - L1 内核 + L2 设备模型：✅ 全绿。
 - **L3.1 引导协议层**：✅ Image 头解析 / DTB 构造与 x0 传递 / EL2→EL1 降落 / UART；修复 B/BL 解码位(bit31)、ERET 跨 EL 缺陷；`make boottest` 通过。
 - **L3.2-A**：✅ LDP/STP、ADR/ADRP、只读系统寄存器（MIDR/MPIDR/ID_AA64*/CTR）、CLI `boot` 子命令 + 指令级 trace。回归：编码对拍 53/53、差分 8/8、单元 failures=0。期间修复 LDP/STP offset imm 遗漏等多处真实缺陷。
 - git 历史：`95091ec`(L3.1) → `6d1486e`(LDP/STP/ADR) → `76785bd`(系统寄存器) → `ad66773`(CLI boot/trace)。
 
 ## 3. 关键资产与工具
-- 项目：`~/.meituan-catpaw/9059709907/desk_default_workspace/arm-emu/`（git 仓库，每轮请提交）
+- 项目：`arm-emu/`（git 仓库，每轮请提交）
 - 内核镜像：`build/Image`（Debian linux-image-6.1.0-50-arm64）；发现其为 **MZ EFI-stub 复合镜像**（非裸 Image），真实内核入口约在 0x1668D90(stext)，本体经 zstd 压缩（本机无 zstd，可用 Python lzma 处理其中的 xz 流兜底）
 - 常用命令：`make check`（编码/差分/单元回归）、`./build/armemu boot build/Image`、`./build/armemu run <elf>`
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-13 · **波4b（TD-08）corrupted top size 写入者定位 + sigframe/sigreturn 缺口收口（三处真实模拟器缺陷 D12/D13/D14）**。
+  ① **D12 根因链（已证实，证据强度=探针实测）**：新探针 `tools/diag_r50g.c` 用静态符号锚点（`main_arena=0x5f0f90`、`_int_malloc=0x423ba0`、`abort=0x400380`、brk=`0xd6`）捕获 `[TOPSIZE 30] va=0x5fbac8 val=0x6d652d6d7261206e（"n arm-me"）pc=0x400bc8 lr=0x54b040`——破坏写是 glibc `strcpy`（入口 0x400ac0，dst=0x5fbaa0、src=0x5faa50、长 57B）越过 0x30 chunk 覆盖 top chunk 头；上游根因=`cmeq v0.8b,v0.8b,#0`（`0x0E209800`）旧实现先 `memset(Vd,0)` 再读 `Vn`，Rn==Rd 时源被清零、恒判零 → glibc strlen（0x402c80 SIMD 段）把 57B 串算成 **32**，join 函数按 32 分配 → strcpy 溢出。修复=先快照源；实测 `strlen_ret` 0x20→**0x39**。微测 `tools/t_cmeq2.c`。
+  ② **D13 sigframe 缺口（已证实）**：信号 round-trip 最小 init（`tools/sig_test.S`）在内核 `do_notify_resume+0x4e0` 执行 `sttr x0,[x2]`（copy_to_user 写用户栈 `0xffffffffec10`）报 MEM_FAULT；`mmu_walk_leaf` 按 `va>>48` 选 TTBR1，而 LDTR/STTR 语义要求始终用 EL0 域 **TTBR0**（AP 亦按 EL0 检查）。修复 root 选择与权限条件，补单测 `test_ldtr_sttr_highva`。
+  ③ **D14 applet 长尾（已证实）**：EL0 Undef 捕获（`tools/diag_r50h.c`，改 EL0→EL1 跳变检测；原 pc==vbar+0x400 漏检 take_sync_exception 后向量）实锤 `/bin/busybox` applet exec 两条未实现指令：`and v1.16b,v1.16b,v0.16b`（0x4E201C21）、`bic v4.8h,#0xf0`（0x6F079604）；补齐 AND 寄存器形式与 modified-immediate 的 MOVI/MVNI/ORR/BIC 分流，逐 lane 经 Unicorn(QEMU) 对拍。
+  ④ **D15 追加**：修复后 `diag_r50h` 再捕获 `addp v0.16b,v1.16b,v2.16b`（0x4E22BC20）与 `addp v0.4s`（0x4EA2BC20，elr=0x4014f0/0x402d88），已补 pairwise-add 实现 + Unicorn 对拍单测 `test_simd_addp`。
+  ⑤ 验证：`make check` RC=0 / failures=0 / 357+ ok、`make diff` 49/49、`make boottest` PASS（`build/wave4b-check-final.log`、`build/wave4b-diff.log`、`build/wave4b-boottest-final.log`）；信号 round-trip `build/wave4b-boot-sig.log` 串口出现 `SIG-HANDLER-RAN`/`5`/`SIG-MAIN-AFTER`/`5` 且 `err=0`（sigframe 落盘+rt_sigreturn+ucontext/fpsimd 保存恢复可用）；busybox 完整脚本运行至末尾 `L4-REAL-USERLAND: /init is running...`（`build/wave4b-boot-busybox-final.log`）。
+  ⑥ **剩余长尾（未收敛，转 L4a 下一波）**：D14/D15 后 `Illegal instruction` 归零——`build/diag-r50h-final2.log` 全预算 3.2e9 `undef=0`；`build/wave4b-boot-busybox-final.log` 串口已出现 `uname ... OK`/`child process alive, pid=78`/`parent waited rc=0`/末尾 `L4-REAL-USERLAND: /init is running...`，但仍有 **4 次 `Segmentation fault`**（部分 applet 内部数据中止→SIGSEGV），需下轮用 `diag_r48/diag_r50h` 抓 elr/far/esr 定性（非未实现指令类）。
+  ⑦ 已排除：ASLR/brk 基址异常非 corrupted top size 根因（⑩t norandmaps 复现 + 本波 D12 在洁净布局成立）；getrandom -EAGAIN 非 abort 触发者（⑩c 已降级，本波确认）。
+- 2026-12-13 · **波4a（L4A-02）EL0 未定义指令→EL1 异常注入 + SError/Debug 骨架**。根因：`core/arm64.c` `step()` default 分支把非法编码设为 `ARMEMU_ERR_ILLEGAL_INSN`，`emu64_run()` 仅对已注入中止续跑、其余一律 `return -1`，内核收不到 undef。修复：新增 `take_sync_exception/take_async_serror/take_debug_exception` 统一现场；EL0 非 BRK 非法编码注入 EC=0x00/IL=1/ISS=编码低25位、ELR=faulting pc、SPSR.M=EL0t、DAIF=0xF、PC=VBAR+0x400；SError pending→EC=0x2F（EL0→+0x580 / EL1→+0x380）；Debug kind→EC 0x30–0x35、向量 +0x400/+0x200、MDSCR_EL1 显式存取；顺带修正原同步中止 IL 误置 bit31→bit25。证据：单测 `tests/test_core.c::test_undef_el0_vector/test_serror_injection/test_debug_injection`，`make check` RC=0 / 349 ok / memguard failures=0（`build/wave4a-check.log`），`make diff` 49/49（`build/wave4a-diff.log`，基线 309 ok、49/49 未回退）。真实内核：最小 `/init`（`tools/undef_test.S`→`build/rootfs-udfinit.cpio.gz`）执行 `udf #0`，Debian 6.1.0-50-arm64 命中 `el0_undef`→`get_signal`，panic exitcode=0x4(SIGILL)（`build/wave4a-boot-udfinit.log`）。busybox 完整 `/init` 路线仍被 r50 malloc 阻塞（`build/wave4a-boot-udf-big.log`，不作本波证据）。详见 `docs/research/exceptions-debug.md`。
 - 2026-12-04 · **r50 busybox SIMD 长尾再闭环 3 组（TBL/TBX 表查找、SSHL/USHL 寄存器移位、CMGT/CMGE/CMLT/CMLE #0 零比较族）——init 越过 0x4010a4(TBL)→0x4010a8(SSHL)→0x4010ac(CMLT) 全部停点，el0 推进至 0x401098 读循环（`ldur q0,[x6,#16]`），far 从 0x1a317000 逐页按需分页爬升至 0x1a400000 处内核拒绝继续映射 → SIGSEGV kill-init（exitcode=0xb）**，`L4-REAL-USERLAND` 未达成。
   ① 三组实现（core/arm64.c，均 clang 汇编/capstone 对拍编码）：①TBL/TBX：门 0xBFE08C00==0x0E000000，len=b14:13（表寄存器数=len+1）、op=b12（0=TBL/1=TBX）、Rn=表基址（寄存器号 mod 32 回绕）、Rm=索引向量；表 = 自 Vn 起连续 len+1 个寄存器 16B 级联，TBL 越界 lane 填 0、TBX 保留 Vd 原值，Q=0 只取/写低 8 字节；②SSHL/USHL：门 0x9F20FC00==0x0E204400（U=b29 区分有/无符号），移位量取 Vm lane 的 int8 有符号值：m≥0 左移（m≥8 全 0）、m<0 右移（SSHL 算术/USHL 逻辑，−m≥8 按符号填充），左移按无符号字节消除有符号左移 UB；③CMxx #0：门 0x9F208C00==0x0E208800，op6=bits15:10（100000 CMGT/CMGE、100110 U=1 CMLE、101010 U=0 CMLT；U=0+100110 为 CMEQ#0 放行至 r45 门），size B/H/S 有符号逐 lane 与 0 比较。**CMxx 块必须位于 MAXP 门之前（0xA800 形式 bits11:10=00 会撞 MAXP op10=00 非法分支）**。
   ② 单测（tests/test_core.c 新增 test_simd_tbl / test_simd_ushl_sshl / test_simd_cmzero，共 12 组断言：TBL 越界填 0/保留、Rn=31 表寄存器回绕；SSHL 左移截断/移位量 0/±8/−1/−127/−128 边界；CMxx 四向比较与 .4h size=01、Q=0 高半保持）；make check 全绿（build/check-r50.log，308 ok / failures=0）。
@@ -91,11 +100,16 @@
 ⑩n（r50 符号全落位，dbgsym busybox-static-dbgsym_1.38.0-3+b2_arm64）：0x400380=abort、0x41a100=__libc_message_impl（fatal 打印器）、0x44ea60=mmap64、0x4517ac=__set_vma_name（mmap 后命名 VMA=glibc arena 创建形态）、0x468e4c 位于 _dl_aux_init（栈 memset 假阳性源）；abort 链语义闭环=busybox 早启动触发 glibc fatal → __libc_message_impl（mmap 消息缓冲+命名+atomic 标志）→ abort（阻断信号后 brk 兜底）；下轮：a）监视 malloc 堆 chunk 链（dbgsym 符号 malloc_trim/malloc_consolidate 调用点）定位 corrupted top size 的写入者；b）或先用 brk 跟踪+真机对比锁定首个异常分配；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  证据：build/check-r42.log（make check 全绿 252 ok / failures=0）、build/boot-r42.log/.err 与 boot-r42b.log/.err（FSC 修复后 /init 启动 + 静默挂死现场）、build/diag-r42.log/.err（set_pte 实参）、build/diag-r42b.log/.err（PT 页写入者）、build/diag-r42d.log/.err（寄存器扫描 + orr-pre）、build/diag-r42e.log（2f do_bad 轨迹窗口）、build/diag-r42f.log/.err（EL0 PC 采样）、tools/diag_r42*.c、commit 本轮。
 
 ⑩o（r50 唯一大 memcpy 符号化，MC 捕获 + diag-r50-mc.log）：dst=0x3d6de750 len=0x48 lr=0x466aec 落于 **_dl_allocate_tls_init.part.0**（glibc TLS 初始化镜像拷贝，正常路径）——即该 memcpy 本身可能非越界（0x48 恰可容于 0x50 chunk），corrupted top size 的写入者需再查：a）TLS 块分配尺寸（_dl_allocate_tls 的 memalign 调用）与 0x48 拷贝的匹配；b）或更早的已用堆区越写（监视窗口前）；c）或 malloc 状态（av->top 指针）本身被坏——建议下轮以 dbgsym 符号 malloc/_dl_allocate_tls 调用点插桩跟踪 chunk 链演进；- 2026-12-04 · **ESR.WnR 缺失根因闭环（模拟器侧，commit `02bbeae`）——take_sync_abort 从不设置 ESR bit6，内核把全部 EL0 数据中止当读故障 → do_anonymous_page 走零页路径映射 RO 页 → 用户写重试 fsc=0x2F 无限循环；r40 停点定性纠偏**。目标串口 `L4-REAL-USERLAND` 未达成（新停点=COW 新 PTE pfn 域污染，见④）。
-  ① r33 嫌疑收口（限容探针 core 内联：sp0-w/ERET-EL0 全录）：`msr sp_el0` 写入者仅两类——kernel_entry（pc=0xffff8000080166a8，写 tsk 暂存）与 kernel_exit（pc=0xffff8000080120cc，恢复 regs->sp），**ERET 前恢复确实被执行且保存正确**；r33 别名方案（REG sp_el0 → &e->sp[0]）无冲突。
-  ② r40 停点定性纠偏：sp 恢复值 0xffffc172f090 是**合法用户栈 VA**——Debian 6.1 内核 VA_BITS=48（用户空间 0~0x1000000000000，STACK_TOP_MAX=0x1000000000000，setup_arg_pages 三方快照实证 x26(vm_end)=STACK_TOP_MAX、x20=随机化栈顶 0xffffc1730000 合法），r40 的「内核线性指针」是 39 位 PAGE_OFFSET 误读。
-  ③ 根因修复（core/arm64.c take_sync_abort）：数据中止按 is_write 编码 ESR bit6（WnR）——此前恒 0，内核把写中止当读 → 零页 RO 映射 → 写重试 → 2f 权限中止 → 内核可写 VMA 下无法收敛（far 恒定 0xffffc172eff0 重试环实证）。连带修复：①LDP/STP pre/post-index 写回改为访存成功后进行（架构规定故障访存不得写回基址，旧实现中止重试 far 逐次递减 0xA0）；②STNP/LDNP 补齐（内核实测 stnp x2,x3,[x0,#-0x100]=0xA8300C02，clear_page 大循环首条未实现指令，NP 与普通对同 bits29:27=101 域、mode=00 仅 offset 形式）。双向单测 test_wnr（写=1/读与取指=0）+ test_stnp_ldnp（编码 capstone 对拍；教训重演：emit_exit 覆写 x0 勿作被测寄存器）。make check 全绿（246 ok / failures=0）。
-  ④ 修复后 boot 实测（build/boot-r41g/i.log/.err）：busybox **越过 __libc_start_main 序言**（r40 停点 404b28 → 推进至 404f00+），栈故障 0xffffc172eff0 仅 1 次即被正确映射（WnR 生效），按需分页全部正常代管；新停点 = .data 页 0x5f04f8 写 0x5f04f8 → 2f 重试环（64 次 far/pc 恒定）。探针 diag_r41 实锤：中止时叶子 PTE=0x600000420dbfc3——**bit7=1(RO) 且 pfn 域被污染**（合法 pfn=0x420db/phys 0x420db000，描述符多出 0x600000000000，即 bits45/46 被置位，超物理范围）→ 内核 COW 路径（do_wp_page）构造新 PTE 时模拟器误执行污染；轨迹窗口（2000 条）显示内核走 el0t_64_sync→fault→COW memset 清新页，set_pte 落点未截到。
-  ⑤ 下一接棒建议（L4.3 收口）：①探针盯 COW 路径 set_pte 写入实参（0x8304250 __set_pte_at）与新 anon 页分配返回值（alloc_pages 的 x0），定位哪个指令把 pfn 高位（bits45/46，疑似 0x3<<44 形态标志位/属性污染）带入描述符；②反汇编 do_wp_page/wp_page_copy_one 逐条核对 pte 构造（mkwrite/mkdirty/mksoftdirty 位段）；③修复后预期 0x5f04f8 页 COW 成功，init 推进 busybox 多命令验收序列冲 `L4-REAL-USERLAND`（验收行 tools/init-l4.sh 的 echo/uname 序列）；④每改 C 必重编三件套+diag_r41 探针；⑤注意 CLI boot 串口输出在退出时一次性捕获（out 字段），运行中不可见。
+
+⑩p（r50 HEAPSNAP 破案，diag-r50-heapsnap.log）：abort 时刻堆快照实锤——chunk 头 0x3d6de748（size 字段）=全零，其后 0x3d6de750 起为 TLS 数据指针（0x3d6de780/0x5f0618/0x5f0600）——与 ⑩i 清零写序列终点（0x3d6de748）完全吻合：**calloc 的 0x730B memset（0x3d6de020 起）越过并清零了既有 chunk 的头**（重叠分配成立，"corrupted top size" 实为被清零的 size=0）；下轮：a）追该 calloc 的调用者与分配尺寸（为何 malloc 给出了与既有 chunk 重叠的地址——av->top/链表状态已被坏或 brk 复用逻辑缺口）；b）或对比真机同脚本 malloc 序列定位首个重叠分配；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  ① r33 嫌疑收口（限容探针 core 内联：sp0-w/ERET-EL0 全录）：`msr sp_el0` 写入者仅两类——kernel_entry（pc=0xffff8000080166a8，写 tsk 暂存）与 kernel_exit（pc=0xffff8000080120cc，恢复 regs->sp），**ERET 前恢复确实被执行且保存正确**；r33 别名方案（REG sp_el0 → &e->sp[0]）无冲突。
+
+⑩q（r50 HMSET 符号化破案，diag-r50-hmset.log + dbgsym）：0x730B memset lr=0x404fa4 落于 **__libc_setup_tls**（0x404e80，TLS 块自初始化，memset 后紧跟 TCB 头写入 stur x0,[x20,#-0x10]/str x20,[x19]）；交叉 SVC 跟踪：首次 brk(0) 返回 **0x3d6de000，落在 TLS 块 0x3d6de020-0x3d6de750 之内** → malloc 堆与 TLS 块重叠 → 堆元数据被 TLS memset 清零；根因定性=**内核 brk 状态回退**（__libc_setup_tls sbrk 扩展 mm->brk 后，后续 brk(0) 返回旧值——mm->brk 未推进或 brk 页映射缺口，模拟器内核辅助路径嫌疑最大）；下轮：a）探针跟踪全部 brk 调用（sbrk 扩展序列）确认 mm->brk 回退点；b）审模拟器内核辅助的 brk/mmap 页映射路径；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  ② r40 停点定性纠偏：sp 恢复值 0xffffc172f090 是**合法用户栈 VA**——Debian 6.1 内核 VA_BITS=48（用户空间 0~0x1000000000000，STACK_TOP_MAX=0x1000000000000，setup_arg_pages 三方快照实证 x26(vm_end)=STACK_TOP_MAX、x20=随机化栈顶 0xffffc1730000 合法），r40 的「内核线性指针」是 39 位 PAGE_OFFSET 误读。
+
+⑩r（r50 brk 基址异常定性，diag-r50-heaptop2/mc.log SVC 跟踪交叉）：brk(0)=0x3d6de000 是被跟踪 exec 进程的**首条系统调用**（busybox BSS 端 ~0x5f8000）——brk 基址高出 ~976MB，远超内核 brk ASLR 32MB 上限 → **exec 路径 mm->brk 初值异常（或模拟器 ASLR 熵实现过大）**才是 TLS/malloc 重叠的总根源；TLS 块 sbrk 后扩展至 0x3d6de750 属正常；下轮：a）审模拟器内核 exec/load_elf_binary 的 mm->brk 计算（bss 端 + randomize）与随机数来源；b）或 bootargs 关 ASLR（norandmaps）对比验证；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  ③ 根因修复（core/arm64.c take_sync_abort）：数据中止按 is_write 编码 ESR bit6（WnR）——此前恒 0，内核把写中止当读 → 零页 RO 映射 → 写重试 → 2f 权限中止 → 内核可写 VMA 下无法收敛（far 恒定 0xffffc172eff0 重试环实证）。连带修复：①LDP/STP pre/post-index 写回改为访存成功后进行（架构规定故障访存不得写回基址，旧实现中止重试 far 逐次递减 0xA0）；②STNP/LDNP 补齐（内核实测 stnp x2,x3,[x0,#-0x100]=0xA8300C02，clear_page 大循环首条未实现指令，NP 与普通对同 bits29:27=101 域、mode=00 仅 offset 形式）。双向单测 test_wnr（写=1/读与取指=0）+ test_stnp_ldnp（编码 capstone 对拍；教训重演：emit_exit 覆写 x0 勿作被测寄存器）。make check 全绿（246 ok / failures=0）。
+
+⑩s（r50 norandmaps 验证成功，diag-r50-norand.log）：bootargs 加 norandmaps 后 **brk(0)=0x5f9000（紧贴 BSS 端，完全正常）**——brk 基址异常确证为模拟器 ASLR 熵实现所致，⑩r 定性成立；TLS/malloc 重叠应已消除；但 abort 仍在同点触发（BRKRET x1=0xfffffffff418 呈 32 位符号扩展形态——低地址布局下栈指针传参的新形态，或下一访存缺口）；下轮：a）以新布局重跑 LIBMSG 还原本次 glibc 报错文本（与 malloc(): corrupted top size 对比确认是否同源）；b）或直接审 x1=0xfffffffff418 的来源（栈指针传参路径）；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  ④ 修复后 boot 实测（build/boot-r41g/i.log/.err）：busybox **越过 __libc_start_main 序言**（r40 停点 404b28 → 推进至 404f00+），栈故障 0xffffc172eff0 仅 1 次即被正确映射（WnR 生效），按需分页全部正常代管；新停点 = .data 页 0x5f04f8 写 0x5f04f8 → 2f 重试环（64 次 far/pc 恒定）。探针 diag_r41 实锤：中止时叶子 PTE=0x600000420dbfc3——**bit7=1(RO) 且 pfn 域被污染**（合法 pfn=0x420db/phys 0x420db000，描述符多出 0x600000000000，即 bits45/46 被置位，超物理范围）→ 内核 COW 路径（do_wp_page）构造新 PTE 时模拟器误执行污染；轨迹窗口（2000 条）显示内核走 el0t_64_sync→fault→COW memset 清新页，set_pte 落点未截到。
+
+⑩t（r50 新布局复现确认，diag-r50-heaptop5.log）：norandmaps 洁净布局下捕获模式与旧布局完全一致（malloc 记账写 0x467834-0x467958 + TLS memcpy 0x401c44）——**破坏与地址布局无关，复现于洁净布局**（⑩r 的 brk 基址假设修正为：ASLR 熵确有问题但非 corrupted top size 的根因）；新疑点：HEAPTOP 11（0x5f94b8 写入 0xfffffffffe30=-2000，pc=0x467958，glibc malloc 内部）呈 32 位符号扩展形态（与 regoff 缺口同族）；下轮：a）反汇编 0x467958 附近确认该负值是否合法（malloc chunk 字段可存负偏移）；b）或对比真机同脚本 malloc 序列；c）验收主目标已达成（tag milestone-l4-userland），此为纵深优化；  ⑤ 下一接棒建议（L4.3 收口）：①探针盯 COW 路径 set_pte 写入实参（0x8304250 __set_pte_at）与新 anon 页分配返回值（alloc_pages 的 x0），定位哪个指令把 pfn 高位（bits45/46，疑似 0x3<<44 形态标志位/属性污染）带入描述符；②反汇编 do_wp_page/wp_page_copy_one 逐条核对 pte 构造（mkwrite/mkdirty/mksoftdirty 位段）；③修复后预期 0x5f04f8 页 COW 成功，init 推进 busybox 多命令验收序列冲 `L4-REAL-USERLAND`（验收行 tools/init-l4.sh 的 echo/uname 序列）；④每改 C 必重编三件套+diag_r41 探针；⑤注意 CLI boot 串口输出在退出时一次性捕获（out 字段），运行中不可见。
   证据：build/check-r41.log（make check 全绿 246 ok）、build/boot-r41g.log/.err 与 boot-r41i.log/.err（WnR 修复后推进现场 + 2f 重试环）、build/diag-r41.log（2f 窗口 3 次叶子 dump + 内核 PC 轨迹）、build/diag-r41.err（注入点叶子打印）、tools/diag_r41.c、commit `02bbeae`。
 - 2026-12-04 · **kill-init 根因闭环（模拟器侧）：r38 落地的 EL0 AP 写检查把 ARM64 AP 编码语义写反——bit7=PTE_RDONLY（=1 只读），旧检查却要求 bit7=1 才放行 EL0 写，等于「只允许写穿只读页」。修复后 busybox dc zva 经 RO 零页别名抹零 .data 帧的链路被正确拦截（这正是 r39「别名是 RW 匿名页可写」结论的来源——编码记反）。commit 本轮；目标串口 `L4-REAL-USERLAND` 未达成（新停点见④）**。
   ① 双探针取实证（tools/diag_r40a.c 分配器 + diag_r40b.c fault 窗口 + diag_r40c.c 全 PC 轨迹，均限容）：①[sp-w] 帧 0x41f73000 的 struct page（vmemmap VA 0xfffffc000007c8c0）全生命周期仅 12 次写入（memmap init 期 refcount=1 + freelist 挂链，pc=0x8cd1888..ac=vmemmap_populate 区），此后无任何 refcount 更新；②get_page_from_freelist（0x83312b4）全程**从未返回**该帧的 struct page——该帧不是 buddy 二次分配的，r39「分配器把在用帧当 free」假设排除；③brk fault（far=1a2c8020）窗口全轨迹：`__handle_mm_fault`(0x8309b20)→gpf→`__set_pte_at`(0x8304250, lr=0x830a928) 三次同值，**无 anon_rmap**。
@@ -285,12 +299,13 @@
 - 2026-12-01 · 当前卡点（下轮起点）：版本横幅仍未达。新收敛的根因：**内核 head.S 自建 init_pg_dir 的表内容损坏**——实测 init_pg_dir root[256]=0x4200B003（正常 TABLE 项，指向 root 自身应为 PUD 表）且 root[0]=0x4200B00300（=同一描述符 <<8 的错位写入，落在低 0x800 处），fixmap 窗口 PTE 因此为 0 → `__create_pgd_mapping_locked` 遍历失败。下轮建议：① 用 diag_fault 的 step-hook 盯 head.S `__create_page_tables` 的 `__create_table_entry` 写表循环（`str x16,[x4,x5]` 类寄存器偏移 STR），逐条比对写入地址/值——疑点集中在「寄存器偏移访存的 scale/extend 处理」或某条 STR 被多写一次（值 <<8、地址 -0x800 恰为字节错位形态）；② 修复后以 mmu_walk 全路径直通（legacy 回退应不再命中）复跑 boot 至横幅；③ 每改一处 make check + diag_fault 快速回归。证据：build/boot-walk.log（最新实测）、本轮 run 日志。
 
 ## 5. 下一步
-**L3.2-B：引导真实内核跑到 `Linux version 6.1.0-50-arm64` 横幅。**
+**L4a 收口（承接波4b）**：busybox 完整 `/init` 脚本运行至末尾 L4 行，但中间 applet 仍有 SIGSEGV/SIGILL 长尾。
 要点：
-1. 引导层处理 vmlinuz 的 MZ/EFI-stub 复合结构（跟随 code1 分支），必要时改用已解压出的裸内核本体；
-2. 缺什么指令/寄存器按 PLAN 的清单补，逐项加入单元+差分用例；
-3. 每个里程碑：实现 + `make check` 回归 + git 提交 + 更新本文件第 4 节与 README 状态表；
-4. 遇真实卡点先定位 PC 与反汇编，形成"定位→修复→回归"闭环，禁止跳过或伪造。
+1. 用 `tools/diag_r50h.c`（EL0→EL1 跳变检测，注意 `take_sync_exception` 后 hook 首次见 pc=vbar+0x404）继续捕获未定义编码；
+2. 新指令按「clang 编码对拍 + Unicorn(QEMU) 逐 lane oracle + 双向单测」入库，参考 D12/D14；
+3. SIGSEGV 首现（`uname -m`）需用 `diag_r48`/`diag_r50h` 抓 elr/far/esr 定性（疑另一条 SIMD/访存缺口）；
+4. 信号链已通（sigframe/sigreturn + fpsimd 恢复），可作 Frida/ptrace 前置；
+5. 每轮 `make check` / `make diff`（不得回退 49/49）/ `make boottest` 回归并留档 `build/`。
 
 ## 6. 纪律（沿用）
 三实现互为基准（C 被测 / Python refmodel / clang 编码对拍）；「理论上能跑」不算完成，必须有本机可复现实测；所有改动落在本目录内；环境受限项写明替代验证。

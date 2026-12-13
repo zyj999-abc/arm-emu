@@ -4,20 +4,27 @@ CC      ?= clang
 CFLAGS  ?= -std=c11 -O1 -g -Wall -Wextra
 LDFLAGS ?=
 
+# ---- 引导装载契约（唯一可调参数；须与 core/arm64.h 默认值一致）----
+# Image 装载地址 = BOOT_PHYS_BASE + Image 头 text_offset
+# DTB /memory size = BOOT_MEM_MB，后备 memsz >= PHYS_BASE + DRAM_SIZE
+BOOT_PHYS_BASE ?= 0x40000000
+BOOT_MEM_MB    ?= 64
+ARMEMU_CPPFLAGS = -DARMEMU_PHYS_BASE=$(BOOT_PHYS_BASE) -DARMEMU_DRAM_MB=$(BOOT_MEM_MB)
+
 CORE    := core/arm64.c core/machine.c core/boot.c
 HDRS    := core/arm64.h core/arm64_internal.h core/machine.h
 TESTBIN := build/test_core
 LIB     := build/libarmemu.so
 CLI     := build/armemu
 
-.PHONY: all test diff enc check cli boottest dtb clean
+.PHONY: all test diff enc check cli boottest dtb audit clean
 all: $(TESTBIN) $(LIB)
 
 $(TESTBIN): $(CORE) tests/test_core.c core/arm64.h
-	$(CC) $(CFLAGS) -o $@ $(CORE) tests/test_core.c $(LDFLAGS)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -o $@ $(CORE) tests/test_core.c $(LDFLAGS)
 
 $(LIB): $(CORE) core/arm64.h
-	$(CC) $(CFLAGS) -fPIC -shared -o $@ $(CORE)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -fPIC -shared -o $@ $(CORE)
 
 # 注意：cgo 需要 CGO_ENABLED=1 且本机无 gcc，用 clang 作为 C 编译器
 $(CLI): $(LIB) cli/main.go cli/go.mod
@@ -36,7 +43,7 @@ enc:
 
 check: test diff enc dtb
 	python3 tools/fdt_check.py
-	$(CC) $(CFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c && ./build/test_memguard
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c && ./build/test_memguard
 
 # ---- L3.1 引导协议层验收 ----
 DTB      := build/board.dtb
@@ -44,20 +51,30 @@ TESTIMG  := build/test_kernel.bin
 
 dtb: $(DTB)
 $(DTB): tools/mkdtb.py
-	python3 tools/mkdtb.py -o $(DTB)
+	python3 tools/mkdtb.py -o $(DTB) --mem-mb $(BOOT_MEM_MB)
 
+# 链接基址由 linkbin 从 Image 头 text_offset 自动推导为 PHYS_BASE+text_offset
 $(TESTIMG): tests/boot_test.S tools/linkbin.py
 	clang --target=aarch64-linux-gnu -c tests/boot_test.S -o build/boot_test.o
-	python3 tools/linkbin.py build/boot_test.o $(TESTIMG) --base 0x80000
+	python3 tools/linkbin.py build/boot_test.o $(TESTIMG) --phys-base $(BOOT_PHYS_BASE)
 
 build/test_boot: core/arm64.c core/machine.c core/boot.c tests/test_boot.c core/arm64.h
-	$(CC) $(CFLAGS) -Icore -o $@ core/arm64.c core/machine.c core/boot.c tests/test_boot.c $(LDFLAGS)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -Icore -o $@ core/arm64.c core/machine.c core/boot.c tests/test_boot.c $(LDFLAGS)
 
-# 验收：测试内核引导（头解析+DTB+EL2→EL1降落+UART） + 真实 Image 头解析
+# 验收：测试内核引导（头解析+DTB+EL2→EL1降落+UART） + 真实 Image 头解析。
+# build/Image 为外部资产（.gitignore）：缺失时明确记录并跳过第二阶段，不静默失败。
 boottest: build/test_boot $(TESTIMG) $(DTB)
 	./build/test_boot $(TESTIMG) $(DTB) > build/boottest.log 2>&1 || { cat build/boottest.log; exit 1; }
-	./build/test_boot build/Image $(DTB) --parse-only >> build/boottest.log 2>&1 || { cat build/boottest.log; exit 1; }
+	@if [ -f build/Image ]; then \
+		./build/test_boot build/Image $(DTB) --parse-only >> build/boottest.log 2>&1 || { cat build/boottest.log; exit 1; }; \
+	else \
+		echo "SKIP: build/Image 缺失，跳过真实 Image 头解析阶段" | tee -a build/boottest.log; \
+	fi
 	cat build/boottest.log
+
+# ---- M7 复现/验收入口：干净 checkout 下一键跑 check && boottest 并汇总 ----
+audit:
+	@tools/acceptance.sh
 
 clean:
 	rm -f $(TESTBIN) $(LIB) $(CLI) build/*.o build/*.bin $(DTB)

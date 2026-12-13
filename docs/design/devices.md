@@ -1,0 +1,328 @@
+# M9 设备模型改造设计（devices）
+
+> 版本：v1（2026-12-13）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
+> 定位：**只写设计，不改 core/ 与任何源码**；接口草案为签名级，集成点标注到现有文件/函数。
+> 标注：**【事实】**＝本地代码/调研一手；**【推断】**＝本设计分析；**【未核验】**＝需在实现期实测核对。
+> 来源：`docs/PLAN-NEXT.md` §4.4/§5/§6.3；`docs/research/android-boot.md` §4/§5.1-5.3/§7-B；`docs/research/graphics-perf.md` §1-§3/§4/§6；`docs/research/android-containers.md` §3.4；`core/machine.{h,c}`、`core/boot.c`、`core/arm64.h`、`core/arm64_internal.h`、`tools/mkdtb.py`、`cli/main.go`。
+
+---
+
+## 0. 现状基线（改动前）【事实】
+
+| 项 | 值 | 出处 |
+|---|---|---|
+| PL011 UART0 | `0x0900_0000` + 0x1000，IRQ SPI1=33 | machine.c:362、machine.h:28 |
+| SP804 t0/t1 | `0x0A00_0000` / `+0x100`，t0 IRQ SPI4=36、t1 IRQ=37 | machine.c:368-371、mkdtb.py:112-118 |
+| GICv2 | GICD `0x0800_0000`、GICC `0x0801_0000` | machine.c:373-376 |
+| DRAM | `0x4000_0000` 起，默认 **64MB** | arm64.h:87-90、Makefile BOOT_MEM_MB=64、mkdtb.py:171 |
+| MMIO 注册表 | `ARMEMU_MAX_MMIO = 8`，顺序线性匹配，先命中先返回 | arm64_internal.h:11、arm64.c:2415 |
+| 后备内存 | CLI 默认 `1GiB + 64MB`（= `PHYS_BASE` + 1GiB + Image/DTB 余量） | cli/main.go bootCmd |
+| 中断注入 | GIC pending 电平保持 + `emu64_raise_irq` 上升沿 | machine.c:167-190 |
+
+**硬冲突**：SP804@`0x0A00_0000` 与 QEMU virt `VIRT_MMIO` 首槽完全重叠（每槽 0x200，IRQ SPI16 起），上 virtio 前必须迁走（android-boot §5.2 R4）。
+
+---
+
+## 1. 地址映射总图
+
+### 1.1 目标布局【推断，数值为本设计指定】
+
+```
+0x0800_0000  GICD        (0x1000)                    [保留]
+0x0801_0000  GICC        (0x1000)                    [保留]
+0x0900_0000  PL011 UART0 (0x1000)  IRQ 33             [保留]
+0x0A00_0000  VIRT_MMIO slot0  virtio-net    (0x200)  IRQ 48 (SPI 32)
+0x0A00_0200  VIRT_MMIO slot1  virtio-blk    (0x200)  IRQ 49 (SPI 33)
+0x0A00_0400  VIRT_MMIO slot2  virtio-console(0x200)  IRQ 50 (SPI 34)
+0x0A00_0600  VIRT_MMIO slot3  (预留, dma-buf/vsock)(0x200) IRQ 51 (SPI 35)
+                                                              … 最多 32 槽至 0x0A00_3FFF
+0x0A00_4000  SP804 t0     (0x100)       IRQ 36         [自 0x0A00_0000 迁入]
+0x0A00_4100  SP804 t1     (0x100)       IRQ 37         [自 0x0A00_0100 迁入]
+0x0A00_5000  framebuffer 寄存器窗 (0x20)          [新增，见 §4]
+0x0C00_0000  platform-bus (simple-bus, DEV-06)       [预留，P2]
+0x1000_0000  PCIe MMIO   (DEV-06 预留)              [预留]
+0x4000_0000  DRAM 1GiB   (framebuffer 扫描区在 DRAM 内，见 §4)
+```
+
+**为何选 `0x0A00_4000`**：virtio-mmio 规范允许 32 个 transport 槽（QEMU virt `a15irqmap[VIRT_MMIO]` 从 SPI16 连续分配），32 槽占满至 `0x0A00_3FFF`；把 SP804 放到 `0x0A00_4000` 可保证即使 32 槽全用也不冲突，且与 QEMU virt 无 SP804 的惯例不冲突（QEMU 用 arch timer）。同步改动：`machine.c:354` 默认 `timer_base=0x0A004000`、`mkdtb.py:112-118` timer 节点 reg（IRQ 仍 36/37）、`tests/boot_test.S` 不使用 SP804（仅 UART），引用旧地址 `0x0A000000` 的 `tools/diag_*` 探针需 grep 更新。
+
+**virtio IRQ = SPI16+n**：与 QEMU virt 一致，n=槽号。net=槽0→SPI16→IRQ 32+16=**48**；blk=槽1→**49**；console=槽2→**50**。（GIC 全局 IRQ 号 = 16 + SPI 号，本项目的 `ARMEMU_IRQ_*` 常量即全局号。）
+
+### 1.2 DRAM 扩容
+
+- 目标 **1GiB**：`ARMEMU_DRAM_MB` 默认 64→**1024**，`Makefile BOOT_MEM_MB ?= 1024`，`mkdtb.py --mem-mb 1024`，CLI `--mem` 默认 `1GiB + 64MiB`（后备留 Image/DTB/initrd 余量，`boot.c` RAM 守卫要求 `ram_base+ram_size <= memsz`，即 `0x4000_0000+1GiB = 0x8000_0000 <= memsz`，故后备至少 `0x8000_0000 + 64MiB`）。
+- 三者同步点（PLAN-NEXT L4A-01）：`arm64.h:87-90`、`Makefile:14/24`、`mkdtb.py:171`、`cli/main.go` 默认 memsize。
+- 宿主预算：7.6GiB 宿主下 1GiB guest RAM + framebuffer 双缓冲（§4.3 约 16MiB）+ JIT/TB 缓存，RSS 目标 ≤ 2.5GiB【推断，graphics-perf §7】。
+
+### 1.3 framebuffer 内存区
+
+不单独占 MMIO 地址空间：扫描区是 **DRAM 内一段 guest 物理内存**，由 DT 属性告知 guest 基址（§4.3）。
+
+- 扫描区基址 **`0x6F00_0000`**：DRAM 顶 `0x8000_0000`；dma-buf heap 占 `0x7000_0000..0x7FFF_FFFF`（256MiB），CMA 占 `0x6000_0000..0x6FFF_FFFF`（256MiB）。扫描区放 CMA 之下：`0x6F00_0000` 起，双缓冲各 `0x384000`，共 `0x708000`，终 `0x6F70_8000`。
+- MMIO 仅暴露寄存器窗口 **`0x0A00_5000`**（SP804 t0@`0x0A00_4000`、t1@`0x0A00_4100`，fb 在 +0x1000，无重叠）。
+
+---
+
+## 2. virtio-mmio transport 设计
+
+### 2.1 设备发现（DT 节点）
+
+Linux `virtio_mmio` 驱动按 `compatible = "virtio,mmio"` 匹配任意节点，读 `reg`/`interrupts`。建议每个槽一个节点【事实：virtio 规范 §4.2.1 / Linux drivers/virtio/virtio_mmio.c】：
+
+```dts
+virtio_net: virtio@0a000000 {
+    compatible = "virtio,mmio";
+    reg = <0x0a000000 0x200>;
+    interrupts = <0 32 4>;      /* GIC_SPI=0, SPI=32, level-high=4 */
+    dma-coherent;
+};
+```
+
+`dma-coherent` 告知内核跳过 cache 维护指令（M9 阶段不做真实 cache 一致性，android-boot §7-B 也建议加）。**不要**用 DT 描述 binder/ashmem（android-boot §5.3）。
+
+### 2.2 寄存器级语义（transport 实现要点）
+
+virtio-mmio **modern 模式（version 2）** 寄存器布局（MagicValue=0x74726976、DeviceID、VendorID）：
+
+| 偏移 | 寄存器 | 处理 |
+|---|---|---|
+| 0x000 | MagicValue / DeviceID / VendorID / DeviceFeatures（bit0-31 分两次读） | net: DeviceID=1, VendorID=0x554D4551（QEMU）；Feature bit0 VIRTIO_NET_F_MAC |
+| 0x014 | DeviceFeaturesSel | 选择 feature 高位 |
+| 0x020 | DriverFeatures（+Sel） | 写 guest 认可位；`status` 置 FEATURES_OK 前必须等于 device 支持子集 |
+| 0x030 | QueueSel | 选队列（net: 0=RX,1=TX；console 多队列） |
+| 0x038/0x040 | QueueNumMax/QueueNum | 写 QueueNum=256（必须 ≤ Max 且 2 的幂） |
+| 0x050 | QueueReady | 写 1 使能；复位写 0 |
+| 0x060/0x064 | QueueDescLow/High 等 6 个地址寄存器（desc/avail/used） | guest 填 GPA，设备端读 `e->mem+gpa` |
+| 0x070 | QueueNotify | guest 写队列号触发 kick |
+| 0x080/0x084 | InterruptStatus/ACK | 读 ISR 清中断；ACK 写位 |
+| 0x0F0 | Status | ACKNOWLEDGE(1)→DRIVER(2)→FEATURES_OK(8)→DRIVER_OK(4)→复位 |
+
+**与现有机制集成**：新增 `core/virtio.c`，通过 `emu64_add_mmio(e, 0x0a000000, 0x0a000200, ...)` 注册每槽；在 `machine_step`（machine.c:325）里轮询 kick 并推进队列（或 step hook 链式调用）。队列处理为**同步推进**：kick 时把 TX avail ring 的描述符链解析成包，交给 net 后端；RX 方向由后端线程有包时写 used ring + `gic_set_pending(&m->gic, 48)`。
+
+**Feature 位最小集**【事实：virtio-net 规范】：VIRTIO_NET_F_MAC(bit0，必选)、VIRTIO_NET_F_STATUS(bit16，可选)。M9 只实现 MAC + 基本收发；`ctrl` 队列/合并缓冲/MRG_RXBUF 一律不 advertise。Guest `virtio_net` 会探测 DeviceFeatures 决定是否开 GSO/CSO——不 advertise 即自动关闭，安全。
+
+### 2.3 virtio-net 用户态后端选型对比
+
+| 方案 | 原理 | 优点 | 代价 | 结论 |
+|---|---|---|---|---|
+| A. 自研 SLIRP 类 | 自写 UDP/TCP 状态机，ARP/IP/ICMP/UDP 翻译 | 无外部依赖、可控 | 工作量大（TCP 状态机） | **M9 不做** |
+| B. 宿主 raw socket / AF_PACKET | guest 以太网帧直接上宿主链路层 | 性能最好、支持广播 | 需 root/CAP_NET_RAW，本环境无 root | 排除 |
+| C. **TUN/TAP** | 宿主 `/dev/net/tun` 建 tap，帧读写 | 标准、无 root（若 tun 设备可开） | 容器常无 `/dev/net/tun` | **次选** |
+| D. **UDP 隧道（推荐）** | guest 帧→宿主 UDP socket，双向；宿主做「虚拟 NIC + NAT」 | 纯用户态、无需特权、易端口映射 | 需在宿主做 ARP 代理 + IP 转发逻辑（约 400-600 行 C） | **M9 首选** |
+
+**推荐 D**，理由：① 本环境无 root（PLAN-NEXT §1），raw/tap 不可用；② adb over TCP 需要的正是「宿主端口→guest 5555」，UDP 隧道天然支持端口映射；③ 实现可裁剪：M9 只做 **IPv4 + ARP 应答 + ICMP echo + UDP 入站端口转发 + 出站 UDP**，TCP 出站后置（adb 主要走 TCP，故需 TCP——见下修正）。
+
+**修正**：adb over TCP 是 TCP 连接，纯 UDP 隧道不够。**M9 折中方案**：后端同时实现 **UDP 隧道 + 轻量 TCP 中继**——出站 TCP 由宿主代发（宿主 socket connect 目标，双向字节泵回 guest），入站 TCP（宿主 5555→guest 5555）由宿主 listen + accept 后转字节流。约 700-900 行 C，无第三方库。等价于「用户态 SLIRP 的最小子集」。
+
+### 2.4 guest→宿主端口映射（adb 5555）
+
+- guest 侧：`setprop service.adb.tcp.port 5555 && stop adbd && start adbd`，adbd 监听 5555。
+- 宿主后端：listen `127.0.0.1:5555`，accept 后建立一条 TCP 中继流；guest 收到 SYN 时由宿主 `connect()` 到 guest 虚拟 IP（如 `10.0.2.15`，见 §2.5）。
+- 验收：`adb connect 127.0.0.1:5555` → `adb shell getprop ro.build.version.sdk`（PLAN-NEXT §3 L4a+）。
+- 备选（更早可用）：串口 shell 内直接跑命令，不经网络（PLAN-NEXT L4a 降级判据）。
+
+### 2.5 网络参数约定【推断】
+
+| 项 | 值 |
+|---|---|
+| guest IP | `10.0.2.15`（SLIRP 惯例，便于 adb/scrcpy 记忆） |
+| 宿主网关 | `10.0.2.2` |
+| DNS | `10.0.2.3` |
+| guest MAC | `52:54:00:12:34:56`（写入 virtio-net config 空间） |
+| MTU | 1500 |
+
+---
+
+## 3. DTB 生成器扩展（tools/mkdtb.py）
+
+保持现有逐字节手写 FDT 风格（不引入 dtc）。新增参数与节点：
+
+```
+mkdtb.py [-o out.dtb] [--mem-mb 1024]
+         [--bootconfig 'key=value\n...']          # Android bootconfig
+         [--cma-size 0x10000000]                   # reserved-memory CMA（256MiB）
+         [--dma-buf-heap 0x70000000,0x10000000]    # dma-buf heap 预留（256MiB）
+         [--enable-virtio] [--enable-fb]
+         [--sp804-base 0x0A004000]
+```
+
+### 3.1 新增节点示例
+
+**reserved-memory（CMA + dma-buf）**：
+```dts
+reserved-memory {
+    #address-cells = <2>; #size-cells = <2>;
+    ranges;
+    cma_pool: cma@60000000 { compatible = "shared-dma-pool"; reusable;
+                              reg = <0 0x60000000 0 0x10000000>; linux,cma-default; };
+    dmabuf_heap: dma-buf-heap@70000000 { compatible = "shared-dma-pool"; reusable;
+                              reg = <0 0x70000000 0 0x10000000>; };
+};
+```
+【事实：android-containers §3.4 `CONFIG_DMABUF_HEAPS=y`；CMA 供 GPU/gralloc 预留】【推断：地址与 §1.3 一致——CMA `0x6000_0000`(256MiB)、dma-buf `0x7000_0000`(256MiB)，fb 扫描区 `0x6F00_0000` 紧接 CMA 之下，互不重叠】。
+
+**bootconfig（Android 12+）**：作为 `/chosen` 属性或独立节点。Android 规范要求 bootconfig 附在 initramfs 末尾（`#BOOTCONFIG\n` magic），**不是** DT 节点；但 `linux,bootconfig` 亦可被 `CONFIG_BOOT_CONFIG` 接受为 DT 属性【事实：android-boot §2.3】。M9 采用**两者兼容**：`mkdtb.py --bootconfig` 生成 bootconfig blob 文件供打包进 vendor_boot ramdisk 尾部；同时在 `/chosen` 写 `androidboot.use_memfd=1` 兜底（cmdline 并存策略，android-boot §2.3 风险项）。
+
+**多 memory 节点**：M9 仍为单段 1GiB；接口预留 `--mem-node name,base,size` 供后续 split（如 Cuttlefish 把 fb/CMA 排除出 `/memory` 改为 reserved-memory）。
+
+**virtio 节点**：见 §2.1，`--enable-virtio` 时生成 slot0/1/2 三节点。
+
+**fb 节点**：
+```dts
+framebuffer@0a005000 {
+    compatible = "armemu,framebuffer";
+    reg = <0x0a005000 0x20 0x6f000000 0x703000>;  /* 寄存器窗 + 扫描区 */
+    width = <1280>; height = <720>; format = "XR24";
+    interrupt-parent = <0x1>; interrupts = <0 36 4>;  /* 复用 SPI20? 见 §4 */
+    status = "okay";
+};
+```
+
+### 3.2 校验
+
+扩展 `tools/fdt_check.py`：正向遍历含新节点；断言 `reserved-memory` 存在、virtio `reg` 长度=0x200、`dma-coherent` 存在；反向用例（缺 `#address-cells`、reg 越界）必须报错（延续 r13 双向单测纪律）。
+
+---
+
+## 4. DIY Framebuffer 设计
+
+### 4.1 MMIO 寄存器定义（`0x0A00_5000`，32 字节）
+
+| 偏移 | 名称 | 宽度 | 语义 |
+|---|---|---|---|
+| 0x00 | FB_MAGIC | u32 | 只读 `0x4642_4D45`("FBME") |
+| 0x04 | FB_VERSION | u32 | 只读 = 1 |
+| 0x08 | FB_STATUS | u32 | bit0=ready；bit1=vblank_pending；写 1 清 vblank |
+| 0x0C | FB_WIDTH | u32 | 当前宽度（只读回显） |
+| 0x10 | FB_HEIGHT | u32 | 同上 |
+| 0x14 | FB_FORMAT | u32 | 只读 = 2(XRGB8888) |
+| 0x18 | FB_PANESTART | u64 | guest 写扫描区 GPA（双缓冲切换） |
+| 0x20 | FB_VSYNC | u32 | 写 1 请求一次 vblank 注入（M9 初为空操作） |
+
+**分辨率固定 1280×720 XRGB8888**（每像素 4B，单缓冲 3,686,400B ≈ 3.5MiB）。M9 不做动态改分辨率（D2 再做）。
+
+### 4.2 扫描区内存布局
+
+```
+0x6F00_0000  buffer0  1280*720*4 = 3,686,400 B = 0x384000
+0x6F38_4000  buffer1  同尺寸 0x384000
+0x6F70_8000  结束（< 0x7000_0000 dma-buf heap 起点，间隔 0x8F8000）
+```
+精确：`0x384000 × 2 = 0x708000`，起 `0x6F000000` → 终 `0x6F708000`。
+
+guest 写 buffer 即写 guest RAM（`e->mem`），宿主随时可读——**零拷贝**。
+
+### 4.3 guest 侧驱动期望
+
+Linux fbdev：`compatible = "armemu,framebuffer"`，`reg` 含寄存器窗与扫描区；`width/height/format` 属性可选。更省事的做法是让 guest 用 **`simple-framebuffer`**（`compatible="simple-framebuffer"`，`reg=<扫描区>`），内核 `simpledrm`/`efifb` 类驱动自动接管 `/dev/fb0`。**推荐 `simple-framebuffer` 兼容串**：零自研 guest 驱动成本。Android 侧SurfaceFlinger 需要 HWC HAL 把 fbdev 当主显示——dummy HWC 直接返回 client composition，由 SurfaceFlinger 合成后写 `/dev/fb0`。
+
+### 4.4 dummy HWC / Gralloc / SwiftShader 集成点
+
+| 组件 | M9 集成点 |
+|---|---|
+| HWC HAL | 新建 vendor HAL `hwcomposer.armemu`，`prepare/set` 全部标记 `HWC2_COMPOSITION_CLIENT`，`validate` 返回 client-only；present 时读 fb 扫描区（或 SurfaceFlinger 已写好）并翻转 `FB_PANESTART` |
+| Gralloc HAL | `gralloc.armemu`：`ALLOCATE` 走 `ashmem`/`memfd` + `mmap`，`LOCK` 返回 CPU 指针；格式退化 RGBA_8888；不实现 dma-buf fd（M9） |
+| SwiftShader | guest 内 `/vendor/lib64/egl/libGLESv2_swiftshader.so` + `libEGL_swiftshader.so`，`ro.hardware.egl=swiftshader`；加载方式：随 vendor ramdisk 打包或从 GSI 外单独推入 `/vendor`【推断：需交叉编译或复用 AOSP 预编译，graphics-perf §10 风险 1】 |
+| 宿主窗口 | arm-emu CLI 增 `fb` 子命令：读 `0x6F000000` 扫描区导出 PPM/PNG；后续可接 SDL/X11（D3 前用 scrcpy 替代） |
+
+**关键不确定项**：SurfaceFlinger 对纯 fbdev 的容忍度（graphics-perf §10 风险 2）。备选：实现极简 DRM/KMS（`/dev/dri/card0` + `modetest` 可通过），成本高 1-2 周，**M9 先 fbdev，失败再切**。
+
+---
+
+## 5. 分阶段实现顺序
+
+### D0 headless（先决）
+- 内容：SP804 迁址 `0x0A00_4000`、DRAM 1GiB、DTB 扩展（reserved-memory/virtio 节点骨架）、MMIO 表扩容（`ARMEMU_MAX_MMIO` 8→16）。
+- 验收：`make check && make boottest` RC=0；`mkdtb.py --mem-mb 1024` 生成的 DTB 过 `fdt_check.py`；L4a Debian 有界 boot 串口出现完整 init 序列。
+- 依赖：M7（TD-01 引导基址契约）。
+- 风险：迁址漏改测试探针；DRAM 扩容后 `test_boot.c` MEM_SIZE 与 CLI 不一致复现（boottest 历史红）。
+
+### D1 出画
+- 内容：virtio-net transport + UDP/TCP 中继后端 + DTB 节点；fb MMIO + simple-framebuffer + dummy HWC + Gralloc 退化 + SwiftShader。
+- 验收：guest `ip addr` 见 `10.0.2.15`；`ping 10.0.2.2` 通；`adb connect 127.0.0.1:5555` 成功；`dumpsys SurfaceFlinger` 出现主显示；宿主 `armemu fb dump -o build/fb.ppm` 出画面。
+- 依赖：D0、M8 shell 通道。
+- 风险：**SwiftShader guest 构建/加载（最大不确定项）**；GKI fbdev 容忍度。
+
+### D2 双缓冲 / VSync
+- 内容：`FB_PANESTART` 双缓冲翻转、`FB_VSYNC` 定时注入（借 SP804 或 arch timer 中断）、分辨率/格式协商。
+- 验收：`dumpsys SurfaceFlinger --latency` 稳定帧间隔；滚动无明显撕裂。
+- 依赖：D1。
+- 风险：VSync 与合成节奏耦合，可能引入 SurfaceFlinger 卡顿。
+
+### D3 scrcpy
+- 内容：guest 内 scrcpy server（MediaProjection）或宿主直读 fb；录屏留痕。
+- 验收：`scrcpy --new-display=1280x720 --record=build/m9.mp4` 出画（graphics-perf §6）。
+- 依赖：D1/D2 + adb。
+- 风险：编码器占用 guest CPU，解释执行下可能不可用；降级为宿主 fb 截图序列。
+
+---
+
+## 6. 接口草案（签名级）
+
+> 均为**新增**，不改动现有函数体；集成点已标注。
+
+```c
+/* ---- core/arm64.h：MMIO 容量与 IRQ 常量 ---- */
+#define ARMEMU_MAX_MMIO 16                 /* 原 8，arm64_internal.h:11 */
+enum { ARMEMU_IRQ_UART0 = 33, ARMEMU_IRQ_TIMER0 = 36,
+       ARMEMU_IRQ_VIRTIO_NET = 48, ARMEMU_IRQ_VIRTIO_BLK = 49,
+       ARMEMU_IRQ_VIRTIO_CONSOLE = 50, ARMEMU_IRQ_FB = 52 };
+
+/* ---- core/virtio.h（新增）---- */
+typedef struct virtio_mmio virtio_mmio;
+struct virtio_mmio_cfg {
+    uint64_t base;          /* 槽基址 0x0a000000+0x200*n */
+    int      irq;           /* SPI16+n 全局号 */
+    int      device_id;     /* 1=net 2=blk 5=console */
+    void    *backend;       /* virtio_net_backend* */
+};
+virtio_mmio *virtio_mmio_new(emu64 *e, const struct virtio_mmio_cfg *cfg);
+void         virtio_mmio_free(virtio_mmio *v);
+int          virtio_mmio_kick(virtio_mmio *v, int queue);   /* QueueNotify */
+
+/* net 后端（udp/tcp 中继）*/
+typedef struct virtio_net_backend virtio_net_backend;
+typedef void (*virtio_net_tx_fn)(const uint8_t *pkt, size_t len, void *user);
+virtio_net_backend *virtio_net_backend_new(const char *bind_host, uint16_t host_port,
+                                           void *user);
+int  virtio_net_backend_poll(virtio_net_backend *b, virtio_net_tx_fn rx_cb);
+void virtio_net_backend_send(virtio_net_backend *b, const uint8_t *pkt, size_t len);
+
+/* ---- core/machine.h：cfg 扩字段（向后兼容，旧 cfg=NULL 用默认）---- */
+typedef struct {
+    uint64_t uart_base, timer_base, gicd_base, gicc_base;
+    uint64_t fb_reg_base;        /* 默认 0x0A005000 */
+    uint64_t fb_scan_base;       /* 默认 0x6F000000 */
+    uint32_t fb_width, fb_height;
+} armemu_machine_cfg;
+
+/* ---- core/fbdev.h（新增）---- */
+typedef struct armemu_fb armemu_fb;
+armemu_fb *armemu_fb_new(emu64 *e, const armemu_machine_cfg *cfg);
+void armemu_fb_free(armemu_fb *f);
+int  armemu_fb_dump_ppm(armemu_fb *f, const char *path);   /* 宿主读扫描区 */
+uint64_t armemu_fb_scan_addr(const armemu_fb *f);
+
+/* 集成点：
+ *  - armemu_machine_new() 内追加 emu64_add_mmio(fb_reg_base, +0x20,...)
+ *  - machine_step() 内调用 virtio_mmio_kick 的 poll（或独立 step hook 链）
+ *  - mkdtb.py 输出与 armemu_machine_cfg 默认值同源（共享常量清单）
+ */
+```
+
+**与 boot.c 集成**：无直接改动；DRAM 扩容通过 `ARMEMU_DRAM_MB` 宏生效，`armemu_boot_setup` 的 RAM 守卫自动适配。
+
+---
+
+## 7. 风险与未核验项
+
+| ID | 风险 | 等级 | 缓解 |
+|---|---|---|---|
+| DR1 | SwiftShader guest 构建/加载路径未知 | 高 | 先在 x86 容器 redroid 验证，再移植；M9 允许「宿主读 fb 出画」为最低验收 |
+| DR2 | GKI/新版 Android 对纯 fbdev 容忍度下降 | 中高 | D1 备选极简 DRM/KMS |
+| DR3 | virtio-mmio modern 模式 guest 侧队列时序复杂（SMC 无关但描述符 DMA 语义） | 中 | 先用 L4a Linux `virtio_net` 验证，再上 ACK |
+| DR4 | MMIO 顺序匹配 + 8→16 表项，需确认无地址重叠（fb 0x0A005000 vs SP804 0x0A004000） | 中 | `make check` 增重叠断言 |
+| DR5 | TCP 中继后端正确性（adb 协议长连接、分包） | 中 | 以 `adb shell echo ok` 往返为第一验收 |
+| DR6 | 【未核验】virtio 规范 DeviceFeatures bit 布局、Linux virtio_mmio 对 `dma-coherent` 的实际要求 | — | 实现期对照 `drivers/virtio/virtio_mmio.c` 与 OASIS 1.3 §4.2 |
+
+> 交付边界：本文档不含实现体；所有地址/IRQ/尺寸为**实现必须遵循的明确值**，变更需回写本表并同步 `mkdtb.py`/`machine.c` 默认值。

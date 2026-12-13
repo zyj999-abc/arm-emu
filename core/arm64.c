@@ -260,8 +260,10 @@ static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
 }
 
 static int mmu_walk_leaf(emu64 *e, uint64_t va, uint64_t *pa_out, uint64_t *desc_out) {
-    /* 48-bit VA：va[63:48] 全 1 → TTBR1（内核空间），否则 TTBR0（用户空间） */
-    uint64_t root = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
+    /* 48-bit VA：va[63:48] 全 1 → TTBR1（内核空间），否则 TTBR0（用户空间）。
+     * r50 D13：LDTR/STTR（unprivileged）即使在高地址也必须用 EL0 域 TTBR0，
+     * 否则内核 copy_to_user/sigframe 写用户栈时按 TTBR1 遍历失败。 */
+    uint64_t root = ((va >> 48) && !e->unpriv_access) ? e->ttbr1_el1 : e->ttbr0_el1;
     root &= 0xFFFFFFFFF000ull;             /* BADDR：bits[47:1]，4K 粒度取 bits[47:12] */
     if (!root) return -1;
     static const int shifts[4] = {39, 30, 21, 12};
@@ -269,8 +271,9 @@ static int mmu_walk_leaf(emu64 *e, uint64_t va, uint64_t *pa_out, uint64_t *desc
     uint64_t leaf = 0;
     for (int lvl = 0; lvl < 4; lvl++) {
         uint64_t desc;
-        if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc))
-            return -1;
+        uint64_t idx = (va >> shifts[lvl]) & 0x1FF;
+        int prc = pa_read64(e, table + idx * 8, &desc);
+        if (prc) return -1;
         if (!(desc & 1)) return -1;        /* 无效项 */
         if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
             /* lvl0 页=4K；lvl>=1 块/页位宽=shifts[lvl]（PUD 30 位、PMD 21 位），非 shifts[lvl+1] */
@@ -319,7 +322,7 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     /* r38：EL0 PTE 权限语义（AP[1]=bit6 用户可访问）。内核页 EL0 读 → 权限中止
      * （FSC=0x0F 三级权限错误，r42 纠偏：0x2F 非法编码致内核 do_bad），
      * 无此检查则 EL0 可静默读穿内核页。 */
-    if (walked && (e->el & 3) == 0 && !(leaf & (1 << 6))) {
+    if (walked && (((e->el & 3) == 0) || e->unpriv_access) && !(leaf & (1 << 6))) {
         take_sync_abort(e, va, 0, 0x24, 0x0F);
         return -2;
     }
@@ -341,7 +344,8 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     /* r41 限容探针：盯内核线性区间 0xffffc172xxxx 值的全部写入者
      * （定位 execve 后 pt_regs->sp 被写成 0xffffc172f090 的上游源头） */
-    if ((e->el & 3) == 1 && val >= 0xffffc1720000ull && val < 0xffffc1730000ull) {
+    if (armemu_diag_on() && (e->el & 3) == 1 &&
+        val >= 0xffffc1720000ull && val < 0xffffc1730000ull) {
         static int n_lin = 0;
         if (n_lin < 48)
             fprintf(stderr, "[lin-w %d] pc=%llx addr=%llx val=%llx\n",
@@ -351,7 +355,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     }
     /* r41c 限容探针：全程盯 bprm->p（地址 0xffff000002772818）的写入序列，
      * 定位 execve 栈指针从用户 VA 变内核线性地址的确切位置 */
-    if (addr == 0xffff000002772818ull) {
+    if (armemu_diag_on() && addr == 0xffff000002772818ull) {
         static int n_bprm = 0;
         if (n_bprm < 64)
             fprintf(stderr, "[bprm->p %d] pc=%llx val=%llx\n",
@@ -360,7 +364,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
         n_bprm++;
     }
     /* r41b 限容探针：精确盯 0xffffc172f090 值的写入者（pt_regs->sp 污染源） */
-    if (val == 0xffffc172f090ull) {
+    if (armemu_diag_on() && val == 0xffffc172f090ull) {
         static int n_f090 = 0;
         if (n_f090 < 8)
             fprintf(stderr, "[F090-w %d] pc=%llx el=%d addr=%llx\n",
@@ -370,7 +374,8 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     }
     /* r41 限容探针：盯写入地址落在 0xffffc1720000..0xffffc1730000 的写
      * （直接观测 pt_regs 区域被谁改写；仅 EL1，避开 EL0 重试循环） */
-    if ((e->el & 3) == 1 && addr >= 0xffffc1720000ull && addr < 0xffffc1730000ull) {
+    if (armemu_diag_on() && (e->el & 3) == 1 &&
+        addr >= 0xffffc1720000ull && addr < 0xffffc1730000ull) {
         static int n_lina = 0;
         if (n_lina < 64)
             fprintf(stderr, "[lin-tgt %d] pc=%llx addr=%llx val=%llx\n",
@@ -401,10 +406,10 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
      * r42 根因修复：FSC 此前误用 0x2F——ARM64 权限错误 FSC=0x0D/0E/0F
      * （L1/L2/L3），0x2F 落 fault_info[] "unknown" 区 → 内核 do_bad → SIGSEGV
      * kill-init（do_page_fault/COW 从未执行）。 */
-    if (walked && (e->el & 3) == 0 &&
+    if (walked && (((e->el & 3) == 0) || e->unpriv_access) &&
         (!(leaf & (1 << 6)) || (leaf & (1 << 7)))) {
         /* r41 限容探针：0x5f04f8 的 2f 重试环——每次注入时模拟器看到的叶子 */
-        if (va == 0x5f04f8ull) {
+        if (armemu_diag_on() && va == 0x5f04f8ull) {
             static int n_2f = 0;
             if (n_2f < 3)
                 fprintf(stderr, "[2f-leaf %d] leaf=%llx bit6=%llx bit7=%llx "
@@ -422,7 +427,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     /* r42 限容探针：描述符污染形态捕捉——8 字节 store 写出 bit0=1 且
      * bits45/46（0x600000000000）或 bit55（0x80000000000000）置位的值
      * （合法 PA≤0x43ffffff，这些位不可能出现在正确描述符里） */
-    if (bytes == 8 && (val & 1) && (val & 0x600000000000ull)) {
+    if (armemu_diag_on() && bytes == 8 && (val & 1) && (val & 0x600000000000ull)) {
         static int n_poll = 0;
         if (n_poll < 24)
             fprintf(stderr, "[desc-poll45 %d] pc=%llx el=%d addr=%llx val=%llx\n",
@@ -430,7 +435,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
                     (unsigned long long)addr, (unsigned long long)val);
         n_poll++;
     }
-    if (bytes == 8 && (val & 1) && (val & 0x80000000000000ull)) {
+    if (armemu_diag_on() && bytes == 8 && (val & 1) && (val & 0x80000000000000ull)) {
         static int n_poll = 0;
         if (n_poll < 24)
             fprintf(stderr, "[desc-poll55 %d] pc=%llx el=%d addr=%llx val=%llx\n",
@@ -440,7 +445,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     }
     /* r42b 限容探针：盯 5f04f8 的 L2/L3 PT 页（PA 0x42fc5000-0x42fc6fff）
      * 的一切写入（任意尺寸）——污染描述符 0x600000420dbfc3 的写入者抓捕 */
-    if (((addr >= 0x42fc54f0ull && addr < 0x42fc5500ull) ||
+    if (armemu_diag_on() && ((addr >= 0x42fc54f0ull && addr < 0x42fc5500ull) ||
          val == 0x600000420dbfc3ull) && val != 0) {
         static int n_ptw = 0;
         if (n_ptw < 96)
@@ -566,12 +571,66 @@ static int r41_n;
  * （IRQ ERET 后内核态代码一直在 EL0 跑，靠旧 semihost 无视 EL 掩盖）。 */
 static uint8_t spsr_m_of(int el);
 
+/* L4A-02：同步异常统一入口。目标固定 EL1；向量 VBAR_EL1+0x400（来自更低 EL
+ * 的同步异常，Linux entry.S el0_sync_64）。ec=ESR.EC、il=IL(bit25)、
+ * iss=ESR.ISS[24:0]、elr=返回地址（SVC 用 next；undef/abort/debug 用 faulting pc）。
+ * 入口屏蔽 D/A/I/F（架构：异常进入时 PSTATE.D/A/I/F 全置 1）。 */
+static void take_sync_exception(emu64 *e, int ec, uint32_t iss,
+                                uint64_t elr, int il) {
+    int cur = e->el & 3;
+    uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
+                  | ((uint64_t)((e->daif & 0xF)) << 6)
+                  | (uint64_t)spsr_m_of(cur);
+    e->elr_el[1] = elr;
+    e->spsr_el[1] = spsr;
+    e->esr_el1 = ((uint64_t)ec << 26)
+               | (il ? (1ull << 25) : 0)
+               | ((uint64_t)iss & 0x1FFFFFFu);
+    e->el = 1;
+    e->pc = e->vbar_el1 + 0x400;
+    e->daif |= 0xF;
+}
+
+/* L4A-02：异步 SError 骨架。目标固定 EL1；cur=0 → VBAR+0x580
+ * （低 EL AArch64 的 Error 入口），cur>=1 → VBAR+0x380（当前 EL、
+ * 假定 SPSel=1）。异步异常 IL 为 RES0，置 0；ELR_EL1=被打断指令地址。 */
+static void take_async_serror(emu64 *e, uint32_t iss) {
+    int cur = e->el & 3;
+    uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
+                  | ((uint64_t)((e->daif & 0xF)) << 6)
+                  | (uint64_t)spsr_m_of(cur);
+    e->elr_el[1] = e->pc;
+    e->spsr_el[1] = spsr;
+    e->esr_el1 = ((uint64_t)ARMEMU_EC_SERROR << 26)
+               | ((uint64_t)iss & 0x1FFFFFFu);
+    e->el = 1;
+    e->pc = e->vbar_el1 + (cur == 0 ? 0x580 : 0x380);
+    e->daif |= 0xF;
+}
+
+/* L4A-02：调试异常最小骨架。硬件断点/单步的实际匹配不在本波范围，这里
+ * 只验证 EC/向量/现场可注入可读。kind 决定 EC 基址（LOW/CUR 按来源 EL）。 */
+static void take_debug_exception(emu64 *e, int kind, uint32_t iss) {
+    int cur = e->el & 3;
+    int base_ec;
+    switch (kind) {
+        case ARMEMU_DBG_BREAKPOINT: base_ec = ARMEMU_EC_BREAKPT_LOW; break;
+        case ARMEMU_DBG_SOFTSTEP:   base_ec = ARMEMU_EC_SOFTSTP_LOW; break;
+        case ARMEMU_DBG_WATCHPOINT: base_ec = ARMEMU_EC_WATCHPT_LOW; break;
+        default:                    base_ec = ARMEMU_EC_BREAKPT_LOW; break;
+    }
+    /* LOW 与 CUR 编码相邻：LOW=base，CUR=base+1 */
+    take_sync_exception(e, base_ec + (cur == 0 ? 0 : 1), iss, e->pc, 0);
+    if (cur != 0)
+        e->pc = e->vbar_el1 + 0x200;   /* 当前 EL、SPSel=1 的同步入口 */
+}
+
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc) {
     int cur = e->el & 3;
     /* r39 限容诊断：EL0 注入的中止现场（pc/far/现场寄存器摘要）。
      * 翻译错误(FSC=5)属正常按需分页只留前 16 条；其余（如权限错误 0x0F、
      * 对齐等）全量留前 64 条——定位 kill-init 的致命中止。 */
-    if (cur == 0) {
+    if (armemu_diag_on() && cur == 0) {
         static int n_t = 0, n_o = 0;
         if ((fsc == 0x5 && n_t < 16) || (fsc != 0x5 && n_o < 64)) {
             if (fsc == 0x5) n_t++; else n_o++;
@@ -583,31 +642,29 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc
                     (unsigned long long)e->x[2], (unsigned long long)e->x[8]);
         }
     }
-    uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
-                  | ((uint64_t)((e->daif & 0xF)) << 6)
-                  | (uint64_t)spsr_m_of(cur);
-    e->elr_el[1] = e->pc;
-    e->spsr_el[1] = spsr;
-    e->far_el1 = va;
+    (void)cur;
     /* r41 根因修复：数据中止必须编码 WnR（ESR bit6，ISS[6]，ESR_ELx_WnR）。
      * 此前恒为 0 → 内核把所有 EL0 写中止当成读故障 → do_anonymous_page 走
      * 零页路径映射只读页（pte_mkspecial(ZERO_PAGE)，AP=11 用户只读，r40 实证
      * 的"只读 fault 走零页路径+无 rmap"真因）→ 用户写重试 → FSC=0x0F 权限
      * 中止 → 内核可写 VMA 下无法收敛 → busybox __libc_start_main 序言无限
-     * 重试（far 恒定 0xffffc172eff0，实为 48 位用户栈 VA，非内核线性指针）。 */
-    e->esr_el1 = (1ull << 31) | ((uint64_t)ec << 26) | (uint64_t)fsc
-               | (is_write ? (1ull << 6) : 0);
-    e->el = 1;
-    e->pc = e->vbar_el1 + 0x400;   /* 从更低 EL 来的同步异常向量 */
-    e->daif |= 0xF;                /* 入口屏蔽 D/A/I/F（内核自行恢复） */
-    e->abort_injected = 1;
+     * 重试（far 恒定 0xffffc172eff0，实为 48 位用户栈 VA，非内核线性指针）。
+     * L4A-02：IL 改用架构位 bit25（原误用 bit31，被 EC bit5 掩盖而未显错）；
+     * ISS = DFSC(6b) | WnR(bit6)。 */
+    uint32_t iss = (uint32_t)(fsc & 0x3Fu) | (is_write ? (1u << 6) : 0);
+    e->far_el1 = va;
+    take_sync_exception(e, ec, iss, e->pc, 1);
+    e->exc_injected = 1;           /* emu64_run 据此从异常向量续跑 */
 }
 
 static int step(emu64 *e) {
+    /* r50 D13：每条指令默认非 unprivileged；LDTR/STTR 解码时置位，
+     * mem_read/mem_write 据此选择 EL0 翻译域与 AP 权限。 */
+    e->unpriv_access = 0;
     /* r41 限容探针：setup_arg_pages 的 stack_shift 计算点（
      * 0xffff8000083b25b0: x1 = x20(stack_top对齐) - x26(vma->vm_end)），
      * 快照三方定位谁先坏。 */
-    if (e->pc == 0xffff8000083b25b0ull) {
+    if (armemu_diag_on() && e->pc == 0xffff8000083b25b0ull) {
         static int n_sap = 0;
         if (n_sap < 8)
             fprintf(stderr, "[sap-shift %d] x20(top)=%llx x26(vm_end)=%llx "
@@ -620,7 +677,7 @@ static int step(emu64 *e) {
     /* r41 限容探针：load_elf_binary 里 bprm->p 最终计算点（arch_align_stack
      * 形态：x24=(x24-x1-w0*8)&~0xF，0xffff800008438854  and 后的 str），
      * 快照参与运算的寄存器，定位谁先坏。 */
-    if (e->pc == 0xffff800008438850ull) {
+    if (armemu_diag_on() && e->pc == 0xffff800008438850ull) {
         static int n_bprmp = 0;
         if (n_bprmp < 4)
             fprintf(stderr, "[bprm-p %d] x24=%llx x1=%llx w0=%x x25=%llx\n",
@@ -636,7 +693,7 @@ static int step(emu64 *e) {
         uint64_t fpa;
         if (mmu_walk(e, e->pc, &fpa) != 0) {
             take_sync_abort(e, e->pc, 0, 0x20, 0x5);   /* 指令中止 */
-            return -1;   /* emu64_run 见 abort_injected 从异常向量续跑 */
+            return -1;   /* emu64_run 见 exc_injected 从异常向量续跑 */
         }
     }
     uint64_t pa = mmu_boot_translate(e, e->pc);
@@ -650,6 +707,7 @@ static int step(emu64 *e) {
         for (int i = 0; i < 4; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
         insn = (uint32_t)v;
     }
+    e->cur_insn = insn;   /* L4A-02：非法指令注入时作为 ESR.ISS */
     uint64_t next = e->pc + 4;
     int is64 = (insn >> 31) & 1;
     uint64_t mask = is64 ? ~0ull : 0xFFFFFFFFull;
@@ -673,13 +731,9 @@ static int step(emu64 *e) {
          * 向量 = VBAR_EL1+0x400（来自低 EL 的同步异常），ESR_EL1 =
          * EC=0x15(SVC64) | IL=1 | ISS=imm16，ELR = SVC+4，入口屏蔽 D/A/I/F。 */
         if ((e->el & 3) == 0) {
-            e->elr_el[1] = next;
-            e->spsr_el[1] = ((uint64_t)(e->nzcv & 0xF) << 28)
-                          | ((uint64_t)((e->daif & 0xF)) << 6);
-            e->esr_el1 = (0x15ull << 26) | (1ull << 25) | ((insn >> 5) & 0xFFFF);
-            e->el = 1;
-            e->pc = e->vbar_el1 + 0x400;
-            e->daif |= 0xF;
+            /* L4A-02：统一走 take_sync_exception（EC=0x15, IL=1, ISS=imm16,
+             * ELR=SVC+4）；目标 EL1、向量 VBAR_EL1+0x400。 */
+            take_sync_exception(e, 0x15, (insn >> 5) & 0xFFFF, next, 1);
             return 0;
         }
         /* r45：EL1 SVC semihost 契约白名单——r44 CLI boot 出现 rc=0 提前停机，
@@ -819,7 +873,7 @@ static int step(emu64 *e) {
             /* r41 限容探针：盯全部 msr sp_el0 写入者与值（内核约定 EL1 期
              * SP_EL0=current 暂存、ERET 前 msr sp_el0,regs->sp 恢复）。
              * 环形留最近 4 次写入（pc,val），ERET 回 EL0 时回放。 */
-            if (e->sysregs[found].msr_pat == 0xD5184100u) {
+            if (armemu_diag_on() && e->sysregs[found].msr_pat == 0xD5184100u) {
                 static int n_sp0w = 0;
                 uint64_t v = *slot;
                 if (n_sp0w < 64)
@@ -855,7 +909,7 @@ static int step(emu64 *e) {
         /* r41 限容探针：ERET 回 EL0 时回放最近 4 次 msr sp_el0 写入 +
          * 当前 sp[0]，并记录每次回 EL0 的 sp[0] 变化序列（首 8 次全打，
          * 之后仅值变化时打，总 cap 32）。 */
-        if (el_new == 0) {
+        if (armemu_diag_on() && el_new == 0) {
             static int n_er0 = 0;
             static uint64_t last_sp0 = 0;
             static int n_printed = 0;
@@ -1381,15 +1435,16 @@ static int step(emu64 *e) {
             /* 寄存器偏移：option 3=LSL/UXTX、2=UXTW、6=SXTW，S=0/1 缩放 */
             uint32_t rm = fld(insn, 20, 16);
             uint32_t opt = (insn >> 13) & 7, sh = (insn >> 12) & 1;
-            /* r48 修复：S 位 = lsl #S，S == log2(访问宽度) == size
+            /* r48 修复：S 位 = lsl #log2(访问宽度)；Q 形式（size=0、opc=2/3）
+             * 访问宽度 16B → 指数 4，不能取 size=0（实测 ldr q,[x,#sx] 应移 4）。
              * （str s0,[x0,x3,lsl #2] 应移 2；旧码 8ull<<size 得 32，
              * far=x0+(x3<<32)=0x11a2ca610 → init SIGSEGV，diag_r48 实测） */
             /* r50 修复：off 须为 64 位——此前 uint32_t 截断负偏移（UXTX
              * 语义）致 32 位和不回绕（far=x3+x5=0x11a2c9a81 → init
              * 14.8s SIGSEGV，diag-r50-da5 实测） */
-            uint32_t amt = sh ? size : 0;
+            uint32_t amt = sh ? (q ? 4u : size) : 0;
             uint64_t rv = rd_r(e, rm), off;
-            if (opt == 3) off = rv << amt;
+            if (opt == 3 || opt == 7) off = rv << amt;   /* LSL/UXTX、SXTX：64 位源 */
             else if (opt == 2) off = (rv & 0xFFFFFFFFu) << amt;
             else if (opt == 6) off = ((uint64_t)(int64_t)(int32_t)(rv & 0xFFFFFFFFu)) << amt;
             else { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
@@ -1433,48 +1488,60 @@ static int step(emu64 *e) {
         uint32_t cmode = (insn >> 12) & 0xF;
         uint32_t imm8 = (insn >> 5 & 0x1F) | ((insn >> 16 & 7) << 5);
         int q = (insn >> 30) & 1;
-        uint64_t val = 0;
-        int esize = 0;
-        switch (cmode) {
-        case 0x0: case 0x2: case 0x4: case 0x6:  /* 32 位 lane，imm8<<(8*n) */
-            esize = 32;
-            val = (uint32_t)(imm8 << (cmode >> 1) * 8);
-            break;
-        case 0xC: case 0xD: {                    /* 32 位 lane，MSL ones 形式 */
-            int ones = (cmode & 1) ? 16 : 8;
-            uint32_t mask = (cmode & 1) ? 0xFFFF : 0xFF;
-            esize = 32;
-            val = ((uint32_t)imm8 << ones) | mask;
-            break;
-        }
-        case 0x8: case 0xA:                      /* 16 位 lane，imm8<<(8*((c>>1)&1)) */
-            esize = 16;
-            val = (uint32_t)(imm8 << ((cmode >> 1) & 1) * 8);
-            break;
-        case 0xE:
-            if ((insn >> 29) & 1) {
-                /* .2d 移位/ones 形式：clang 实测语义与 imm8 复制不同（r35 未闭环），
-                 * 显式拒绝防止静默错执行 */
+        int op = (insn >> 29) & 1;              /* r50 D14：0=MOVI/ORR，1=MVNI/BIC */
+        int rd = insn & 31;
+        int bytes = q ? 16 : 8;
+        uint8_t pat[16];
+        memset(pat, 0, 16);
+        if (cmode == 0xF) {
+            /* .2d 移位形式（沿用 r35 既有语义，仅 op=1 合法） */
+            if (!op) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            uint64_t val = imm8 << 8;
+            memcpy(pat, &val, 8);
+            memcpy(pat + 8, &val, 8);
+        } else {
+            uint64_t lane = 0;
+            int nb = 0;
+            switch (cmode & 0xE) {
+            case 0x0: case 0x2: case 0x4: case 0x6:   /* 32 位 lane */
+                lane = (uint32_t)(imm8 << (((cmode >> 1) & 3) * 8));
+                nb = 4;
+                break;
+            case 0x8: case 0xA:                        /* 16 位 lane */
+                lane = (uint16_t)(imm8 << (((cmode >> 1) & 1) * 8));
+                nb = 2;
+                break;
+            case 0xC:                            /* 32 位 lane，MSL ones */
+                if (cmode & 1) lane = ((uint32_t)imm8 << 16) | 0xFFFF;
+                else           lane = ((uint32_t)imm8 << 8) | 0xFF;
+                nb = 4;
+                break;
+            case 0xE:                            /* 字节 lane */
+                lane = imm8;
+                nb = 1;
+                break;
+            default:
                 e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
             }
-            esize = 8;                           /* 字节 lane */
-            val = imm8;
-            break;
-        case 0xF:                                /* .2d 移位形式 imm8<<8 */
-            if (!((insn >> 29) & 1)) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-            esize = 64;
-            val = imm8 << 8;
-            break;
-        default:
-            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+            for (int off = 0; off < bytes; off += nb)
+                memcpy(pat + off, &lane, nb);
         }
-        int nb = esize / 8;
-        int bytes = q ? 16 : 8;
-        uint8_t tmp[8];
-        memcpy(tmp, &val, 8);
-        memset(e->fregs[insn & 31], 0, 16);
-        for (int off = 0; off < bytes; off += nb)
-            memcpy(e->fregs[insn & 31] + off, tmp, nb);
+        /* 应用操作：MOVI/MVNI 覆盖，ORR/BIC 就地读改写（先快照 Vd 防别名） */
+        uint8_t src[16], out[16];
+        memcpy(src, e->fregs[rd], 16);
+        memset(out, 0, 16);
+        int odd_cmode = cmode & 1;
+        int kind = odd_cmode ? (op ? 3 : 2)      /* 2=ORR 3=BIC */
+                            : (op ? 1 : 0);      /* 0=MOVI 1=MVNI */
+        for (int i = 0; i < bytes; i++) {
+            switch (kind) {
+            case 0: out[i] = pat[i]; break;
+            case 1: out[i] = (uint8_t)~pat[i]; break;
+            case 2: out[i] = (uint8_t)(src[i] | pat[i]); break;
+            default: out[i] = (uint8_t)(src[i] & ~pat[i]); break;
+            }
+        }
+        memcpy(e->fregs[rd], out, 16);
         e->pc = next; return 0;
     }
     /* --- FMOV 标量两向（r45：busybox 停点 fmov d31,x0=0x9E67001F 实测）
@@ -1508,14 +1575,18 @@ static int step(emu64 *e) {
     if ((insn & 0xBF3FFC00u) == 0x0E205800u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
         int q = (insn >> 30) & 1;
-        if (!q) memmove(e->fregs[rd], e->fregs[rn], 8); /* q=0：上半保持不变 */
-        else if (rd != rn) memcpy(e->fregs[rd], e->fregs[rn], 16);
-        for (int off = 0; off < (q ? 16 : 8); off++) {
+        /* D1 修复：AArch64 向量目的写 ≤64 位（Q=0）时必须将 Vd 高 64 位置零，
+         * 不得保留旧值；先算入临时区再回写以支持 rd==rn 就地形式 */
+        uint8_t tmp[16];
+        int n = q ? 16 : 8;
+        for (int off = 0; off < n; off++) {
             uint8_t b = e->fregs[rn][off];
-            e->fregs[rd][off] = (uint8_t)((b & 1) + ((b >> 1) & 1) +
+            tmp[off] = (uint8_t)((b & 1) + ((b >> 1) & 1) +
                 ((b >> 2) & 1) + ((b >> 3) & 1) + ((b >> 4) & 1) +
                 ((b >> 5) & 1) + ((b >> 6) & 1) + ((b >> 7) & 1));
         }
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], tmp, n);
         e->pc = next; return 0;
     }
 
@@ -1559,23 +1630,29 @@ static int step(emu64 *e) {
         if (nregs == 0) {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
-        int bytes = nregs * (q ? 16 : 8);
-        uint8_t tmp[64];
-        /* mem_read/mem_write 单次至多 8 字节：按 8 字节分块 */
+        /* D6 修复：每寄存器独立搬运一个结构（Q=1=16B / Q=0=8B），
+         * 目标寄存器号 mod 32 回绕；加载时整个 Vd 先清零（D1）。
+         * mem_read/mem_write 单次至多 8 字节：按 8 字节分块 */
+        int per = q ? 16 : 8;
+        uint64_t base = base_r(e, rn);
         int ok = 1;
-        for (int off = 0; ok && off < bytes; off += 8) {
-            int chunk = bytes - off < 8 ? bytes - off : 8;
-            uint64_t v;
-            if (L) {
-                ok = mem_read(e, base_r(e, rn) + off, chunk, &v) == 0;
-                if (ok) memcpy(tmp + off, &v, chunk);
-            } else {
-                memcpy(&v, e->fregs[rt] + off, chunk);
-                ok = mem_write(e, base_r(e, rn) + off, chunk, v) == 0;
+        for (int i = 0; i < nregs && ok; i++) {
+            uint32_t reg = (rt + i) & 31;
+            uint64_t addr = base + (uint64_t)i * per;
+            if (L) memset(e->fregs[reg], 0, 16);
+            for (int off = 0; off < per && ok; off += 8) {
+                int chunk = per - off < 8 ? per - off : 8;
+                uint64_t v;
+                if (L) {
+                    ok = mem_read(e, addr + off, chunk, &v) == 0;
+                    if (ok) memcpy(e->fregs[reg] + off, &v, chunk);
+                } else {
+                    memcpy(&v, e->fregs[reg] + off, chunk);
+                    ok = mem_write(e, addr + off, chunk, v) == 0;
+                }
             }
         }
         if (!ok) return -1;
-        if (L) memcpy(e->fregs[rt], tmp, bytes);
         e->pc = next; return 0;
     }
 
@@ -1584,7 +1661,9 @@ static int step(emu64 *e) {
      * 0q001100 1 Rm 00L0 xxxx 11 Rn Rd（bit23=1、bits11:10=11），reg 数由
      * b15:12（7/A/6/2→1/2/3/4），LD2/3/4 显式非法；Rm=11111 为立即写回
      * （增量 = reg数×(q?16:8)），否则按 Rm 寄存器值写回 --- */
-    if ((insn & 0xBF800C00u) == 0x0C800C00u) {
+    /* D7 修复：bits11:10 是排列（size）字段，00=8b/01=16b/10=32b/11=64b
+     * 均合法；门不再固定为 11（此前仅 dword 排列可用）。Rm=31 立即增量。 */
+    if ((insn & 0xBF800000u) == 0x0C800000u) {
         uint32_t rt = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
         int L = (insn >> 22) & 1;
@@ -1593,22 +1672,28 @@ static int step(emu64 *e) {
         if (nregs == 0) {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
-        int bytes = nregs * (q ? 16 : 8);
-        uint8_t tmp[64];
+        /* D6 修复：同上，逐寄存器搬运并清零 Vd 上半 */
+        int per = q ? 16 : 8;
+        int bytes = nregs * per;
+        uint64_t base = base_r(e, rn);
         int ok = 1;
-        for (int off = 0; ok && off < bytes; off += 8) {
-            int chunk = bytes - off < 8 ? bytes - off : 8;
-            uint64_t v;
-            if (L) {
-                ok = mem_read(e, base_r(e, rn) + off, chunk, &v) == 0;
-                if (ok) memcpy(tmp + off, &v, chunk);
-            } else {
-                memcpy(&v, e->fregs[rt] + off, chunk);
-                ok = mem_write(e, base_r(e, rn) + off, chunk, v) == 0;
+        for (int i = 0; i < nregs && ok; i++) {
+            uint32_t reg = (rt + i) & 31;
+            uint64_t addr = base + (uint64_t)i * per;
+            if (L) memset(e->fregs[reg], 0, 16);
+            for (int off = 0; off < per && ok; off += 8) {
+                int chunk = per - off < 8 ? per - off : 8;
+                uint64_t v;
+                if (L) {
+                    ok = mem_read(e, addr + off, chunk, &v) == 0;
+                    if (ok) memcpy(e->fregs[reg] + off, &v, chunk);
+                } else {
+                    memcpy(&v, e->fregs[reg] + off, chunk);
+                    ok = mem_write(e, addr + off, chunk, v) == 0;
+                }
             }
         }
         if (!ok) return -1;
-        if (L) memcpy(e->fregs[rt], tmp, bytes);
         /* 后变址写回在访存成功后进行（同 r41 LDP/STP 纪律） */
         base_w(e, rn, base_r(e, rn) + (rm == 31 ? (uint64_t)bytes : rd_r(e, rm)));
         e->pc = next; return 0;
@@ -1620,42 +1705,62 @@ static int step(emu64 *e) {
     if ((insn & 0xBF3FFC00u) == 0x0E209800u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
         int q = (insn >> 30) & 1;
-        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S；size=11 显式非法 */
-        if (lb == 8) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S/D；size=11（.2d）仅 Q=1 合法 */
+        if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int nlanes = (q ? 16 : 8) / lb;
+        /* D12 修复：Rn==Rd（就地形式，如 strlen 的 cmeq v0.8b,v0.8b,#0）
+         * 必须先取源快照再清零目的，否则源被清成全零 → 恒判零。
+         * 真实后果：glibc strlen SIMD 阶段提前判定 NUL → 57 字节串返回 32，
+         * join 少算分配尺寸 → strcpy 溢出覆盖 malloc top chunk 头。 */
+        uint8_t src[16];
+        memcpy(src, e->fregs[rn], 16);
         memset(e->fregs[rd], 0, 16);
         for (int i = 0; i < nlanes; i++) {
             uint64_t v = 0;
-            memcpy(&v, e->fregs[rn] + i * lb, lb);
+            memcpy(&v, src + i * lb, lb);
             if (v == 0) memset(e->fregs[rd] + i * lb, 0xFF, lb);
         }
         e->pc = next; return 0;
     }
 
-    /* --- AdvSIMD SHRN 右移窄化（r45：busybox strlen 路径实测
+    /* --- AdvSIMD SHRN/SHRN2 右移窄化（r45/r53：busybox strlen 路径实测
      * shrn v2.8b,v1.8h,#4=0x0F0C8422；clang 基准：#8=0x0F088422、#1=0x0F0F8422、
-     * .4h=#4=0x0F1C8422）。编码 0q001111 immh:6 110001 10 Rn Rd：
-     * shift = 2*esize_out - immh6（immh6∈[esize_out, 2*esize_out)），
-     * q=0：8 lane 窄化（.8b/.4h/.2s）；q=1（SHRN2）暂显式非法 --- */
-    if ((insn & 0xBF00FC00u) == 0x0F008400u) {
+     * .4h=#4=0x0F1C8422、.2s=#4=0x0F3C8422；q=1 为 SHRN2（结果写高 64 位）。
+     * 编码 0Q001111 immh:7 110001 10 Rn Rd：imm=(bits22:16)，最高置位定
+     * esize，shift = 2*esize - imm（esize∈{8,16,32}）；q=0 整寄存器清零后
+     * 写低 64 位，q=1 只写高 64 位、低 64 位保持 Vd 原值（Unicorn/QEMU 实证）。 */
+    if (((insn & 0xFFC0FC00u) == 0x0F008400u) ||
+        ((insn & 0xFFC0FC00u) == 0x4F008400u)) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
         int q = (insn >> 30) & 1;
-        int esz = 1 << ((insn >> 22) & 3);        /* dest lane 字节：B=1/H=2/S=4 */
-        int immh6 = (insn >> 16) & 0x3F;
-        int shift = 16 * esz - immh6;
-        if (q || immh6 == 0 || shift < 1 || shift > 8 * esz) {
+        /* D8 修复：esize/shift 由 immh:immb（bits22:16）最高置位译出，
+         * 不能用 bits23:22。immh:immb ∈ [esz,2*esz)，shift = 2*esz - imm */
+        int imm = (insn >> 16) & 0x7F;
+        if (imm == 0) {
             e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
-        uint64_t mask = (1ull << (8 * esz)) - 1;
-        /* r50：rn==rd 就地形式须先算入临时区再回写——此前 memset 先清目标
-         * 寄存器，源（cmlt 成员位）被提前摧毁 → busybox strcspn 位图打包
-         * 全零 → ash 解析器逐 NUL 步进 4MB SIGSEGV（kill-init 根因） */
-        uint8_t sres[16] = { 0 };
-        for (int i = 0; i < 8; i++) {             /* q=0：源 .8h/.4s/.2d = 8 lane */
+        int hb = 31 - __builtin_clz((unsigned)imm);   /* imm>0，最高置位 */
+        int k = hb >= 3 ? hb - 3 : 0;
+        int esz = 1 << (3 + k);                       /* 目的 lane：8/16/32 */
+        int shift = 2 * esz - imm;
+        if (esz > 32 || shift < 1 || shift > esz) {
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        uint64_t mask = (1ull << esz) - 1;        /* esz 为位宽 */
+        int lb = esz >> 3;                        /* 目的 lane 字节数 */
+        /* 目的 64 位内 8/lb 个 lane；源读取完整 16B Vn 的前若干双宽 lane。
+         * rn==rd 就地形式：q=0 先整体清零再回写；q=1 先复制 Vd 到临时区，
+         * 源读数不受影响。 */
+        int nlanes = 8 / lb;
+        uint8_t sres[16];
+        if (q) memcpy(sres, e->fregs[rd], 16);    /* SHRN2 低 64 位保持 */
+        else memset(sres, 0, 16);
+        int off = q ? 8 : 0;
+        for (int i = 0; i < nlanes; i++) {        /* 源 .8h/.4s/.2d */
             uint64_t v = 0;
-            memcpy(&v, e->fregs[rn] + i * 2 * esz, 2 * esz);
+            memcpy(&v, e->fregs[rn] + i * 2 * lb, 2 * lb);
             uint64_t res = (v >> shift) & mask;
-            memcpy(sres + i * esz, &res, esz);
+            memcpy(sres + off + i * lb, &res, lb);
         }
         memcpy(e->fregs[rd], sres, 16);
         e->pc = next; return 0;
@@ -1664,11 +1769,11 @@ static int step(emu64 *e) {
     /* --- AdvSIMD CMEQ 寄存器版（3-same U=1 opcode 100011）（r45：busybox
      * strlen 路径实测 cmeq v3.16b,v1.16b,v0.16b=0x6E208C23 capstone 对拍）。
      * lane 相等 → 全 1 否则全 0；size=b23:22（B/H/S），q 选 8/16 lane --- */
-    if ((insn & 0xBFFCFC00u) == 0x2E208C00u) {
+    if ((insn & 0xBF20FC00u) == 0x2E208C00u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
-        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S；size=11（.2d）显式非法 */
-        if (lb == 8) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S/D；size=11（.2d）仅 Q=1 合法 */
+        if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int nlanes = (q ? 16 : 8) / lb;
         uint8_t tmp[16];
         memset(tmp, 0, 16);
@@ -1685,12 +1790,17 @@ static int step(emu64 *e) {
     /* --- AdvSIMD BIT（3-different）（r45：busybox strlen 路径实测
      * bit v2.16b,v3.16b,v4.16b=0x6EA41C62 capstone 对拍）。
      * Vd = (Vn & Vm) | (Vd & ~Vm)；编码 0q101110 00 0 Rm 000111 10 Rn Rd --- */
-    if ((insn & 0xBF00FF00u) == 0x2E001C00u) {
+    if ((insn & 0xBFE0FC00u) == 0x2EA01C00u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        /* D1 修复：BIT Q=0 时只影响低 8 字节且高 64 位清零；
+         * D5 修复：门固定为 BIT（bits23:21=101、U=1），Rn 5 位全自由 */
+        int n = q ? 16 : 8;
         uint8_t tmp[16];
-        for (int i = 0; i < 16; i++) {
-            uint8_t n = e->fregs[rn][i], m = e->fregs[rm][i], d = e->fregs[rd][i];
-            tmp[i] = (uint8_t)((n & m) | (d & ~m));
+        memset(tmp, 0, 16);
+        for (int i = 0; i < n; i++) {
+            uint8_t nn = e->fregs[rn][i], m = e->fregs[rm][i], d = e->fregs[rd][i];
+            tmp[i] = (uint8_t)((nn & m) | (d & ~m));
         }
         memcpy(e->fregs[rd], tmp, 16);
         e->pc = next; return 0;
@@ -1700,17 +1810,22 @@ static int step(emu64 *e) {
      * ext v31.16b,v31.16b,v31.16b,#8=0x6E1F43FF capstone 对拍；clang 基准
      * .8b,#3=0x2E021821）。拼接 Vn:Vm（Vn 高位、Vm 低位）共 2*len 字节，
      * 从 imm4 偏移取 len 字节：result[i] = concat[i + imm4] --- */
-    if ((insn & 0xBFE0FC00u) == 0x2E004000u) {
+    if ((insn & 0xBFE08400u) == 0x2E000000u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
-        int index = (insn >> 12) & 0xF;
+        /* D2 修复：index = imm4 = bits14:11（旧码误取 bits15:12）；
+         * 门不再固定 bits14:11（旧门只接受 #8）。 */
+        int index = (insn >> 11) & 0xF;
         int len = q ? 16 : 8;                     /* 目标/各源半段字节数 */
+        if (index >= len) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         uint8_t tmp[16];
+        memset(tmp, 0, 16);
         for (int i = 0; i < len; i++) {
             int src = i + index;                  /* 拼接内偏移：0..2*len-1 */
             if (src < len) tmp[i] = e->fregs[rn][src];
             else tmp[i] = e->fregs[rm][src - len];
         }
+        memset(e->fregs[rd], 0, 16);
         memcpy(e->fregs[rd], tmp, len);
         e->pc = next; return 0;
     }
@@ -1718,11 +1833,11 @@ static int step(emu64 *e) {
     /* --- AdvSIMD CMHS 寄存器版（3-same U=1 opcode 001111）（r45：busybox
      * strlen 路径实测 cmhs v3.16b,v3.16b,v1.16b=0x6E213C63 capstone 对拍）。
      * lane 无符号 a >= b → 全 1 否则全 0；size=b23:22（B/H/S），q 选 8/16 lane --- */
-    if ((insn & 0xBFFCFC00u) == 0x2E203C00u) {
+    if ((insn & 0xBF20FC00u) == 0x2E203C00u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
-        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S；size=11（.2d）显式非法 */
-        if (lb == 8) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S/D；size=11（.2d）仅 Q=1 合法 */
+        if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int nlanes = (q ? 16 : 8) / lb;
         uint8_t tmp[16];
         memset(tmp, 0, 16);
@@ -1755,6 +1870,8 @@ static int step(emu64 *e) {
         else if (op6 == 0x2A && !u) kind = 2;
         else if (op6 == 0x26 && u) kind = 3;
         if (kind >= 0) {
+            /* .2d 形式仅 Q=1 合法（clang/Unicorn 均接受 cmxx #0 .2d Q=1） */
+            if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
             int nlanes = (q ? 16 : 8) / lb;
             uint8_t tmp[16];
             memset(tmp, 0, 16);
@@ -1767,8 +1884,8 @@ static int step(emu64 *e) {
                           : kind == 2 ? se < 0 : se <= 0;
                 if (hit) memset(tmp + i * lb, 0xFF, lb);
             }
-            /* Q=0 高 64 位保持 */
-            memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+            /* D1 修复：tmp 已清零，Q=0 也须把高 64 位一并写零 */
+            memcpy(e->fregs[rd], tmp, 16);
             e->pc = next; return 0;
         }
         /* kind<0：族外形式（CMEQ#0/U=1 0x2A 等）落到后续既有门 */
@@ -1790,9 +1907,9 @@ static int step(emu64 *e) {
         int is_min = (op10 == 3);
         int npairs = (q ? 16 : 8) / (2 * lb);
         uint8_t tmp[16];
+        memset(tmp, 0, 16);
         for (int i = 0; i < npairs; i++) {
-            /* pairwise：结果第 2i 对取 Vn 相邻 lane，第 2i+1 对取 Vm 相邻 lane
-             *（与 ADDP 同构：d[2i]=op(n[2i],n[2i+1])，d[2i+1]=op(m[2i],m[2i+1])） */
+            /* pairwise：目的布局前半 = Vn 成对结果，后半 = Vm 成对结果（D3） */
             uint64_t a = 0, b = 0, c = 0, d = 0;
             int off = i * 2 * lb;
             memcpy(&a, e->fregs[rn] + off, lb);
@@ -1813,12 +1930,39 @@ static int step(emu64 *e) {
             uint64_t r2 = is_min ? (u ? (c < d ? c : d) : (sc < sd ? c : d))
                                  : (u ? (c > d ? c : d) : (sc > sd ? c : d));
             for (int k = 0; k < lb; k++) {
-                tmp[off + k] = (uint8_t)(r1 >> (8 * k));
-                tmp[off + lb + k] = (uint8_t)(r2 >> (8 * k));
+                tmp[i * lb + k] = (uint8_t)(r1 >> (8 * k));
+                tmp[(npairs + i) * lb + k] = (uint8_t)(r2 >> (8 * k));
             }
         }
 #undef SIMD_MAXP_SX
-        /* Q=0 只写低 64 位，高 64 位保持（ARM 64 位形式不动 Vd 上半，同 CNT 先例） */
+        /* D1/D3 修复：整寄存器先清零（Q=0 高 64 位清零），低半写结果 */
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD ADDP（pairwise add，r50 D15：busybox applet exec 实测
+     * addp v0.16b,v1.16b,v2.16b=0x4E22BC20；族 .8b/.4h/.2s/.1d(Q=0)、
+     * .16b/.8h/.4s/.2d(Q=1)）。编码 0Q 0 001110 size 1 Rm 110101 Rn Rd：
+     * 前半 = Vn 相邻元素两两和，后半 = Vm 相邻元素两两和；按 lane 宽回绕。 */
+    if ((insn & 0xBF20FC00u) == 0x0E20BC00u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int lb = 1 << ((insn >> 22) & 3);
+        int npairs = (q ? 16 : 8) / (2 * lb);
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int i = 0; i < npairs; i++) {
+            for (int half = 0; half < 2; half++) {
+                const uint8_t *src = half ? e->fregs[rm] : e->fregs[rn];
+                uint64_t a = 0, b = 0, sum;
+                memcpy(&a, src + (2 * i) * lb, lb);
+                memcpy(&b, src + (2 * i + 1) * lb, lb);
+                sum = a + b;
+                memcpy(tmp + (half * npairs + i) * lb, &sum, lb);
+            }
+        }
+        memset(e->fregs[rd], 0, 16);
         memcpy(e->fregs[rd], tmp, q ? 16 : 8);
         e->pc = next; return 0;
     }
@@ -1829,10 +1973,28 @@ static int step(emu64 *e) {
     if ((insn & 0x9FE0FC00u) == 0x0E601C00u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
+        /* D1 修复：Q=0 时高 64 位清零，不得保留 */
+        int n = q ? 16 : 8;
         uint8_t tmp[16];
-        for (int i = 0; i < 16; i++)
+        memset(tmp, 0, 16);
+        for (int i = 0; i < n; i++)
             tmp[i] = (uint8_t)(e->fregs[rn][i] & ~e->fregs[rm][i]);
-        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD AND（3-same logical，size=01；r50 D14：busybox applet 实测
+     * and v1.16b,v1.16b,v0.16b=0x4E201C21）。Vd=Vn&Vm；Q=0 高 64 位清零。
+     * 与 BIC 同族（opcode bits15:10=000111），size 区分 AND(00)/BIC(01)。 --- */
+    if ((insn & 0x9FE0FC00u) == 0x0E201C00u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int n = q ? 16 : 8;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int i = 0; i < n; i++)
+            tmp[i] = (uint8_t)(e->fregs[rn][i] & e->fregs[rm][i]);
+        memcpy(e->fregs[rd], tmp, 16);
         e->pc = next; return 0;
     }
 
@@ -1853,41 +2015,153 @@ static int step(emu64 *e) {
         for (int r = 0; r <= len; r++)
             memcpy(tab + r * 16, e->fregs[(rn + r) & 31], 16);
         uint8_t tmp[16];
+        memset(tmp, 0, 16);
         for (int i = 0; i < nbytes; i++) {
             unsigned idx = e->fregs[rm][i];
             tmp[i] = (idx < (unsigned)(16 * (len + 1)))
                      ? tab[idx] : (tbx ? e->fregs[rd][i] : 0);
         }
-        /* Q=0 高 64 位保持（只回写低 8 字节，同 CNT/MOVI 先例） */
+        /* D1 修复：Q=0 高 64 位清零 */
+        memset(e->fregs[rd], 0, 16);
         memcpy(e->fregs[rd], tmp, nbytes);
         e->pc = next; return 0;
     }
 
-    /* --- AdvSIMD SSHL/USHL（向量按 lane 寄存器移位，r50：busybox init 实测
+    /* --- AdvSIMD ZIP1/ZIP2（交错存取，波3b D10）clang 基准：
+     * zip1 v2.16b,v1.16b,v0.16b=0x4E003822、zip2=0x4E007822（bit14 区分）。
+     * 编码 0Q001110 size 00 Rm 001110/011110 Rn Rd：目的 lane 2e 取 Vn 第 e
+     * （ZIP1）或第 half+e（ZIP2）个元素，lane 2e+1 取 Vm 同序号元素；
+     * size=11（.2d）仅 Q=1，Q=0 上半清零。 --- */
+    if ((insn & 0xBF20FC00u) == 0x0E003800u ||
+        (insn & 0xBF20FC00u) == 0x0E007800u) {
+        int is2 = (insn & 0x00004000u) != 0;
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S/D */
+        if (lb == 8 && !q) {                      /* .2d 形式仅 Q=1 合法 */
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        int elems = (q ? 16 : 8) / lb;
+        int half = elems / 2;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int ee = 0; ee < half; ee++) {
+            int src = ee + (is2 ? half : 0);
+            memcpy(tmp + 2 * ee * lb, e->fregs[rn] + src * lb, lb);
+            memcpy(tmp + (2 * ee + 1) * lb, e->fregs[rm] + src * lb, lb);
+        }
+        memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD REV16/REV32/REV64（字节序反转，波3b D10）clang 基准：
+     * rev16 v1.16b,v0.16b=0x4E201801、rev32 v1.8h=0x6E600801、
+     * rev64 v1.4s=0x4EA00801。编码组 bit31=0、bits28:24=01110、bit21=1、
+     * bits20:16=0；op15:10=000110(REV16)/000010(REV32|64)；bit29(U)+size
+     * 定形式：REV16 U=0/size=00；REV32 U=1/size<=01；REV64 U=0/size<=10。
+     * 语义：block=kind/8 字节内反转 nelem=block/esz 个 esz 位元素（size 为
+     * 源元素宽度）；非法组合显式拒绝（不放宽接受）。Q=0 只处理低 8 字节且
+     * 上半清零。 --- */
+    if (((insn >> 31) & 1) == 0 && ((insn >> 24) & 0x1F) == 0x0E &&
+        ((insn >> 21) & 1) == 1 && ((insn >> 16) & 0x1F) == 0 &&
+        (((insn >> 10) & 0x3F) == 0x06 || ((insn >> 10) & 0x3F) == 0x02)) {
+        uint32_t op = (insn >> 10) & 0x3F;
+        int q = (insn >> 30) & 1, u = (insn >> 29) & 1;
+        int size = (insn >> 22) & 3;
+        int block, esz;
+        if (op == 0x06) {                         /* REV16 */
+            if (u || size != 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            block = 2; esz = 1;
+        } else if (u) {                           /* REV32 */
+            if (size > 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            block = 4; esz = size == 0 ? 1 : 2;
+        } else {                                  /* REV64 */
+            if (size > 2) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            block = 8; esz = 1 << size;
+        }
+        uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
+        int n = q ? 16 : 8;
+        int nelem = block / esz;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int blk = 0; blk < n; blk += block) {
+            for (int ee = 0; ee < nelem; ee++)
+                memcpy(tmp + blk + (nelem - 1 - ee) * esz,
+                       e->fregs[rn] + blk + ee * esz, esz);
+        }
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], tmp, n);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD ADD/SUB/MUL（向量逐 lane，波3b D10）clang 基准：
+     * add v2.16b,v1.16b,v0.16b=0x4E208422、sub=0x6E208422、mul=0x4E209C22。
+     * 编码 0QU001110 size 1 Rm 100001(ADD/SUB)/100111(MUL) 10 Rn Rd；
+     * U=b29 选 SUB/ADD（MUL 恒 U=0），size=b23:22。结果按 lane 截断到
+     * size 宽度；Q=0 高 64 位清零。.2d 仅 Q=1（ADD/SUB），MUL 无 .2d。 --- */
+    if ((insn & 0x9F20FC00u) == 0x0E208400u ||
+        (insn & 0x9F20FC00u) == 0x0E209C00u) {
+        int is_mul = (insn & 0x00001000u) != 0;   /* op bit12=1 → MUL */
+        int u = (insn >> 29) & 1;
+        int q = (insn >> 30) & 1;
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int lb = 1 << ((insn >> 22) & 3);
+        if (lb == 8 && (is_mul || !q)) {          /* .2d 仅 Q=1，且无 MUL */
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
+        int nlanes = (q ? 16 : 8) / lb;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int i = 0; i < nlanes; i++) {
+            uint64_t a = 0, b = 0;
+            memcpy(&a, e->fregs[rn] + i * lb, lb);
+            memcpy(&b, e->fregs[rm] + i * lb, lb);
+            uint64_t r = is_mul ? a * b : u ? a - b : a + b;
+            memcpy(tmp + i * lb, &r, lb);         /* 小端截断写入 */
+        }
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD SSHL/USHL（向量按 lane 寄存器移位，r50/r53：busybox init 实测
      * sshl v0.16b,v0.16b,v2.16b=0x4E224400 clang 汇编 5 条对拍）。
      * 编码 0QU001110 size 1 Rm 010001 Rn Rd：门 & 0x9F20FC00==0x0E204400，
-     * U=b29 选无/有符号，size=b23:22（语义恒按字节 lane）。移位量取 Vm lane
-     * 的 int8 有符号值：m≥0 左移（m≥8 全 0），m<0 右移（SSHL 算术/USHL 逻辑，
-     * −m≥8 时按符号全 0/全 F）。Q=0 高 64 位保持 --- */
+     * U=b29 选无/有符号，size=b23:22。D11 修复：按 size 元素宽度整体移位
+     * （非逐字节），移位量取 Vm 对应元素最低有效字节的 int8 值：
+     * m≥0 左移（m≥元素位宽 全 0），m<0 右移（USHL 逻辑/SSHL 算术，
+     * −m≥位宽 时按符号全 0/全 F）。Q=0 高 64 位清零；.2d（size=11）仅 Q=1。 */
     if ((insn & 0x9F20FC00u) == 0x0E204400u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
         int u = (insn >> 29) & 1;
-        int nbytes = q ? 16 : 8;
-        uint8_t tmp[16];
-        for (int i = 0; i < nbytes; i++) {
-            int m = (int8_t)e->fregs[rm][i];
-            int r;
-            if (m >= 0)
-                /* 左移按无符号字节（有符号 n<<m 为 UB，截断语义等价） */
-                r = (m < 8) ? (int)(((uint32_t)e->fregs[rn][i] << m) & 0xFF) : 0;
-            else if (-m < 8)
-                r = (u ? e->fregs[rn][i] >> -m
-                       : (int8_t)e->fregs[rn][i] >> -m) & 0xFF;
-            else
-                r = (!u && (e->fregs[rn][i] & 0x80)) ? 0xFF : 0;
-            tmp[i] = (uint8_t)r;
+        int lb = 1 << ((insn >> 22) & 3);         /* 元素字节数 B/H/S/D */
+        if (lb == 8 && !q) {                      /* .2d 形式仅 Q=1 合法 */
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
         }
+        int nbytes = q ? 16 : 8;
+        int n = nbytes / lb;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int i = 0; i < n; i++) {
+            int m = (int8_t)e->fregs[rm][i * lb];  /* 元素低字节为有符号移位量 */
+            uint64_t a = 0;
+            memcpy(&a, e->fregs[rn] + i * lb, lb);
+            uint64_t mask = lb == 8 ? ~0ull : ((1ull << (8 * lb)) - 1);
+            uint64_t r;
+            if (m >= 0) {
+                /* 左移按无符号元素（有符号 n<<m 为 UB，截断语义等价） */
+                r = (m < 8 * lb) ? ((a << m) & mask) : 0;
+            } else if (-m < 8 * lb) {
+                if (u) r = (a >> -m) & mask;
+                else r = ((uint64_t)(sext(a, 8 * lb) >> -m)) & mask;
+            } else {
+                r = (!u && ((a >> (8 * lb - 1)) & 1)) ? mask : 0;
+            }
+            memcpy(tmp + i * lb, &r, lb);
+        }
+        /* D1 修复：Q=0 高 64 位清零 */
+        memset(e->fregs[rd], 0, 16);
         memcpy(e->fregs[rd], tmp, nbytes);
         e->pc = next; return 0;
     }
@@ -1897,12 +2171,18 @@ static int step(emu64 *e) {
      * 编码 0QU0 1111 immh:immb(8) 000001 Rn Rd：immh:immb ∈ [esz,2*esz-1]，
      * shift = 2*esz - immh:immb（esz = 8<<size）；U=1 无符号右移、U=0 算术右移；
      * Q=0 高 64 位保持。SHL（bits15:10=010101）等其余移位形式未实现 --- */
-    if ((insn & 0x1F00FC00u) == 0x0F000400u) {
+    if ((insn & 0x9F80FC00u) == 0x0F000400u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
         int q = (insn >> 30) & 1;
         int u = (insn >> 29) & 1;
-        int esz = 8 << ((insn >> 22) & 3);
-        int shift = 2 * esz - ((insn >> 16) & 0xFF);
+        /* D8 修复：esize/shift 由 immh:immb（bits22:16）最高置位译出 */
+        int imm = (insn >> 16) & 0x7F;
+        if (imm == 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int hb = 31 - __builtin_clz((unsigned)imm);
+        int k = hb >= 3 ? hb - 3 : 0;
+        int esz = 8 << k;                        /* 8/16/32/64 */
+        int shift = 2 * esz - imm;
+        if (esz == 64 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         if (shift < 1 || shift > esz) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         int lb = esz / 8;
         int nlanes = (q ? 16 : 8) / lb;
@@ -1919,7 +2199,8 @@ static int step(emu64 *e) {
             }
             for (int k = 0; k < lb; k++) tmp[i * lb + k] = (uint8_t)(r >> (8 * k));
         }
-        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        /* D1 修复：tmp 已清零，整寄存器回写（Q=0 高 64 位清零） */
+        memcpy(e->fregs[rd], tmp, 16);
         e->pc = next; return 0;
     }
 
@@ -2318,6 +2599,7 @@ static int step(emu64 *e) {
         if (mode == 3 || mode == 0 || mode == 2) addr += imm9; /* pre/unscaled/LDTR-STTR：基址+偏移（mode=2 无写回，r26） */
         uint64_t v = 0;
         int ok = 1;
+        if (mode == 2) e->unpriv_access = 1;   /* LDTR/STTR：EL0 翻译域 */
         if (opc == 1) {
             ok = mem_read(e, addr, bytes, &v) == 0;
             if (ok && size == 2) v &= 0xFFFFFFFFu;
@@ -2420,6 +2702,24 @@ int emu64_add_mmio(emu64 *e, uint64_t start, uint64_t end,
 
 int emu64_raise_irq(emu64 *e) { e->irq_pending = 1; return 0; }
 int emu64_raise_fiq(emu64 *e) { e->fiq_pending = 1; return 0; }
+
+/* ---- L4A-02 异常/调试注入骨架 ---- */
+int emu64_raise_serror(emu64 *e) { if (!e) return -1;
+    e->serror_pending = 1; e->serror_iss = 0; return 0; }
+int emu64_inject_serror(emu64 *e, uint32_t iss) { if (!e) return -1;
+    e->serror_pending = 1; e->serror_iss = iss; return 0; }
+int emu64_raise_debug(emu64 *e, int kind, uint32_t iss) { if (!e) return -1;
+    if (kind < ARMEMU_DBG_BREAKPOINT || kind > ARMEMU_DBG_SOFTSTEP) return -1;
+    e->debug_kind = kind; e->debug_iss = iss; return 0; }
+int     emu64_set_mdscr_el1(emu64 *e, uint64_t v) { if (!e) return -1;
+    e->mdscr_el1 = v; return 0; }
+uint64_t emu64_get_mdscr_el1(const emu64 *e) { return e ? e->mdscr_el1 : 0; }
+uint64_t emu64_esr_el1(const emu64 *e) { return e ? e->esr_el1 : 0; }
+uint64_t emu64_elr_el1(const emu64 *e) { return e ? e->elr_el[1] : 0; }
+uint64_t emu64_far_el1(const emu64 *e) { return e ? e->far_el1 : 0; }
+uint64_t emu64_spsr_el1(const emu64 *e) { return e ? e->spsr_el[1] : 0; }
+uint32_t emu64_el(const emu64 *e) { return e ? (uint32_t)(e->el & 3) : 0; }
+
 uint64_t emu64_cycles(const emu64 *e) { return e->cycles; }
 uint32_t emu64_daif(const emu64 *e) { return (uint32_t)(e->daif & 0xF); }
 void emu64_set_step_hook(emu64 *e, void (*fn)(void *user), void *user) {
@@ -2455,9 +2755,20 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
             /* r26：EL0 同步异常已注入（pc 已指向异常向量）→ 从向量续跑。
              * r48：续跑前补调 step_hook——否则取证探针在向量入口
              * （elr/far/esr 已写好、内核 mrs 之前）永远看不到中止事件。 */
-            if (e->abort_injected) {
-                e->abort_injected = 0;
+            if (e->exc_injected) {
+                e->exc_injected = 0;
                 if (e->step_hook) e->step_hook(e->step_hook_user);
+                continue;
+            }
+            /* L4A-02：EL0 执行未实现编码 → 注入 EL1 Undefined Instruction
+             * 异常（EC=0x00, IL=1, ISS=指令编码），内核可走
+             * do_undefinstr/send_sig(SIGILL)。BRK 不是未定义指令，保留旧
+             * BUG/WARN 分流语义；EL1+ 非法编码仍按 fatal 停机处理。 */
+            if ((e->el & 3) == 0 && e->last_err == ARMEMU_ERR_ILLEGAL_INSN &&
+                (e->cur_insn & 0xFFE0001Fu) != 0xD4200000u) {
+                e->last_err = ARMEMU_ERR_NONE;   /* 已转为异常，非模拟器错误 */
+                take_sync_exception(e, ARMEMU_EC_UNDEF,
+                                    e->cur_insn & 0x1FFFFFFu, e->pc, 1);
                 continue;
             }
             return -1;
@@ -2467,6 +2778,21 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
          * 计数值恒 0 会使延迟循环永不退出（r12 卡点实测） */
         e->cntvct_el0 = e->cntpct_el0 = e->cycles;
         if (e->step_hook) e->step_hook(e->step_hook_user);
+        /* L4A-02：异步异常在指令边界采样。SError 由 DAIF.A(bit2) 屏蔽，
+         * debug 异常由 DAIF.D(bit3) 屏蔽；被屏蔽时保持 pending 等待解除。 */
+        if (e->serror_pending && !((e->daif & 0xF) & 0x4)) {
+            uint32_t iss = e->serror_iss;
+            e->serror_pending = 0;
+            take_async_serror(e, iss);
+            continue;
+        }
+        if (e->debug_kind && !((e->daif & 0xF) & 0x8)) {
+            int kind = e->debug_kind;
+            uint32_t iss = e->debug_iss;
+            e->debug_kind = 0;
+            take_debug_exception(e, kind, iss);
+            continue;
+        }
         /* 中断采样：pending 且未被 DAIF 屏蔽则进入 EL1 IRQ 向量 */
         if (e->fiq_pending && !((e->daif & 0xF) & 0x1)) {
             e->fiq_pending = 0; take_exception(e, 0);
