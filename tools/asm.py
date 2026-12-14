@@ -18,6 +18,7 @@ import re
 REGS = {f"x{i}": i for i in range(31)}
 REGS.update({f"w{i}": i for i in range(31)})
 REGS["xzr"] = REGS["wzr"] = 31
+REGS["sp"] = 31  # 基址/目标为 31 时按当前 EL 的 SP（base_w/SP 写语义）
 
 COND = {"eq": 0, "ne": 1, "cs": 2, "hs": 2, "cc": 3, "lo": 3, "mi": 4, "pl": 5,
         "vs": 6, "vc": 7, "hi": 8, "ls": 9, "ge": 10, "lt": 11, "gt": 12,
@@ -31,8 +32,9 @@ SYSREGS = {
     "ttbr0_el1": (0xD5382000, 0xD5182000), "ttbr1_el1": (0xD5382020, 0xD5182020),
     "mair_el1": (0xD538A200, 0xD518A200), "vbar_el1": (0xD538C000, 0xD518C000),
     "cntfrq_el0": (0xD53BE000, 0xD51BE000), "cntpct_el0": (0xD53BE020, None),
-    "cntvct_el0": (0xD53BE040, None), "sp_el0": (0xD5384100, None),
-    "elr_el1": (0xD5384020, 0xD5184020), "spsr_el1": (0xD5384000, None),
+    "cntvct_el0": (0xD53BE040, None), "sp_el0": (0xD5384100, 0xD5184100),
+    "elr_el1": (0xD5384020, 0xD5184020), "spsr_el1": (0xD5384000, 0xD5184000),
+    "esr_el1": (0xD5385200, 0xD5185200), "far_el1": (0xD5386000, 0xD5186000),
     "currentel": (0xD5384240, None), "hcr_el2": (0xD53C1100, 0xD51C1100),
     "sctlr_el2": (0xD53C1000, 0xD51C1000), "vbar_el2": (0xD53CC000, 0xD51CC000),
     "vttbr_el2": (0xD53C2100, 0xD51C2100), "cnthctl_el2": (0xD53CE100, 0xD51CE100),
@@ -71,6 +73,14 @@ def encode(line):
     def num(i):
         return int(toks[i].lstrip("#"), 0)
 
+    def imm12(i):
+        # ADD/SUB 立即数形式的 imm12 仅 12 位（0..4095），超范围必须报错，
+        # 否则会被静默截断成错误语义（波7c 曾在 cmp x20,#4096 上踩坑）。
+        v = num(i)
+        if not 0 <= v <= 0xFFF:
+            raise AsmError(f"imm12 超范围: {v}")
+        return v
+
     if op in ("movz", "movk"):
         rd = _reg(toks[0])
         hw = 0
@@ -82,7 +92,7 @@ def encode(line):
         if len(toks) == 3 and toks[2].startswith("#"):
             base = {"add": 0x91000000, "sub": 0xD1000000,
                     "adds": 0xB1000000, "subs": 0xF1000000}[op]
-            return base | (num(2) << 10) | (_reg(toks[1]) << 5) | _reg(toks[0])
+            return base | (imm12(2) << 10) | (_reg(toks[1]) << 5) | _reg(toks[0])
         base = {"add": 0x8B000000, "sub": 0xCB000000,
                 "adds": 0xAB000000, "subs": 0xEB000000}[op]
         st, amt = 0, 0
@@ -91,7 +101,7 @@ def encode(line):
         return base | (st << 22) | (_reg(toks[2]) << 16) | (amt << 10) | (_reg(toks[1]) << 5) | _reg(toks[0])
     if op == "cmp":
         if len(toks) == 2 and toks[1].startswith("#"):
-            return 0xF1000000 | (num(1) << 10) | (_reg(toks[0]) << 5) | 31
+            return 0xF1000000 | (imm12(1) << 10) | (_reg(toks[0]) << 5) | 31
         return 0xEB000000 | (_reg(toks[1]) << 16) | (_reg(toks[0]) << 5) | 31
     if op == "mul":
         return 0x9B007C00 | (_reg(toks[2]) << 16) | (_reg(toks[1]) << 5) | _reg(toks[0])
@@ -179,8 +189,9 @@ def encode(line):
     raise AsmError(f"未支持的助记符: {op}")
 
 
-def assemble(text, base=0x1000):
-    """两趟汇编。返回 (bytes, [(addr, kind, payload, line_no)])。"""
+def assemble(text, base=0x1000, labels_out=None):
+    """两趟汇编。返回 (bytes, [(addr, kind, payload, line_no)])；
+    labels_out 传入 dict 时附带 {label: addr}（供宿主注入定位代码块首）。"""
     labels = {}
     items = []
     addr = base
@@ -265,6 +276,8 @@ def assemble(text, base=0x1000):
         out += enc.to_bytes(4, "little")
         cur += 4
         mapping.append((a, "insn", src, ln))
+    if labels_out is not None:
+        labels_out.update(labels)
     return bytes(out), mapping
 
 

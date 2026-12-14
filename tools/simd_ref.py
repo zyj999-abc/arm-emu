@@ -488,7 +488,16 @@ _FAMILY = [
 
 
 def exec_insn(m, w):
-    """True=已消费；False=不属于本模块。族内非法编码抛 RefError。"""
+    """True=已消费；False=不属于本模块。族内非法编码抛 RefError。
+
+    波7a 三族优先：core 的 wave7a_exec 在既有分派之前接管同编码空间，
+    参考模型需保持同一优先级（否则 MOVI 会被 SHRN/USHR 门误吞）。"""
+    for fn in (_scalar_fp, _movi, _fvec):
+        r = fn(m, w)
+        if r:
+            return True
+        if r is None:
+            continue
     for fn in _FAMILY:
         r = fn(m, w)
         if r:
@@ -694,3 +703,755 @@ def _addsubmul(m, w):
 
 
 _FAMILY += [_dup, _tbl, _sshl_ushl, _zip, _rev, _addsubmul]
+
+# ================================================================ 波7a：标量 FP / 关键 NEON
+# 与 core/arm64.c 的共享语义层独立重写，用于 difftest oracle；编码门与内核
+# wave7a_decode/neon_decode 对齐。已用 tools/fpvec_diff.py（Unicorn 金标准）
+# 对同编码逐例交叉验证。限制：FPCR 非默认舍入模式下的舍入差异不保证，
+# 随机用例只使用默认 RMODE。
+import math
+import struct
+
+FP_IOC = 0x01
+FP_DZC = 0x02
+FP_OFC = 0x04
+FP_UFC = 0x08
+FP_IXC = 0x10
+FP_IDC = 0x80
+FP_FTZ = 0x01000000
+
+NAN32 = 0x7FC00000
+NAN64 = 0x7FF8000000000000
+MAX32 = 0x7F7FFFFF          # 正规最大
+MIN_SUB32 = 0x00000001       # 最小次正规
+MAX64_HI = 0x7FEFFFFFFFFFFFFF
+
+
+from fractions import Fraction as _Frac
+
+
+def _frac_of_bits(u, wide):
+    """FP 位型 → 精确有理数。"""
+    if wide:
+        sign = -1 if (u >> 63) & 1 else 1
+        exp = (u >> 52) & 0x7FF
+        man = u & ((1 << 52) - 1)
+        if exp == 0:
+            return _Frac(sign * man, 1 << 1074)
+        sh = exp - 1023 - 52
+        m = (1 << 52) | man
+    else:
+        sign = -1 if (u >> 31) & 1 else 1
+        exp = (u >> 23) & 0xFF
+        man = u & 0x7FFFFF
+        if exp == 0:
+            return _Frac(sign * man, 1 << 149)
+        sh = exp - 127 - 23
+        m = (1 << 23) | man
+    if sh >= 0:
+        return _Frac(sign * (m << sh))
+    return _Frac(sign * m, 1 << (-sh))
+
+
+def _floor_log2(a):
+    n, d = a.numerator, a.denominator
+    e = n.bit_length() - d.bit_length()
+    if e >= 0:
+        if n < (d << e):
+            e -= 1
+    else:
+        if (n << (-e)) < d:
+            e -= 1
+    return e
+
+
+def _round_frac(a, p, emin, emax, mode):
+    """把非负有理数 a 舍入到 p 位尾数的 binary FP；返回 (无符号位型, 标志)。"""
+    if a == 0:
+        return 0, 0
+    e = _floor_log2(a)
+    if e > emax:
+        return None, FP_OFC | FP_IXC
+    unit_exp = e - (p - 1) if e >= emin else emin - (p - 1)
+    unit = _Frac(1 << unit_exp) if unit_exp >= 0 else _Frac(1, 1 << (-unit_exp))
+    q = a / unit
+    ni = q.numerator // q.denominator
+    rem = q - ni
+    if mode == 0:
+        if rem > _Frac(1, 2) or (rem == _Frac(1, 2) and ni % 2):
+            ni += 1
+    elif mode == 1:
+        if rem > 0:
+            ni += 1
+    # mode 2/3：向零/向负，幅度取整不变
+    if ni >= (1 << p):
+        ni >>= 1
+        unit_exp += 1
+    if unit_exp > emax:
+        return None, FP_OFC | FP_IXC
+    inexact = (a != ni * unit)
+    if ni == 0:
+        # a > 0，量化到零必为 inexact
+        return 0, FP_UFC | FP_IXC
+    if unit_exp < emin:
+        # 次正规结果：仅 inexact 才置 UFC
+        fl = 0
+        if inexact:
+            fl |= FP_UFC | FP_IXC
+        return ni, fl
+    fl = FP_IXC if inexact else 0
+    field = unit_exp + p - emin
+    return (field << (p - 1)) | (ni - (1 << (p - 1))), fl
+
+
+def _pack_rounded(sign, r, wide):
+    return (sign | r) if wide else (sign | r)
+
+
+def _f32u(f):
+    return struct.unpack("<I", struct.pack("<f", f))[0]
+
+
+def _u32f(u):
+    return struct.unpack("<f", struct.pack("<I", u & 0xFFFFFFFF))[0]
+
+
+def _f64u(d):
+    return struct.unpack("<Q", struct.pack("<d", d))[0]
+
+
+def _u64f(u):
+    return struct.unpack("<d", struct.pack("<Q", u & 0xFFFFFFFFFFFFFFFF))[0]
+
+
+def _isnan32(u):
+    return ((u >> 23) & 0xFF) == 0xFF and (u & 0x7FFFFF) != 0
+
+
+def _snan32(u):
+    return _isnan32(u) and not (u & 0x00400000)
+
+
+def _isnan64(u):
+    return (u & 0x7FF0000000000000) == 0x7FF0000000000000 and \
+        (u & 0x000FFFFFFFFFFFFF) != 0
+
+
+def _snan64(u):
+    return _isnan64(u) and not (u & 0x0008000000000000)
+
+
+def _denorm32(u):
+    return ((u >> 23) & 0xFF) == 0 and (u & 0x7FFFFF) != 0
+
+
+def _denorm64(u):
+    return (u & 0x7FF0000000000000) == 0 and (u & 0x000FFFFFFFFFFFFF) != 0
+
+
+def _nan_result32(a, b):
+    if _snan32(a):
+        return a | 0x00400000
+    if _snan32(b):
+        return b | 0x00400000
+    if _isnan32(b):
+        return b
+    return a
+
+
+def _nan_result64(a, b):
+    if _snan64(a):
+        return a | 0x0008000000000000
+    if _snan64(b):
+        return b | 0x0008000000000000
+    if _isnan64(b):
+        return b
+    return a
+
+
+def _fpsr(m, fl):
+    m.fpsr |= fl
+
+
+def _round_mode(m):
+    return (m.fpcr >> 23) & 3        # 0=N 1=+inf 2=-inf 3=Z
+
+
+def _rint(x, mode):
+    """按 ARM 舍入模式取整；mode 0=N 1=P 2=M 3=Z。"""
+    if x != x or x in (float("inf"), float("-inf")):
+        return x
+    if mode == 1:
+        return float(math.ceil(x))
+    if mode == 2:
+        return float(math.floor(x))
+    if mode == 3:
+        return float(math.trunc(x))
+    return float(round(x))           # Python round：就近偶数
+
+
+def _away(x):
+    ad = -x if x < 0 else x
+    t = math.floor(ad + 0.5)
+    return float(-t if x < 0 else t)
+
+
+def _fp_bin(op, ab, bb, wide, m):
+    """op: 0=add 1=sub 2=mul 3=div。返回 (结果位型, FPSR 标志)。"""
+    fl = 0
+    a, b = ab, bb
+    if wide:
+        an, bn = _isnan64(a), _isnan64(b)
+    else:
+        an, bn = _isnan32(a), _isnan32(b)
+    if an or bn:
+        if wide:
+            if _snan64(a) or _snan64(b):
+                fl |= FP_IOC
+            return _nan_result64(a, b), fl
+        if _snan32(a) or _snan32(b):
+            fl |= FP_IOC
+        return _nan_result32(a, b), fl
+    ftz = bool(m.fpcr & FP_FTZ)
+    if ftz:
+        da = _denorm64(a) if wide else _denorm32(a)
+        db = _denorm64(b) if wide else _denorm32(b)
+        if da or db:
+            fl |= FP_IDC
+            if da:
+                a &= (0x8000000000000000 if wide else 0x80000000)
+            if db:
+                b &= (0x8000000000000000 if wide else 0x80000000)
+    nan = NAN64 if wide else NAN32
+    sgnmask = 0x8000000000000000 if wide else 0x80000000
+    infb = 0x7FF0000000000000 if wide else 0x7F800000
+    expmask = 0x7FF0000000000000 if wide else 0x7F800000
+    manmask = 0x000FFFFFFFFFFFFF if wide else 0x007FFFFF
+    ia = (a & expmask) == expmask and (a & manmask) == 0
+    ib = (b & expmask) == expmask and (b & manmask) == 0
+    sa = -1 if (a & sgnmask) else 1
+    sb = -1 if (b & sgnmask) else 1
+    # 0/0、inf/inf、inf-inf 等无效操作在精确域外单独判定
+    if op == 3 and b == 0:
+        if a == 0 or ia:
+            return nan, fl | FP_IOC
+        fl |= FP_DZC
+        return (sgnmask | infb) if sa != sb else infb, fl
+    if ia or ib:
+        qr = None
+        invalid = False
+        res_neg = False
+        if op == 0:
+            invalid = ia and ib and sa != sb
+            res_neg = sa < 0 if ia else sb < 0
+        elif op == 1:
+            invalid = ia and ib and sa == sb
+            res_neg = sa < 0 if ia else sb >= 0
+        elif op == 2:
+            invalid = (a == 0 and ib) or (ia and b == 0)
+            res_neg = (sa * sb) < 0
+        else:
+            invalid = ia and ib
+            res_neg = (sa * sb) < 0 if ia else (sa * sb) < 0
+        if invalid:
+            return nan, fl | FP_IOC
+        return (sgnmask | infb) if res_neg else infb, fl
+    qa = _frac_of_bits(a, wide)
+    qb = _frac_of_bits(b, wide)
+    if op == 0:
+        qr = qa + qb
+    elif op == 1:
+        qr = qa - qb
+    elif op == 2:
+        qr = qa * qb
+    else:
+        qr = qa / qb
+    p = 53 if wide else 24
+    emin = -1022 if wide else -126
+    emax = 1023 if wide else 127
+    if qr < 0:
+        neg = True
+    elif qr > 0:
+        neg = False
+    else:
+        # 精确零结果的符号：RN 下反向抵消为 +0；乘除按符号位异或。
+        if op in (2, 3):
+            neg = bool(a & sgnmask) ^ bool(b & sgnmask)
+        elif op == 0:
+            neg = bool(a & sgnmask) and bool(b & sgnmask)
+        else:
+            neg = bool(a & sgnmask) and not bool(b & sgnmask)
+        if _round_mode(m) == 2:
+            neg = True                   # 向 -inf 舍入时零取负号
+    rb, rfl = _round_frac(abs(qr), p, emin, emax, _round_mode(m))
+    fl |= rfl
+    if rb is None:
+        return (sgnmask if neg else 0) | infb, fl
+    if ftz:
+        d = _denorm64(rb) if wide else _denorm32(rb)
+        if d:
+            fl |= FP_IDC
+            rb &= sgnmask
+    return (sgnmask if neg else 0) | rb, fl
+
+
+def _fp_sqrt(ab, wide, m):
+    fl = 0
+    a = ab
+    if (wide and _isnan64(a)) or (not wide and _isnan32(a)):
+        if wide:
+            if _snan64(a):
+                fl |= FP_IOC
+            return a | 0x0008000000000000 if _snan64(a) else a, fl
+        if _snan32(a):
+            fl |= FP_IOC
+        return (a | 0x00400000) if _snan32(a) else a, fl
+    ftz = bool(m.fpcr & FP_FTZ)
+    if ftz:
+        d = _denorm64(a) if wide else _denorm32(a)
+        if d:
+            fl |= FP_IDC
+            a &= 0x8000000000000000 if wide else 0x80000000
+    expmask = 0x7FF0000000000000 if wide else 0x7F800000
+    manmask = 0x000FFFFFFFFFFFFF if wide else 0x007FFFFF
+    if (a & expmask) == expmask and (a & manmask) == 0:
+        if a & (0x8000000000000000 if wide else 0x80000000):
+            return (NAN64 if wide else NAN32), fl | FP_IOC
+        return a, fl
+    fa = _u64f(a) if wide else _u32f(a)
+    if fa < 0:
+        return (NAN64 if wide else NAN32), fl | FP_IOC
+    r = math.sqrt(fa)
+    rbits = _f64u(r) if wide else _f32u(r)
+    rf = _u64f(rbits) if wide else _u32f(rbits)
+    q = _frac_of_bits(a, wide)
+    if _Frac(rf) * _Frac(rf) != q:
+        fl |= FP_IXC
+    if rf != 0 and abs(rf) < (2.0 ** -1074 if wide else 2.0 ** -149):
+        fl |= FP_UFC
+        if rf != r:
+            fl |= FP_IXC
+        if ftz:
+            fl |= FP_IDC
+            rbits &= 0x8000000000000000 if wide else 0x80000000
+    elif ftz:
+        d = _denorm64(rbits) if wide else _denorm32(rbits)
+        if d:
+            fl |= FP_IDC
+            rbits &= 0x8000000000000000 if wide else 0x80000000
+    return rbits, fl
+
+
+def _set_reg(m, rd, buf, n=16):
+    out = _zeroed()
+    k = min(n, len(buf), 16)
+    out[:k] = buf[:k]
+    m.fregs[rd][:] = out
+
+
+def _scalar_lane(m, rn, wide):
+    return int.from_bytes(m.fregs[rn][:8 if wide else 4], "little")
+
+
+def _fp_cmp_nib(fa, fb, a_nan, b_nan):
+    if a_nan or b_nan:
+        return 3
+    if fa > fb:
+        return 2
+    if fa < fb:
+        return 8
+    return 6
+
+
+def _scalar_fp(m, w):
+    """标量 FP/CVT/FRINT/FCMP/FCCMP。返回 True=消费；False=不属于本族。"""
+    if (w & 0x7F000000) != 0x1E000000:
+        return False
+    sf = (w >> 31) & 1
+    typ = (w >> 22) & 3
+    rm = (w >> 16) & 31
+    rn = (w >> 5) & 31
+    rd = w & 31
+    op = (w >> 10) & 0x3F
+    wide = typ == 1
+
+    if (w & 0x7F201FE0) == 0x1E201000:               # FMOV imm
+        imm8 = (w >> 13) & 0xFF
+        sign = (imm8 >> 7) & 1
+        expf = (imm8 >> 4) & 7
+        frac = imm8 & 0xF
+        e = ((expf + 4) & 7) - 3
+        if wide:
+            bits = (sign << 63) | (((e + 1023) & 0x7FF) << 52) | (frac << 48)
+            _set_reg(m, rd, bits.to_bytes(8, "little") + Z16[8:], 16)
+        else:
+            bits = (sign << 31) | (((e + 127) & 0xFF) << 23) | (frac << 19)
+            _set_reg(m, rd, bits.to_bytes(4, "little") + Z16[4:], 16)
+        return True
+
+    if (w & 0x7F20FC00) == 0x1E202800 or (w & 0x7F20FC00) == 0x1E203800 or \
+       (w & 0x7F20FC00) == 0x1E200800 or (w & 0x7F20FC00) == 0x1E201800:
+        o = 0 if (w & 0x7F20FC00) == 0x1E202800 else \
+            1 if (w & 0x7F20FC00) == 0x1E203800 else \
+            2 if (w & 0x7F20FC00) == 0x1E200800 else 3
+        a = _scalar_lane(m, rn, wide)
+        b = _scalar_lane(m, rm, wide)
+        r, fl = _fp_bin(o, a, b, wide, m)
+        _fpsr(m, fl)
+        _set_reg(m, rd, (r.to_bytes(8, "little") if wide else
+                         r.to_bytes(4, "little")), 16)
+        return True
+
+    if (w & 0x7F3FFC00) == 0x1E204000:               # FMOV reg（同宽复制）
+        src = m.fregs[rn]
+        m.fregs[rd][:] = _zeroed()
+        m.fregs[rd][:8 if wide else 4] = src[:8 if wide else 4]
+        return True
+    if (w & 0x7F3FFC00) == 0x1E20C000 or (w & 0x7F3FFC00) == 0x1E214000:
+        fabs_ = (w & 0x7F3FFC00) == 0x1E20C000
+        b = _scalar_lane(m, rn, wide)
+        if wide:
+            b = (b & 0x7FFFFFFFFFFFFFFF) if fabs_ else (b ^ 0x8000000000000000)
+        else:
+            b = (b & 0x7FFFFFFF) if fabs_ else (b ^ 0x80000000)
+        _set_reg(m, rd, b.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    if (w & 0x7F3FFC00) == 0x1E21C000:               # FSQRT
+        a = _scalar_lane(m, rn, wide)
+        r, fl = _fp_sqrt(a, wide, m)
+        _fpsr(m, fl)
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    if (w & 0x7F3FFC00) == 0x1E22C000 or (w & 0x7F3FFC00) == 0x1E224000:
+        fl = 0
+        if (w & 0x7F3FFC00) == 0x1E22C000:           # Sd = Dn
+            b = _scalar_lane(m, rn, True)
+            if m.fpcr & FP_FTZ and _denorm64(b):
+                fl |= FP_IDC
+                b &= 0x8000000000000000
+            if _snan64(b):
+                fl |= FP_IOC
+                b |= 0x0008000000000000
+            vd = _u64f(b)
+            rf = struct.unpack("<f", struct.pack("<f", vd))[0]
+            r = _f32u(rf)
+            if not math.isinf(rf) and vd != 0 and abs(rf) == 0:
+                fl |= FP_UFC
+            elif rf != vd:
+                fl |= FP_IXC
+            if math.isinf(rf) and not math.isinf(vd):
+                fl |= FP_OFC | FP_IXC
+            if m.fpcr & FP_FTZ and _denorm32(r):
+                fl |= FP_IDC
+                r &= 0x80000000
+        else:                                        # Dd = Sn
+            b = _scalar_lane(m, rn, False)
+            if m.fpcr & FP_FTZ and _denorm32(b):
+                fl |= FP_IDC
+                b &= 0x80000000
+            if _snan32(b):
+                fl |= FP_IOC
+                b |= 0x00400000
+            r = _f64u(float(_u32f(b)))
+        _fpsr(m, fl)
+        _set_reg(m, rd, r.to_bytes(4 if not wide else 8, "little"), 16)
+        return True
+    if (w & 0x7F3FFC00) in (0x1E220000, 0x1E230000):
+        uns = (w & 0x7F3FFC00) == 0x1E230000
+        src = m.x[rn]
+        if sf:
+            src = _sext(src, 64) if not uns else src
+        else:
+            src = _sext(src & 0xFFFFFFFF, 32) if not uns else src & 0xFFFFFFFF
+        f = float(src)                               # 正确舍入到 double
+        if wide:
+            r = _f64u(f)
+            ixc = int(f) != src if math.isfinite(f) else True
+            _set_reg(m, rd, r.to_bytes(8, "little"), 16)
+        else:
+            rf = struct.unpack("<f", struct.pack("<f", f))[0]
+            r = _f32u(rf)
+            if math.isinf(rf):
+                ixc = True
+            else:
+                ixc = int(rf) != src
+            _set_reg(m, rd, r.to_bytes(4, "little"), 16)
+        _fpsr(m, FP_IXC if ixc else 0)
+        return True
+    if (w & 0x7F3FFC00) in (0x1E380000, 0x1E390000):
+        uns = (w & 0x7F3FFC00) == 0x1E390000
+        if m.fpcr & FP_FTZ:
+            b = _scalar_lane(m, rn, wide)
+            if _denorm64(b) if wide else _denorm32(b):
+                pass
+        v = _u64f(_scalar_lane(m, rn, True)) if wide else \
+            float(_u32f(_scalar_lane(m, rn, False)))
+        res, fl = _fcvtz(v, sf != 0, uns)
+        _fpsr(m, fl)
+        m.x[rd] = res & M64 if sf else res & 0xFFFFFFFF
+        return True
+    rc = (w & 0x7F3FFC00)
+    if rc in (0x1E244000, 0x1E24C000, 0x1E254000, 0x1E25C000,
+              0x1E264000, 0x1E274000, 0x1E27C000):
+        if rm == 4:
+            mode = 0 if op == 0x10 else 1
+        elif rm == 5:
+            mode = 2 if op == 0x10 else 3
+        elif rm == 6:
+            mode = 4
+        else:
+            mode = 5 if op == 0x10 else 6
+        b = _scalar_lane(m, rn, wide)
+        r, fl = _frint(b, mode, wide, m)
+        _fpsr(m, fl)
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    if (w & 0x7FE0FC00) == (0x1E202000 | (typ << 22)):
+        if rd & 7:
+            raise RefError("FCMP Rd 低位非 0")
+        fcpe = (rd >> 4) & 1
+        use_zero = (rd >> 3) & 1
+        a = _scalar_lane(m, rn, wide)
+        b = 0 if use_zero else _scalar_lane(m, rm, wide)
+        an = _isnan64(a) if wide else _isnan32(a)
+        bn = _isnan64(b) if wide else _isnan32(b)
+        fl = 0
+        if an or bn:
+            if fcpe or (_snan64(a) or _snan64(b)) if wide else \
+               fcpe or _snan32(a) or _snan32(b):
+                fl |= FP_IOC
+            nib = 3
+        else:
+            fa = _u64f(a) if wide else _u32f(a)
+            fb = _u64f(b) if wide else _u32f(b)
+            nib = _fp_cmp_nib(fa, fb, False, False)
+        _fpsr(m, fl)
+        m.nzcv = nib
+        return True
+    if (w & 0x7F000C00) == 0x1E000400:              # FCCMP/FCCMPE
+        cond = (w >> 12) & 0xF
+        a = _scalar_lane(m, rn, wide)
+        b = _scalar_lane(m, rm, wide)
+        an = _isnan64(a) if wide else _isnan32(a)
+        bn = _isnan64(b) if wide else _isnan32(b)
+        fl = 0
+        if an or bn:
+            sn = (_snan64(a) or _snan64(b)) if wide else \
+                (_snan32(a) or _snan32(b))
+            if sn:
+                fl |= FP_IOC
+            nib = 3
+        else:
+            fa = _u64f(a) if wide else _u32f(a)
+            fb = _u64f(b) if wide else _u32f(b)
+            nib = _fp_cmp_nib(fa, fb, False, False)
+        _fpsr(m, fl)
+        if m._cond(cond):
+            m.nzcv = nib
+        else:
+            m.nzcv = rd & 0xF
+        return True
+    return False
+
+
+def _fcvtz(v, dest_wide, uns):
+    fl = 0
+    if isinstance(v, float) and math.isnan(v):
+        return 0, fl | FP_IOC
+    if math.isinf(v):
+        fl |= FP_IOC
+        if uns:
+            return ((((1 << 64) - 1) if dest_wide else 0xFFFFFFFF)
+                    if v > 0 else 0), fl
+        if v < 0:
+            return (0x8000000000000000 if dest_wide else 0x80000000), fl
+        return (0x7FFFFFFFFFFFFFFF if dest_wide else 0x7FFFFFFF), fl
+    tv = float(math.trunc(v))
+    if tv != v:
+        fl |= FP_IXC
+    if uns:
+        if v < 0:
+            return 0, fl | FP_IOC
+        if v >= (18446744073709551616.0 if dest_wide else 4294967296.0):
+            return ((1 << 64) - 1 if dest_wide else 0xFFFFFFFF), fl | FP_IOC
+        return int(tv), fl
+    shi = 9223372036854775808.0 if dest_wide else 2147483648.0
+    if tv < -shi:
+        return (0x8000000000000000 if dest_wide else 0x80000000), fl | FP_IOC
+    if tv >= shi:
+        return (0x7FFFFFFFFFFFFFFF if dest_wide else 0x7FFFFFFF), fl | FP_IOC
+    return int(tv) & 0xFFFFFFFFFFFFFFFF, fl
+
+
+def _frint(b, mode, wide, m):
+    fl = 0
+    nan = NAN64 if wide else NAN32
+    if (wide and _isnan64(b)) or (not wide and _isnan32(b)):
+        sn = _snan64(b) if wide else _snan32(b)
+        if sn:
+            fl |= FP_IOC
+        return (b | (0x0008000000000000 if wide else 0x00400000)) if sn else b, fl
+    vb = _u64f(b) if wide else _u32f(b)
+    if m.fpcr & FP_FTZ:
+        d = _denorm64(b) if wide else _denorm32(b)
+        if d:
+            fl |= FP_IDC
+            b &= 0x8000000000000000 if wide else 0x80000000
+            vb = _u64f(b) if wide else _u32f(b)
+    gm = _round_mode(m)
+    eff = gm if mode in (0, 5, 6) else mode
+    if eff == 4:
+        r = _away(vb)
+    else:
+        r = _rint(vb, eff)
+    rb = _f64u(r) if wide else _f32u(r)
+    if mode == 5 and r != vb:
+        fl |= FP_IXC
+    if m.fpcr & FP_FTZ:
+        d = _denorm64(rb) if wide else _denorm32(rb)
+        if d:
+            fl |= FP_IDC
+            rb &= 0x8000000000000000 if wide else 0x80000000
+    return rb, fl
+
+
+def _movi(m, w):
+    """MOVI/MVNI/ORR/BIC 立即数（cmode != 0xF）。"""
+    if ((w >> 24) & 0xFF) not in (0x0F, 0x4F, 0x6F):
+        return False
+    if ((w >> 10) & 1) != 1 or ((w >> 19) & 7) != 0:
+        return False
+    cmode = (w >> 12) & 0xF
+    if cmode == 0xF:
+        return False                   # FMOV 向量立即数不在本波范围
+    q = (w >> 30) & 1
+    op = (w >> 29) & 1
+    rd = w & 31
+    nbytes = 16 if q else 8
+    imm8 = ((w >> 5) & 0x1F) | (((w >> 16) & 7) << 5)
+    if cmode == 0xE:
+        out = bytearray(nbytes)
+        if not op:
+            out[:] = bytes([imm8]) * nbytes
+        else:
+            for i in range(nbytes):
+                out[i] = 0xFF if (imm8 & (1 << (i & 7))) else 0
+        m.fregs[rd][:] = out[:nbytes] + Z16[nbytes:]
+        return True
+    if cmode in (0x0, 0x2, 0x4, 0x6):
+        lane = (imm8 << (((cmode >> 1) & 3) * 8)) & 0xFFFFFFFF
+        nb = 4
+    elif cmode in (0x8, 0xA):
+        lane = (imm8 << (((cmode >> 1) & 1) * 8)) & 0xFFFF
+        nb = 2
+    elif cmode == 0xC:
+        lane = ((imm8 << 8) | 0x000000FF) & 0xFFFFFFFF
+        nb = 4
+    else:                                               # cmode == 0xD
+        lane = ((imm8 << 16) | 0x0000FFFF) & 0xFFFFFFFF
+        nb = 4
+    pat = bytearray(16)
+    for off in range(0, nbytes, nb):
+        pat[off:off + nb] = lane.to_bytes(nb, "little")
+    src = m.fregs[rd]
+    kind = 3 if (cmode & 1) else 0
+    if op:
+        kind ^= 1                                        # 0<->1, 2<->3
+    out = bytearray(16)
+    for i in range(nbytes):
+        if kind == 0:
+            out[i] = pat[i]
+        elif kind == 1:
+            out[i] = (~pat[i]) & 0xFF
+        elif kind == 2:
+            out[i] = src[i] | pat[i]
+        else:
+            out[i] = src[i] & (~pat[i] & 0xFF)
+    m.fregs[rd][:] = out[:nbytes] + Z16[nbytes:]
+    return True
+
+
+def _fvec(m, w):
+    """NEON FP 向量：FADD/FSUB/FMUL/FABS/FNEG/FCMEQ/GE/GT（含 #0）。"""
+    gate = None
+    if (w & 0xBFA0FC00) == 0x0E20D400:
+        gate = (0, 0)
+    elif (w & 0xBFA0FC00) == 0x0EA0D400:
+        gate = (1, 0)
+    elif (w & 0xBFA0FC00) == 0x2E20DC00:
+        gate = (2, 0)
+    elif (w & 0xBFA0FC00) == 0x0EA0F800:
+        gate = (3, 0)
+    elif (w & 0xBFA0FC00) == 0x2EA0F800:
+        gate = (4, 0)
+    elif (w & 0xBFA0FC00) == 0x0E20E400:
+        gate = (5, 0)
+    elif (w & 0xBFA0FC00) == 0x2EA0E400:
+        gate = (6, 0)
+    elif (w & 0xBFA0FC00) == 0x2E20E400:
+        gate = (7, 0)
+    elif (w & 0xBFA0FC00) == 0x0EA0D800:
+        gate = (5, 1)
+    elif (w & 0xBFA0FC00) == 0x0EA0C800:
+        gate = (6, 1)
+    elif (w & 0xBFA0FC00) == 0x2EA0C800:
+        gate = (7, 1)
+    if gate is None:
+        return False
+    kind, imm0 = gate
+    q = (w >> 30) & 1
+    wide = ((w >> 22) & 1) != 0
+    if wide and not q:
+        raise RefError(".1d 无 FP 向量形式")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    lb = 8 if wide else 4
+    nlanes = (16 if q else 8) // lb
+    fl = 0
+    dst = _zeroed()
+    if kind <= 2:
+        o = kind
+        for i in range(nlanes):
+            a = _lane(m.fregs[rn], i, lb)
+            b = _lane(m.fregs[rm], i, lb)
+            r, l = _fp_bin(o, a, b, wide, m)
+            fl |= l
+            _set_lane(dst, i, lb, r)
+    elif kind <= 4:
+        for i in range(nlanes):
+            b = _lane(m.fregs[rn], i, lb)
+            if kind == 3:
+                b &= 0x7FFFFFFFFFFFFFFF if wide else 0x7FFFFFFF
+            else:
+                b ^= 0x8000000000000000 if wide else 0x80000000
+            _set_lane(dst, i, lb, b)
+    else:
+        for i in range(nlanes):
+            a = _lane(m.fregs[rn], i, lb)
+            b = 0 if imm0 else _lane(m.fregs[rm], i, lb)
+            if wide:
+                an, bn = _isnan64(a), _isnan64(b)
+            else:
+                an, bn = _isnan32(a), _isnan32(b)
+            if an or bn:
+                sn = (_snan64(a) or _snan64(b)) if wide else \
+                    (_snan32(a) or _snan32(b))
+                if sn:
+                    fl |= FP_IOC
+                hit = False
+            else:
+                fa = _u64f(a) if wide else _u32f(a)
+                fb = _u64f(b) if wide else _u32f(b)
+                if kind == 5:
+                    hit = fa == fb
+                elif kind == 6:
+                    hit = fa > fb
+                else:
+                    hit = fa >= fb
+            if hit:
+                _set_lane(dst, i, lb, (1 << (8 * lb)) - 1)
+    _fpsr(m, fl)
+    m.fregs[rd][:] = dst
+    return True
+

@@ -99,6 +99,9 @@ int  armemu_emit_align(armemu_codebuf *cb, unsigned align);
 /* 运行时开关：默认关。env ARMEMU_JIT 非空且非 "0" 视为开启。 */
 int  armemu_jit_env_enabled(void);
 int  emu64_set_jit(emu64 *e, int on);
+/* 波7a：JIT 是否发射 FP/NEON/CSEL helper（默认开；ARMEMU_JIT_FP=0 关闭，
+ * 用于性能对照旧覆盖基线，解释器路径不受影响）。 */
+int  armemu_jit_fp_env_enabled(void);
 int  emu64_jit_enabled(const emu64 *e);
 
 /* 解释器切换点：返回已翻译块的 host 入口；NULL 表示未命中 -> 解释器兜底。

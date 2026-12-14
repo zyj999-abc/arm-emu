@@ -2,7 +2,7 @@
 # 说明：本机 clang 同时充当 x86 主机编译器与 aarch64 交叉汇编器（编码基准来源）。
 CC      ?= clang
 CFLAGS  ?= -std=c11 -O1 -g -Wall -Wextra
-LDFLAGS ?=
+LDFLAGS ?= -lm
 
 # ---- 引导装载契约（唯一可调参数；须与 core/arm64.h 默认值一致）----
 # Image 装载地址 = BOOT_PHYS_BASE + Image 头 text_offset
@@ -24,7 +24,7 @@ $(TESTBIN): $(CORE) tests/test_core.c core/arm64.h
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -o $@ $(CORE) tests/test_core.c $(LDFLAGS)
 
 $(LIB): $(CORE) core/arm64.h
-	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -fPIC -shared -o $@ $(CORE)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -fPIC -shared -o $@ $(CORE) $(LDFLAGS)
 
 # 注意：cgo 需要 CGO_ENABLED=1 且本机无 gcc，用 clang 作为 C 编译器
 $(CLI): $(LIB) cli/main.go cli/go.mod
@@ -43,7 +43,7 @@ enc:
 
 check: test diff enc dtb
 	python3 tools/fdt_check.py
-	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c && ./build/test_memguard
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c $(LDFLAGS) && ./build/test_memguard
 
 # ---- L3.1 引导协议层验收 ----
 DTB      := build/board.dtb

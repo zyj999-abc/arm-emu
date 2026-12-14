@@ -37,9 +37,19 @@ CPPFLAGS = [
 SRCS = [os.path.join(ROOT, "core", f) for f in ("arm64.c", "machine.c", "boot.c")]
 
 SUITES = {
-    "int": ("bench_int.asm", "紧整数循环 (ADD×3/SUBS/B.NE)"),
-    "mem": ("bench_mem.asm", "访存混合循环 (LDR/ADD/STR/ADD×2/SUBS/B.NE)"),
+    "int": ("programs", "bench_int.asm", "紧整数循环 (ADD×3/SUBS/B.NE)"),
+    "mem": ("programs", "bench_mem.asm", "访存混合循环 (LDR/ADD/STR/ADD×2/SUBS/B.NE)"),
+    "fp": ("bench", "bench_fp.asm",
+           "FP/NEON 混合循环（标量 FP+NEON FP+整数向量；见 tools/bench/bench_fp.asm）"),
 }
+
+# 波7a：fp 套件固定输出三种模式，便于同口径对比。
+FP_MODES = [
+    ("jit-off", {"ARMEMU_JIT": "0"}, "解释器（旧基线）"),
+    ("jit-old", {"ARMEMU_JIT": "1", "ARMEMU_JIT_FP": "0"},
+     "JIT on，FP/NEON 仍走解释器回退（旧覆盖）"),
+    ("jit-new", {"ARMEMU_JIT": "1"}, "JIT on，发射 FP/NEON helper（新覆盖）"),
+]
 
 
 def build_runner():
@@ -49,7 +59,7 @@ def build_runner():
     ):
         return
     cmd = [CC] + CPPFLAGS + ["-I" + os.path.join(ROOT, "core"), "-o", RUNNER,
-                             os.path.join(HERE, "bench_runner.c")] + SRCS
+                             os.path.join(HERE, "bench_runner.c")] + SRCS + ["-lm"]
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     with open(os.path.join(BUILD, "bench_build.log"), "w") as f:
         f.write(" ".join(cmd) + "\n" + r.stdout + r.stderr)
@@ -57,8 +67,8 @@ def build_runner():
         raise SystemExit("bench_runner 构建失败，见 build/bench_build.log")
 
 
-def assemble(name):
-    src = os.path.join(HERE, "programs", name)
+def assemble(name, subdir="programs"):
+    src = os.path.join(HERE, subdir, name)
     out = os.path.join(BUILD, name.replace(".asm", ".bin"))
     r = subprocess.run([sys.executable, os.path.join(HERE, "asm.py"), src, "-o", out],
                        capture_output=True, text=True, cwd=ROOT)
@@ -67,9 +77,65 @@ def assemble(name):
     return out
 
 
+def _parse_runner(text):
+    """解析 bench_runner CSV：返回 (rows, median)。"""
+    med = None
+    rows = []
+    for ln in text.splitlines():
+        m = re.match(r"^median,([0-9.]+),(\d+),([0-9.]+)$", ln)
+        if m:
+            med = (float(m.group(1)), int(m.group(2)), float(m.group(3)))
+        elif re.match(r"^\d+,", ln):
+            p = ln.split(",")
+            rows.append((int(p[0]), float(p[1]), int(p[2]), float(p[3])))
+    return rows, med
+
+
+def _log_rounds(log, rows):
+    for (i, secs, insns, mips) in rows:
+        log.write(f"round {i}: secs={secs:.6f} insns={insns} mips={mips:.3f}\n")
+
+
+def run_fp(binpath, desc, rounds, log):
+    """fp 套件：同一二进制在 jit-off / jit-old / jit-new 三模式下各跑 rounds 轮。"""
+    results = {}
+    for label, env_extra, note in FP_MODES:
+        cmd = [RUNNER, binpath, str(rounds), "0x1000", "4"]
+        env = dict(os.environ)
+        env.update(env_extra)
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, env=env)
+        rows, med = _parse_runner(r.stdout)
+        log.write(f"## {desc} [{label}]（{note}）\n")
+        log.write(f"# 命令: {' '.join(cmd)}\n")
+        log.write(f"# 环境: {env_extra}\n")
+        _log_rounds(log, rows)
+        if med is None:
+            log.write(f"ERROR[{label}]: runner 无 median 输出 rc={r.returncode}\n"
+                      f"{r.stderr}\n\n")
+            print(f"fp/{label}: ERROR rc={r.returncode}")
+            continue
+        log.write(f"MEDIAN[{label}]: secs={med[0]:.6f} insns={med[1]} "
+                  f"mips={med[2]:.3f}\n\n")
+        print(f"fp/{label:>8}: median {med[2]:.2f} M insn/s  "
+              f"(secs={med[0]:.3f}, insns={med[1]}, rounds={len(rows)})")
+        results[label] = {"median_mips": med[2], "median_secs": med[0],
+                          "insns": med[1], "rounds": len(rows)}
+    if {"jit-off", "jit-new"} <= set(results):
+        base = results["jit-off"]["median_mips"]
+        old = results.get("jit-old", {}).get("median_mips")
+        new = results["jit-new"]["median_mips"]
+        log.write(f"# 加速比（中位 M insn/s）：jit-new/jit-off={new / base:.3f}"
+                  + (f"，jit-old/jit-off={old / base:.3f}" if old else "") + "\n")
+        print(f"fp 加速比: jit-new/jit-off={new / base:.2f}x"
+              + (f"，jit-old/jit-off={old / base:.2f}x" if old else ""))
+    return results
+
+
 def run_suite(key, rounds, log):
-    name, desc = SUITES[key]
-    binpath = assemble(name)
+    subdir, name, desc = SUITES[key]
+    binpath = assemble(name, subdir)
+    if key == "fp":
+        return run_fp(binpath, desc, rounds, log)
     cmd = [RUNNER, binpath, str(rounds), "0x1000", "4"]
     env = dict(os.environ)
     env.setdefault("ARMEMU_JIT", "0")
@@ -87,8 +153,7 @@ def run_suite(key, rounds, log):
     log.write(f"## {desc}\n")
     log.write(f"# 命令: {' '.join(cmd)}\n")
     log.write(f"# ARMEMU_JIT={env.get('ARMEMU_JIT')}\n")
-    for (i, secs, insns, mips) in rows:
-        log.write(f"round {i}: secs={secs:.6f} insns={insns} mips={mips:.3f}\n")
+    _log_rounds(log, rows)
     if med:
         log.write(f"MEDIAN: secs={med[0]:.6f} insns={med[1]} "
                   f"mips={med[2]:.3f} ({key})\n\n")

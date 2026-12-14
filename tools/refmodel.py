@@ -994,6 +994,7 @@ class RefModel:
             "regs": self.x[:],
             "fregs": [bytes(b) for b in self.fregs],
             "nzcv": self.nzcv,
+            "fpsr": self.fpsr,
             "out": list(self.out),
             "mem_sha": hashlib.sha256(bytes(self.mem)).hexdigest(),
         }

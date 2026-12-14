@@ -34,7 +34,7 @@ def _ensure_shim():
     cmd = [CC, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-fPIC", "-shared",
            "-I" + os.path.join(ROOT, "core"),
            "-DARMEMU_PHYS_BASE=" + PHYS, "-DARMEMU_DRAM_MB=" + MEMMB,
-           "-o", SHIM] + srcs
+           "-o", SHIM] + srcs + ["-lm"]
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     with open(os.path.join(ROOT, "build", "simdshim_build.log"), "w") as f:
         f.write(" ".join(cmd) + "\n" + r.stdout + r.stderr)
@@ -78,8 +78,10 @@ def _dump_fregs(e):
     return [bytes(buf[i * 16:(i + 1) * 16]) for i in range(32)]
 
 
-def run_c(blob, base=0x1000, memsize=1 << 20, push_char=None):
+def run_c(blob, base=0x1000, memsize=1 << 20, push_char=None, jit=False):
     e = LIB.emu64_new(memsize)
+    LIB.emu64_set_jit.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    LIB.emu64_set_jit(e, 1 if jit else 0)
     if not e:
         raise RuntimeError("emu64_new failed")
     m = LIB.armemu_machine_default(e)
@@ -97,6 +99,7 @@ def run_c(blob, base=0x1000, memsize=1 << 20, push_char=None):
         "regs": [LIB.emu64_reg(e, i) for i in range(31)],
         "fregs": _dump_fregs(e),
         "nzcv": LIB.emu64_nzcv(e),
+        "fpsr": LIB.emu64_fpsr_get(e),
         "out": outs,
         "err": LIB.emu64_last_error(e),
         "mem_sha": hashlib.sha256(
@@ -125,6 +128,7 @@ def run_py(blob, base=0x1000, memsize=1 << 20, push_char=None):
         "regs": r["regs"] if r else [],
         "fregs": r["fregs"] if r else [],
         "nzcv": r["nzcv"] if r else 0,
+        "fpsr": r["fpsr"] if r else 0,
         "out": r["out"] if r else [],
         "err": 0,
         "mem_sha": r["mem_sha"] if r else "",
@@ -142,7 +146,7 @@ def compare(a, b):
     if ca_illegal:
         return []                       # 双侧同判非法即一致
     diffs = []
-    for k in ("rc", "pc", "nzcv", "out", "mem_sha"):
+    for k in ("rc", "pc", "nzcv", "fpsr", "out", "mem_sha"):
         if a[k] != b[k]:
             diffs.append(k)
     for i, (x, y) in enumerate(zip(a["regs"], b["regs"])):
@@ -154,12 +158,22 @@ def compare(a, b):
     return diffs
 
 
+def _fpvec_cases():
+    """波7a：惰性导入 fpvec_diff 的 FP/NEON 用例（避免与 difftest 循环导入）。"""
+    try:
+        import fpvec_diff
+        return list(fpvec_diff.CASES)
+    except Exception as e:              # noqa: BLE001
+        print(f"[FPVEC-IMPORT-ERR] {e}")
+        return []
+
+
 def main():
     progdir = os.path.join(HERE, "programs")
     files = sorted(f for f in os.listdir(progdir) if f.endswith(".asm"))
     if not files:
         print("没有找到程序"); return 1
-    bad = 0
+    bad = jit_bad = 0
     push = os.environ.get("PUSH_CHAR") or None
     for f in files:
         text = open(os.path.join(progdir, f)).read()
@@ -167,17 +181,42 @@ def main():
             blob, _ = asm.assemble(text, base=0x1000)
         except Exception as ex:
             print(f"[ASM-ERR] {f}: {ex}"); bad += 1; continue
-        ra, rb = run_c(blob, push_char=push), run_py(blob, push_char=push)
+        # 解释器与 JIT 两种模式分别对拍 Python oracle（含 FPSR）。
+        ra = run_c(blob, push_char=push)
+        rj = run_c(blob, push_char=push, jit=True)
+        rb = run_py(blob, push_char=push)
         d = compare(ra, rb)
-        tag = "PASS" if not d else "FAIL"
+        dj = compare(rj, rb)
+        tag = "PASS" if not (d or dj) else "FAIL"
         extra = f"  marker={ra['marker']} vx_marker={rb['marker']}"
         if d:
-            extra += f"  diffs={d[:12]}{'...' if len(d) > 12 else ''}"
-        print(f"[{tag}] {f}  out={ra['out']}  nzcv={ra['nzcv']:#x}  pc={ra['pc']:#x}{extra}")
+            extra += f"  interp_diffs={d[:8]}"
+        if dj:
+            extra += f"  jit_diffs={dj[:8]}"
+            jit_bad += 1
+        print(f"[{tag}] {f}  out={ra['out']}  nzcv={ra['nzcv']:#x}  "
+              f"pc={ra['pc']:#x}{extra}")
         if d:
             bad += 1
-    print(f"---- {len(files) - bad}/{len(files)} passed")
-    return 1 if bad else 0
+
+    # 波7a FP/NEON 逐指令用例：同样要求解释器与 JIT 均与参考模型一致。
+    fcases = _fpvec_cases()
+    fpass = fbad = 0
+    for name, blob in fcases:
+        ra = run_c(blob, base=0x1000)
+        rj = run_c(blob, base=0x1000, jit=True)
+        rb = run_py(blob, base=0x1000)
+        d = compare(ra, rb)
+        dj = compare(rj, rb)
+        if d or dj:
+            fbad += 1
+            print(f"[FAIL-fpvec] {name}  interp={d[:8]}  jit={dj[:8]}")
+        else:
+            fpass += 1
+    print(f"---- {len(files) - bad}/{len(files)} asm passed "
+          f"(interp vs ref; jit_fail={jit_bad})")
+    print(f"---- {fpass}/{fpass + fbad} fpvec passed (interp+JIT vs ref)")
+    return 1 if (bad or jit_bad or fbad) else 0
 
 
 if __name__ == "__main__":

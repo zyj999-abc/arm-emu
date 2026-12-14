@@ -2,7 +2,7 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-14（**波6：块级 TCG JIT——模板发射 + 直接块链接 + SMC 失效**。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）；`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致（日志 `build/bench-wave6-*.log`、`build/diff_jit.log`）。前一轮 **波5：JIT 原型 A——度量基线 + 线程化解释 + JIT 基础设施**）。新增可复现基准 `tools/programs/bench_int.asm`/`bench_mem.asm` + `tools/bench_runner.c` + `tools/bench.py`（多轮中位数、日志入 build/）；step() 改造为「解码结果缓存 + computed-goto」线程化（链首标签 + 命中直达，语义逐条等价），热路径小工具 always_inline、MMU-off 取指内联，紧整数 75.6→131.5M insn/s、访存 50.1→88.6M（同会话交替 1.73×/1.94×）；同时落地 JIT 骨架：codebuf（mmap RW → mprotect RX W^X 两步）、字节发射 API、TB lookup 切换点与统计、运行期开关 `ARMEMU_JIT`/`emu64_set_jit`（默认关）；可选最小 TCG 未做，留波6。`make check` RC=0 / 差分 51/51、`make boottest` RC=0；设计见 `docs/design/jit.md`。详见第 4 节）
+> 最近更新：2026-12-14（**波7d：MMU/真实内核路径 JIT 生效（VA→PA）**：`jit_fetch_pa()` 在 SCTLR.M=1 时走真实 `mmu_walk_core()` 四级页表解析 PA，TB 键带 TTBR0/TTBR1；写入与映射变更采用延迟合并失效（置脏+复位直链槽+`jit_seq`），维护指令按语义精确化。3e9 实测 hits **912.47M/2323.5M**（对照波7c 420），同轮 **1.07×**（368.89s vs 395.25s），串口归一化逐字节一致；`make check`/`make boottest`/`tools/stress.py` 全绿（日志 `build/wave7d-*`）。前一轮 **波7c：JIT 长跑稳定性 + SMC/异常压力 + 真实 boot 端到端验收**：SMC 自改写/4096 次维护风暴、EL0 UDF 与异步 IRQ 注入均与 JIT 交织双跑逐块等价；long_mix 3 轮关/开 cycles 恒等、≈2.0×；真实 busybox boot 归一化串口逐字节一致，JIT 端到端 ≈0.97×（MMU 开后回退解释器），`make check`/`make diff`/`make boottest` 全绿，日志 `build/wave7c-*.log`。前一轮 **波6：块级 TCG JIT——模板发射 + 直接块链接 + SMC 失效**。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）；`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致（日志 `build/bench-wave6-*.log`、`build/diff_jit.log`）。前一轮 **波5：JIT 原型 A——度量基线 + 线程化解释 + JIT 基础设施**）。新增可复现基准 `tools/programs/bench_int.asm`/`bench_mem.asm` + `tools/bench_runner.c` + `tools/bench.py`（多轮中位数、日志入 build/）；step() 改造为「解码结果缓存 + computed-goto」线程化（链首标签 + 命中直达，语义逐条等价），热路径小工具 always_inline、MMU-off 取指内联，紧整数 75.6→131.5M insn/s、访存 50.1→88.6M（同会话交替 1.73×/1.94×）；同时落地 JIT 骨架：codebuf（mmap RW → mprotect RX W^X 两步）、字节发射 API、TB lookup 切换点与统计、运行期开关 `ARMEMU_JIT`/`emu64_set_jit`（默认关）；可选最小 TCG 未做，留波6。`make check` RC=0 / 差分 51/51、`make boottest` RC=0；设计见 `docs/design/jit.md`。详见第 4 节）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -24,6 +24,21 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-14 · **波7d：让 JIT 在 MMU/真实内核路径下生效（VA→PA）**。
+  ① **取指**：`jit_fetch_pa()` 在 `SCTLR.M=1` 时走真实 `mmu_walk_core()`（4K granule、4 级、TTBR0/TTBR1 按 VA[63:48]、EL 域与权限同解释器）逐条解析 PA，任一条不保守可取即收块回退；遍历经过的页表页 PA 记入 `ptbits`、代码物理页记入 `pbits`，写命中即失效；TB 键带 `key0=TTBR0`/`key1=TTBR1^SCTLR.M`，映射切换旧块直接不命中。
+  ② **映射变更失效**：写页表/代码页、TTBR/SCTLR/TCR 实际变化先置 `dirty` 并复位全部直链槽到 `ret_tramp` + 自增 `jit_seq`，调度器取指前合并整体 flush 一次（避免逐写抖动，同时阻断过期 host 链继续执行）；维护指令精确化——TLBI/DC/AT 不失效、IC IALLU/IALLUIS 全失效、IVAU 仅命中 pbits 才失效；容量回收防任务切换键漂移占满；修复代码缓冲写满时分支桩 rel32 回写越界（曾致运行期 SIGSEGV/堆破坏）。
+  ③ **真实 boot**：`python3 tools/boot_run.py --jit {0,1} --max 3000000000 --out build/wave7d-boot-{off,jit}-3e9-final.log` + `tools/boot_diff.py`。关 395.25s / 7.59M insn/s，开 368.89s / 8.13M（同轮 **1.07×**）；lookups 2323.5M / hits **912.47M**（覆盖 39.3%）/ translations 1.39M；rc=1（预算耗尽非崩溃）、终止 PC 差 8B（IRQ 采样点），串口 14392B 归一化 sha256 一致。对照波7c：hits 420→912.47M、端到端 0.97×→1.07×。500M 复测 hits 92.96M/269.9M、归一化一致。
+  ④ **回归**：`make check` RC=0（asm 51/51、fpvec 842/842、enc 53/53、memguard failures=0）、`make boottest` RC=0、`tools/stress.py` RC=0 4/4 PASS（SMC 自修改/cache storm 逐拍等价）；默认 JIT 关行为不变。日志 `build/wave7d-check-final2.log`、`build/wave7d-boottest-final2.log`、`build/wave7d-stress-final2.log`、`build/wave7d-boot-*-final.*`。
+  ⑤ **未完成/风险**：SMC 仍是全局 flush（4096 次维护风暴仍会抖动）；ERET 仍取当前 EL bank；页粒度失效未做；JIT 覆盖 39.3%，其余回退解释器。设计见 `docs/design/jit.md` §6.6。
+- 2026-12-14 · **波7c：JIT 长跑稳定性 + SMC/异常压力 + 真实 boot 端到端验收（M10 可靠性收口）**。
+  ① **工具**（新增，均可复现）：`tools/stress.py`（ctypes 载 `build/libarmemu.so`，分块 lockstep，快照含 pc/sp/el/daif/nzcv/err/cycles/x0..x30/内存 sha256/marker，首差定位）、`tools/boot_run.py`（复刻 CLI boot 调用序列，采 `_cycles`/墙钟/jit stats）、`tools/boot_diff.py`（内核时间戳 `[ ts]` 归一化后串口 diff）；用例 `tools/stress/{smc_selfmod,smc_cache_storm,exc_undef_el0,exc_async,long_mix}.asm`。
+  ② **SMC/缓存维护压力**：自改写代码页后立即执行（8 次，写前 IVAU/CIVAC/TLBI、写后 CVAU/AT/IALLU/VMALLE1/DSB/ISB）cyc=240/240、输出 OK；4096 次 SMC+维护风暴+三级 `br x10` 回填 cyc=79386/79386、marker0=4096、输出 OK，但 JIT hits/trans=23314（整体 flush）墙钟 0.003s→0.092s（≈0.03×）。语义逐块等价，性能代价暴露全局 flush 短板。
+  ③ **异常/信号路径**：EL0 UDF→EL1 注入→ERET 恢复 8 次 cyc=21362/21362、marker0=707/1=8；异步 IRQ 注入 8 次 cyc=616/616；均与 JIT 交织双跑一致。已知限制：解释器 hook 逐条 vs JIT 批量回调，注入点无法逐拍对齐（只断言收敛等价）；JIT+MMU 页错误组合结构性不可达（JIT 需 M=0）；ERET 取当前 EL bank（EL0 反向 ERET 回 EL1h 会读 bank0→pc=0），本波未改核心。
+  ④ **长跑**：`long_mix` 3 轮 × 关/开，6 轮 rc=0、cycles 恒 500004013、内存哈希/输出一致；中位 36.8M vs 73.8M insn/s（≈2.0×）；RSS 19.4→37.6MB 后稳定，VmHWM ~39.6MB 无增长。日志 `build/wave7c-long.{log,json}`、压力套件 `build/wave7c-stress.json`。
+  ⑤ **真实 boot 端到端**：`python3 tools/boot_run.py --jit {0,1} --max 3000000000 --out build/wave7c-boot-{off,jit}.log`。两轮 cycles 完全相同 2999999541、rc=1（预算耗尽非崩溃）；JIT 关 410.8s/7.30M insn/s vs JIT 开 425.6s/7.05M（≈0.97×）；JIT 全程 lookups 2999995092/hits 420/trans 394（MMU 开后全回退）；串口 14392B/232 行归一化后逐字节一致（sha256 相同），两次独立运行 sha 一致；终止 PC 差 68B（IRQ 采样点）。结论：真实 boot 无可测 JIT 加速 = 覆盖缺口（非回归），突破点 `jit_identity()` VA==PA PTE 快速判定。
+  ⑥ **回归**：`make check` RC=0（单元 389 ok/failures=0、差分 51/51、fpvec 842/842、编码 53/53、fdt_check 双向、memguard failures=0）、`make diff` RC=0、`ARMEMU_JIT=1 python3 tools/difftest.py` RC=0（51/51）、`make boottest` RC=0（BOOTTEST PASS + PARSE-ONLY PASS）；日志 `build/wave7c-regress.log`。默认配置（JIT 关）行为不变。
+  ⑦ **测试脚手架修复**：`tools/asm.py` imm12 超范围由原静默截断改为 `AsmError`（曾致 `cmp x20,#4096` 编成 `#0`、marker 过但自报 BAD 的假 PASS）；`tools/stress.py` EXPECT 增定期望输出串校验；`smc_cache_storm.asm` 4096 改寄存器比较。
+  ⑧ **文档**：`docs/design/jit.md` 新增 §6「稳定性与压力测试」（用例/方法/结论/已知问题与优化建议），原§6 顺延为 §7。
 - 2026-12-14 · **波6（JIT-02）块级 TCG：模板发射 + 直接块链接 + SMC 失效（整数子集达成）**。
   ① **实现**（`core/arm64.c`）：PC 键 TB 缓存（1024 直接映射 / 4096 TB 上限）+ 2MB 代码缓冲区（RW↔RX `mprotect` W^X，头部 16..23 永久保留 ret_tramp，翻译从 off=24 起）+ 模板式 x86_64 发射（MOVZ/MOVK/MOVN、ADD/SUB 立即数与 shifted-reg、AND/ORR/EOR/ANDS、CMP/CMN/TST、B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ/BR/BLR/RET、LDR/STR 无符号偏移 1/2/4/8 字节）+ jump-slot 指针槽直链（堆上 RW 槽，初值 ret_tramp，调度器回填 host+3）+ SMC/IC 失效（写命中已翻译页位图 / IC·TLBI·DC CVAU / emu64_load → 整体 flush）+ 未覆盖指令回退解释器（段中前缀按已退役条数精确交还）+ guest 状态与解释器共用 `emu64` 字段（offsetof 直接寻址，无影子拷贝）。
   ② **预算口径**：per-exit `nret`（分支索引+1 / 顺序整块 count / 故障前缀）累加进 `jit_chain_count`，每出口 `jit_budget-1` 归零回调度器；`i += chain_count` 与解释器同口径；**尾部守卫**（剩余 ≤ CHAIN_BUDGET×INSN_MAX=4096 时切回解释器）保证同一 max_insns 快照与基线一致。
@@ -314,6 +329,13 @@
 - 2026-12-01 · 当前卡点（下轮起点）：版本横幅仍未达。新收敛的根因：**内核 head.S 自建 init_pg_dir 的表内容损坏**——实测 init_pg_dir root[256]=0x4200B003（正常 TABLE 项，指向 root 自身应为 PUD 表）且 root[0]=0x4200B00300（=同一描述符 <<8 的错位写入，落在低 0x800 处），fixmap 窗口 PTE 因此为 0 → `__create_pgd_mapping_locked` 遍历失败。下轮建议：① 用 diag_fault 的 step-hook 盯 head.S `__create_page_tables` 的 `__create_table_entry` 写表循环（`str x16,[x4,x5]` 类寄存器偏移 STR），逐条比对写入地址/值——疑点集中在「寄存器偏移访存的 scale/extend 处理」或某条 STR 被多写一次（值 <<8、地址 -0x800 恰为字节错位形态）；② 修复后以 mmu_walk 全路径直通（legacy 回退应不再命中）复跑 boot 至横幅；③ 每改一处 make check + diag_fault 快速回归。证据：build/boot-walk.log（最新实测）、本轮 run 日志。
 
 ## 5. 下一步
+**波7c 之后的 JIT 可靠性路线**（压力/长跑/boot 度量已收口，见 `docs/design/jit.md` §6）：
+1. ✅ 波7d 已打通 MMU 路径（`jit_fetch_pa` + TB 键 + 延迟合并失效）：boot hits 420→912M、端到端 0.97×→1.07×（3e9）；恒等映射特例未单独做，走通用遍历；
+2. SMC 失效由整体 `jit_flush()` 改为页粒度（按被写页清 TB + jump-slot），消除 4096 次
+   维护风暴下 ≈0.03× 的退化；
+3. 修 ERET 取当前 EL bank 的限制（异常入口按来源 EL 保存 ELR/SPSR，ERET 按 SPSR.M 选 bank），
+   补 EL0→EL1h 双向单测；
+4. JIT 增翻译期 per-insn hook（仅调试构建）以对齐解释器逐拍诊断。
 **L4a 收口（承接波4b）**：busybox 完整 `/init` 脚本运行至末尾 L4 行，但中间 applet 仍有 SIGSEGV/SIGILL 长尾。
 要点：
 1. 用 `tools/diag_r50h.c`（EL0→EL1 跳变检测，注意 `take_sync_exception` 后 hook 首次见 pc=vbar+0x404）继续捕获未定义编码；
