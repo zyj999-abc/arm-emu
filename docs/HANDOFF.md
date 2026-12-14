@@ -2,7 +2,7 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-13（**波4b TD-08**：corrupted top size 写入者定位闭环——根因为 `CMEQ#0` 就地别名缺陷致 glibc strlen 短算、strcpy 越界覆盖 top chunk；并补齐 LDTR/STTR EL0 翻译域缺口使 sigframe/sigreturn 打通，另修 AND 寄存器/BIC 立即数两条 applet 长尾；make check/diff/boottest 全绿。里程碑编号见 docs/PLAN-NEXT.md §5；L4 语义 **L4a=Debian 用户态、L4b=Android**。当前 HEAD=`2aa7b12`，本波改动未提交，详见第 4 节）
+> 最近更新：2026-12-14（**波6：块级 TCG JIT——模板发射 + 直接块链接 + SMC 失效**。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）；`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致（日志 `build/bench-wave6-*.log`、`build/diff_jit.log`）。前一轮 **波5：JIT 原型 A——度量基线 + 线程化解释 + JIT 基础设施**）。新增可复现基准 `tools/programs/bench_int.asm`/`bench_mem.asm` + `tools/bench_runner.c` + `tools/bench.py`（多轮中位数、日志入 build/）；step() 改造为「解码结果缓存 + computed-goto」线程化（链首标签 + 命中直达，语义逐条等价），热路径小工具 always_inline、MMU-off 取指内联，紧整数 75.6→131.5M insn/s、访存 50.1→88.6M（同会话交替 1.73×/1.94×）；同时落地 JIT 骨架：codebuf（mmap RW → mprotect RX W^X 两步）、字节发射 API、TB lookup 切换点与统计、运行期开关 `ARMEMU_JIT`/`emu64_set_jit`（默认关）；可选最小 TCG 未做，留波6。`make check` RC=0 / 差分 51/51、`make boottest` RC=0；设计见 `docs/design/jit.md`。详见第 4 节）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -24,6 +24,21 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-14 · **波6（JIT-02）块级 TCG：模板发射 + 直接块链接 + SMC 失效（整数子集达成）**。
+  ① **实现**（`core/arm64.c`）：PC 键 TB 缓存（1024 直接映射 / 4096 TB 上限）+ 2MB 代码缓冲区（RW↔RX `mprotect` W^X，头部 16..23 永久保留 ret_tramp，翻译从 off=24 起）+ 模板式 x86_64 发射（MOVZ/MOVK/MOVN、ADD/SUB 立即数与 shifted-reg、AND/ORR/EOR/ANDS、CMP/CMN/TST、B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ/BR/BLR/RET、LDR/STR 无符号偏移 1/2/4/8 字节）+ jump-slot 指针槽直链（堆上 RW 槽，初值 ret_tramp，调度器回填 host+3）+ SMC/IC 失效（写命中已翻译页位图 / IC·TLBI·DC CVAU / emu64_load → 整体 flush）+ 未覆盖指令回退解释器（段中前缀按已退役条数精确交还）+ guest 状态与解释器共用 `emu64` 字段（offsetof 直接寻址，无影子拷贝）。
+  ② **预算口径**：per-exit `nret`（分支索引+1 / 顺序整块 count / 故障前缀）累加进 `jit_chain_count`，每出口 `jit_budget-1` 归零回调度器；`i += chain_count` 与解释器同口径；**尾部守卫**（剩余 ≤ CHAIN_BUDGET×INSN_MAX=4096 时切回解释器）保证同一 max_insns 快照与基线一致。
+  ③ **关键修复**：je_ld_ctx32 REX.R 仅 r≥8；guest PC/x 寄存器立即数写必须 64 位（原 32 位 C7 残留高半 → MOVZ 语义破坏）；TBZ `bt` 编码 `/4`（ModRM 0xE0）；je_call_abs 补 `sub/add rsp,8` 满足 SysV 对齐；jit_flush 复位 off=24（原 16 覆盖跳板死循环）。
+  ④ **性能**（7 轮中位，同机同 runner，编译 `-O1` 与 Makefile 对齐）：紧整数 纯解释 **75.86** → 线程化 **124.63** → **JIT 1218.74 M insn/s**（9.78×/16.06×）；访存 47.87 → 85.30 → **231.18 M**（2.71×/4.83×）。日志 `build/bench-wave6-pure.log`（HEAD=f7086c5 源码构建对照）、`build/bench-wave6-threaded.log`、`build/bench-wave6-jit.log`。
+  ⑤ **回归**：`make check` RC=0（单元 **389 ok / failures=0**、差分 51/51、编码 53/53、memguard failures=0，`build/check.log`/`build/test_core.log`）；`make diff` RC=0（默认 51/51）；`ARMEMU_JIT=1 python3 tools/difftest.py` RC=0（**51/51**，`build/diff_jit.log`）；`make boottest` RC=0（BOOTTEST PASS + PARSE-ONLY PASS，`build/boottest_run.log`）；fib CLI 双模式输出逐字节一致（`build/fib_{int,jit}.log`）、test_boot 双模式串口一致（`build/boot_{int,jit}.log`）。
+  ⑥ **未完成/风险**：FP/NEON 与系统寄存器访问未翻译（仍回退）；翻译块命中率/链率未单独统计；2MB 代码缓冲容量有限；SMC 首版整体 flush 代价高；Android 实机启动验收未做。详见 `docs/design/jit.md` §3.7/§6，`docs/PLAN-NEXT.md` JIT-02b。
+- 2026-12-14 · **波5（JIT 原型 A）度量基线 + 线程化解释达标 + JIT 基础设施骨架**。
+  ① **度量口径**：新增 `tools/bench_runner.c`（每轮新建 emu64、只计 `emu64_run` 墙钟 CLOCK_MONOTONIC、CSV+median）与 `tools/bench.py`（编译选项与 Makefile 对齐 `-O1`，经 asm.py 汇编、日志入 build/）；基准程序 `tools/programs/bench_int.asm`（热点 5 条/迭代 ADD×3/SUBS/B.NE ≈2.50e8 条）、`bench_mem.asm`（热点 7 条/迭代含 LDR/STR ≈3.50e8 条）。
+  ② **线程化实现**（`core/arm64.c`）：有序 if 链保持不动，链首机械插 `DISP_<i>` 标签、取指后加 `dc_get(insn)` + `goto *disp_labels[cls]`（缓存键仅 insn ⇒ SMC 天然失效；未命中走原链逐条等价）；fld/sext/rd_r/rd_w/base_r/base_w/set_flags/cond_ok/do_shift/dc_* 全改 `always_inline`；MMU 关闭时内联恒等取指；diag 探针改一次性取标志。
+  ③ **性能**（多轮中位数）：紧整数 75.59→**131.48** M insn/s（1.74×）；访存 50.07→**88.62** M（1.77×）。同会话交替对照更稳：base int ~79.3 vs new ~136.9（**1.73×**）、mem ~46.5 vs ~90.2（**1.94×**）（负载波动 ±10–15%，以交替为准）。日志：`build/bench-baseline.log`、`build/bench-wave5-final.log`、`build/bench-wave5-interleaved.log`。
+  ④ **JIT 基础设施**（声明在 `core/arm64.h`，随 libarmemu.so 导出）：`armemu_codebuf_init`（mmap RW）/emit8/16/32/64/bytes/align/`seal`（mprotect RX + clear_cache）；W^X 安全两步，单测真实执行发射代码验证容器可用，未用 RWX。`armemu_jit_lookup(pc,el,daif,nzcv)` + `emu64_run` 边界调用 + stats；开关 `ARMEMU_JIT` env + `emu64_set_jit()`（默认关，惰性分配，`emu64_free` 释放）。**翻译器未实现**（lookup 恒 NULL）；可选延伸（模板发射 + jump-slot 直链）本波未做，接口已预留。
+  ⑤ **回归**：`make check` RC=0（failures=0、差分 **51/51**、编码 53/53、memguard failures=0；日志 `build/wave5-final-check.log`）；`make boottest` RC=0（BOOTTEST PASS + PARSE-ONLY PASS；`build/wave5-final-boot.log`）；`ARMEMU_JIT=1 ./build/test_core` failures=0。默认（JIT 关）串口现象与既有 boot 一致。**注意：差分计数已由历史 49/49 增至 51/51（含新增 bench 程序对拍），非回退。**
+  ⑥ **文档/清理**：新增 `docs/design/jit.md`（架构、开关、度量方法、结果、SMC 策略、下一步）；同步 PLAN-NEXT §4.5/§6.5（JIT-01 标达成）、README 状态段。中间脚本 `build/transform_threaded.py`、`build/arm64*.orig/_base/preopt` 等交付前删除。
+  ⑦ **下一波（波6/JIT-02）建议**：最小 TCG 模板发射（先整数子集）→ TB 缓存按 (pc,el,daif,nzcv) → jump-slot 直链（同类 key、不跨页）→ SMC 整体 flush（写已翻译页 / IC IALLU·IVAU / DC CVAU / TLBI 触发）或页写保护+SIGSEGV 失效；未覆盖指令回退解释器并精确异常（last_err/longjmp）；目标 ≥300M insn/s。
 - 2026-12-13 · **波4b（TD-08）corrupted top size 写入者定位 + sigframe/sigreturn 缺口收口（三处真实模拟器缺陷 D12/D13/D14）**。
   ① **D12 根因链（已证实，证据强度=探针实测）**：新探针 `tools/diag_r50g.c` 用静态符号锚点（`main_arena=0x5f0f90`、`_int_malloc=0x423ba0`、`abort=0x400380`、brk=`0xd6`）捕获 `[TOPSIZE 30] va=0x5fbac8 val=0x6d652d6d7261206e（"n arm-me"）pc=0x400bc8 lr=0x54b040`——破坏写是 glibc `strcpy`（入口 0x400ac0，dst=0x5fbaa0、src=0x5faa50、长 57B）越过 0x30 chunk 覆盖 top chunk 头；上游根因=`cmeq v0.8b,v0.8b,#0`（`0x0E209800`）旧实现先 `memset(Vd,0)` 再读 `Vn`，Rn==Rd 时源被清零、恒判零 → glibc strlen（0x402c80 SIMD 段）把 57B 串算成 **32**，join 函数按 32 分配 → strcpy 溢出。修复=先快照源；实测 `strlen_ret` 0x20→**0x39**。微测 `tools/t_cmeq2.c`。
   ② **D13 sigframe 缺口（已证实）**：信号 round-trip 最小 init（`tools/sig_test.S`）在内核 `do_notify_resume+0x4e0` 执行 `sttr x0,[x2]`（copy_to_user 写用户栈 `0xffffffffec10`）报 MEM_FAULT；`mmu_walk_leaf` 按 `va>>48` 选 TTBR1，而 LDTR/STTR 语义要求始终用 EL0 域 **TTBR0**（AP 亦按 EL0 检查）。修复 root 选择与权限条件，补单测 `test_ldtr_sttr_highva`。

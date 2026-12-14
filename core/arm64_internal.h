@@ -127,6 +127,20 @@ struct emu64 {
 
     armemu_output_fn out_cb;
     void *out_user;
+
+    /* 波5：JIT 上下文（默认 NULL=关闭；见 arm64.h JIT 基础设施）。
+     * 惰性分配，仅 emu64_set_jit()/ARMEMU_JIT 开启时创建。 */
+    void *jit;
+
+    /* 波6 块级 TCG：翻译块执行期与解释器共享的运行时字段。
+     * 翻译代码直接读写这些槽位（偏移经 __builtin_offsetof 编入机器码），
+     * 解释器不感知；均为宿主侧运行时簿记，非 guest 架构状态。 */
+    uint32_t jit_chain_count;   /* 本次 jit_run_entry 调用已退役 guest 指令数（累加） */
+    uint32_t jit_budget;        /* 链式预算：每经过一个出口 -1，归零回调度器采样中断 */
+    int32_t  jit_last_exit;     /* 最后经过的出口号（全局 exits 下标），-1=无 */
+    uint8_t  jit_fault;         /* 翻译块内访存/注入异常，需回解释器 */
+    uint8_t  jit_smc;           /* 翻译块内 store 触发了 SMC 失效 */
+    uint64_t jit_seq;           /* 失效序号：SMC/IC flush 自增，供 store helper 判定 */
 };
 
 #endif

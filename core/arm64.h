@@ -74,6 +74,47 @@ void    emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user);
 /* 诊断：按 mmu_walk 同路径 dump 某VA 的四级描述符（返回 mmu_walk 的结果码） */
 int     armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]);
 
+/* ---- 波5：JIT 基础设施（默认关闭）----
+ * 可执行代码缓冲区：W^X 安全两步——mmap RW 写入，seal 时 mprotect R|X。
+ * 字节发射 API 供下一波块级 TCG 使用；运行期开关默认关闭，
+ * 支持 ARMEMU_JIT 环境变量与 emu64_set_jit() 显式覆盖。 */
+typedef struct armemu_codebuf armemu_codebuf;
+
+int  armemu_codebuf_init(armemu_codebuf **out, size_t size);
+void armemu_codebuf_free(armemu_codebuf *cb);
+uint8_t *armemu_codebuf_base(armemu_codebuf *cb);
+size_t   armemu_codebuf_size(armemu_codebuf *cb);
+size_t   armemu_codebuf_offset(armemu_codebuf *cb);
+int      armemu_codebuf_ok(armemu_codebuf *cb);       /* 无溢出/错误 */
+int      armemu_codebuf_seal(armemu_codebuf *cb);     /* RW -> R|X，提交执行 */
+int      armemu_codebuf_writable(armemu_codebuf *cb); /* seal 后不可写 */
+
+void armemu_emit8(armemu_codebuf *cb, uint8_t b);
+void armemu_emit16(armemu_codebuf *cb, uint16_t v);
+void armemu_emit32(armemu_codebuf *cb, uint32_t v);
+void armemu_emit64(armemu_codebuf *cb, uint64_t v);
+void armemu_emit_bytes(armemu_codebuf *cb, const void *p, size_t n);
+int  armemu_emit_align(armemu_codebuf *cb, unsigned align);
+
+/* 运行时开关：默认关。env ARMEMU_JIT 非空且非 "0" 视为开启。 */
+int  armemu_jit_env_enabled(void);
+int  emu64_set_jit(emu64 *e, int on);
+int  emu64_jit_enabled(const emu64 *e);
+
+/* 解释器切换点：返回已翻译块的 host 入口；NULL 表示未命中 -> 解释器兜底。
+ * key = (pc, el, daif, nzcv)，与 docs/design/jit.md 的 TB 特化一致。 */
+void  *armemu_jit_lookup(emu64 *e, uint64_t pc, uint32_t el,
+                         uint32_t daif, uint32_t nzcv);
+void armemu_jit_stats(const emu64 *e, uint64_t *lookups,
+                      uint64_t *hits, uint64_t *translations);
+
+#if defined(__x86_64__)
+/* 最小 x86_64 模板片段（波5 仅用于自检，不接入 guest 执行）：
+ * mov eax, imm32; ret —— 证明代码缓冲区可执行、发射链可用。 */
+void armemu_emit_x86_mov_eax_imm32(armemu_codebuf *cb, uint32_t imm);
+void armemu_emit_x86_ret(armemu_codebuf *cb);
+#endif
+
 /* ---- 引导装载契约（全链路唯一来源）----
  * 约定：Image 装载地址 = ARMEMU_PHYS_BASE + Image 头 text_offset；
  * 测试内核的链接基址必须等于该值（tools/linkbin.py 从 Image 头自动推导）；

@@ -235,6 +235,7 @@ static struct {
 } g_trace;
 
 static void boot_trace_hook(void *user) {
+    (void)user;
     if (++g_trace.n % g_trace.every == 0 && g_trace.cb) {
         char buf[64];
         int n = snprintf(buf, sizeof buf, "[trace %llu] pc=0x%llx\n",

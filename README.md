@@ -1,8 +1,10 @@
 # arm-emu — 从 0 自研的 ARM64 模拟器（分层架构 · 实测驱动）
 
-> 当前状态（HEAD=`2aa7b12` + M7 技术债修复，改动未提交）：
-> - `make check` **RC=0**：failures=0、差分 9/9、编码 53/53、memguard 全绿（日志 `build/acceptance-check.log`）。
-> - `make boottest` **RC=0**：测试内核阶段 `BOOTTEST PASS`，真实 Image 头解析 `PARSE-ONLY PASS`（日志 `build/boottest.log`）；一键复现入口 `make audit`。
+> 当前状态（HEAD=`2aa7b12` + M7 技术债修复 + **波5 线程化 + 波6 块级 TCG JIT**，改动未提交）：
+> - `make check` **RC=0**：failures=0、差分 **51/51**（含新增 bench 程序对拍）、编码 53/53、memguard failures=0（日志 `build/wave5-final-check.log`）。
+> - `make boottest` **RC=0**：测试内核阶段 `BOOTTEST PASS`，真实 Image 头解析 `PARSE-ONLY PASS`（日志 `build/wave5-final-boot.log`）；一键复现入口 `make audit`。
+> - **波5 · JIT 原型 A ✅**：可复现基准 `tools/bench.py`（多轮中位数，日志入 build/）；step() 线程化（解码缓存 + computed-goto + always_inline），紧整数 75.6→**131.5M insn/s**、访存 50.1→**88.6M**（同会话交替 1.73×/1.94×；`build/bench-wave5-final.log`、`build/bench-wave5-interleaved.log`）。
+> - **波6 · 块级 TCG JIT ✅（整数子集）**：模板式 x86_64 发射 + PC 键 TB 缓存 + jump-slot 直接块链接 + SMC/IC 失效 + 未覆盖回退解释器 + 时间片预算尾部守卫。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，**9.78×**；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）。`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致。日志 `build/bench-wave6-{pure,threaded,jit}.log`、`build/diff_jit.log`；设计见 `docs/design/jit.md`。
 > - L3 收官（M5，r32）：串口实证 `L3-USERLAND: /init is running on arm-emu!`（`build/boot-r32.log`）。
 > - **L4a（Debian/精简 rootfs + shell）·波4b 收口**：corrupted top size 写入者定位=glibc `strcpy` 越界，根因=`CMEQ#0` 就地别名缺陷致 glibc strlen 把 57B 串短算为 32；修复后 busybox 完整 `/init` 脚本出现 `uname ... OK`/子进程/父等待/末尾 `L4-REAL-USERLAND: /init is running...`，且 EL0 未定义指令归零（`build/diag-r50h-final2.log` undef=0）；残余 4 次 applet 内 SIGSEGV 待下轮定性（`build/wave4b-boot-busybox-final.log`）。信号链同步打通：sigframe/sigreturn 最小验收程序串口出现 `SIG-HANDLER-RAN`/`SIG-MAIN-AFTER` 且 fpsimd 恢复正确（`build/wave4b-boot-sig.log`，根因=LDTR/STTR 误用 TTBR1，已修）。`make check` failures=0、`make diff` 49/49、`make boottest` PASS。
 > - **波4a（L4A-02）异常注入 ✅**：EL0 未定义指令自动注入 EL1 同步 Undef 异常（EC=0x00, IL=1, ISS=编码；ELR=faulting pc），并提供 SError/Debug 注入骨架与统一现场入口。真实 Debian arm64 内核最小 `/init` 执行 `udf #0` 后命中 `el0_undef` 并投递 SIGILL（`build/wave4a-boot-udfinit.log`）。`make check` RC=0 / 349 ok（`build/wave4a-check.log`）；`make diff` 49/49（`build/wave4a-diff.log`）。详见 `docs/research/exceptions-debug.md`。
@@ -21,7 +23,7 @@
 | 验证项 | 结果 | 方法 |
 |---|---|---|
 | C 单元测试 | **failures=0** | `make test`（含异常进入/ERET 用例） |
-| 差分执行 | **49/49 PASS** | `make diff`：C 内核+设备 vs Python 独立参考模型（含分支/SIMD 绿语料；日志 `build/simd_diff_final.log`）。Unicorn(QEMU) 黄金对拍：随机 920/920（`build/simd_oracle.log`，默认参数 276/276 见 `build/simd_oracle_276.log`）、定向 1340/1340（`build/simd_targeted_oracle.log`） |
+| 差分执行 | **51/51 PASS** | `make diff`：C 内核+设备 vs Python 独立参考模型（含分支/SIMD 绿语料与 bench_int/mem；日志 `build/wave5-final-check.log`）。历史：Unicorn(QEMU) 黄金对拍 随机 920/920（`build/simd_oracle.log`）、定向 1340/1340（`build/simd_targeted_oracle.log`） |
 | 编码一致性 | **53/53 PASS** | `make enc`：asm.py vs clang(--target=aarch64) 官方编码逐条对拍 |
 | Go CLI 端到端 | **PASS** | `./build/armemu run build/t.bin` → `TIMER OK`（经 UART 输出） |
 | L3.1 引导协议层 | **BOOTTEST PASS / PARSE-ONLY PASS** | `make boottest`（日志 `build/boottest.log`）：测试内核 Image 头解析 + DTB 传递 x0 + EL2→EL1 降落 + UART 横幅；真实 Debian arm64 Image 头解析实测通过 |
@@ -68,6 +70,19 @@ ARMEMU_DIAG=1 ./build/armemu boot build/Image --dtb build/board.dtb --initrd bui
 
 环境变量只读取一次并缓存；旧开关 `ARMEMU_UART_TRACE=1` 仍被接受。
 
+## 性能度量与 JIT 开关（波5 线程化 + 波6 块级 TCG）
+
+```bash
+python3 tools/bench.py --rounds 7 --tag cur         # 线程化解释（默认，多轮中位数）
+ARMEMU_JIT=1 python3 tools/bench.py --rounds 7 --tag jit   # 块级 TCG JIT
+ARMEMU_JIT=1 ./build/armemu run build/fib.bin      # CLI 显式开启（默认关）
+# 代码内：emu64_set_jit(e, 1) 覆盖环境变量
+```
+
+- JIT 默认关闭；开启后按 PC 查/填 TB，翻译覆盖整数/分支/访存子集，未覆盖指令回退解释器。
+  实测（7 轮中位）：紧整数 纯解释 75.9M → 线程化 124.6M → **JIT 1218.7M insn/s**；
+  访存 47.9M → 85.3M → 231.2M。日志 `build/bench-wave6-*.log`，方法见 `docs/design/jit.md` §5。
+
 ## 目录结构与语言分工（按功能适配性选型，经 C ABI 互操作）
 
 ```
@@ -81,11 +96,13 @@ arm-emu/
 │   ├── refmodel.py        # [Py]  独立参考执行模型（差分测试的对端）
 │   ├── difftest.py        # [Py]  ctypes 桥接 C .so，与 refmodel 逐状态对拍
 │   ├── enc_conformance.py # [Py]  与 clang 官方编码逐条对拍
+│   ├── bench_runner.c     # [C]   基准采集器（墙钟 + emu64_cycles，CSV/median）
+│   ├── bench.py           # [Py]  基准编排（汇编→编译→运行→日志 build/bench-<tag>.log）
 │   ├── elfdump.py         # [Py]  极简 ELF64 解析（取机器码/后续加载内核用）
 │   ├── acceptance.sh      # [Sh]  干净 checkout 复现/验收入口（make audit）
-│   └── programs/*.asm     #      自测程序（fib/fact/mem/branch，运行打印 OK/BAD）
+│   └── programs/*.asm     #      自测程序（fib/fact/mem/branch/bench_int/bench_mem）
 ├── cli/main.go            # [Go]  加载/编排/JSON 输出（cgo 调 C ABI）
-└── docs/ARCHITECTURE.md   #       分层设计、ISA 子集表、验证方法与演进路线
+└── docs/                  #      设计/交接/调研（含 design/jit.md）
 ```
 
 跨语言互操作只有一条通道：**C ABI 共享库**（`libarmemu.so`）。

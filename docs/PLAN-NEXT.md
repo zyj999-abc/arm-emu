@@ -86,8 +86,8 @@
 
 - **定位**：纯解释实测 48–67 M insn/s，足够 headless 启动与 adb 验收，**不足以支撑可交互 UI**（16ms 帧预算 vs Android 单帧开销）；定位=功能验收/调试平台，不是日常使用设备（arm64-emulation §0/§7-Q1）。
 - **三阶段**（触发条件=前一阶段阈值达成且差分全绿）：
-  1. **线程化解释**（computed-goto 分发 + 解码缓存 + 间接分支预测表）：目标整数基准 ≥100M insn/s、访存 ≥65M（≥1.8×）；
-  2. **块级 TCG v1**（热块录制 + 模板发射 + jump-slot 直链 + SMC 页失效 + 解释器兜底）：目标 ≥300M insn/s（5–6×）、翻译块命中率 ≥80%、Android headless 到 `adb shell`；
+  1. **线程化解释**（computed-goto 分发 + 解码缓存 + 间接分支预测表）：目标整数基准 ≥100M insn/s、访存 ≥65M（≥1.8×）——✅ **波5 已达成**（整数 131.5M、访存 88.6M，同会话交替 1.73×/1.94×；日志 `build/bench-wave5-final.log`、`build/bench-wave5-interleaved.log`，详见 `docs/design/jit.md`）；
+  2. **块级 TCG v1**（模板发射 + jump-slot 直链 + SMC 失效 + 解释器兜底）：目标 ≥300M insn/s（5–6×）、翻译块命中率 ≥80%、Android headless 到 `adb shell`——✅ **波6 整数基准已达成**（紧整数 124.6→**1218.7M insn/s**，9.78×；访存 85.3→231.2M；`ARMEMU_JIT=1` 差分 51/51；日志 `build/bench-wave6-{pure,threaded,jit}.log`）；FP/NEON 翻译与 Android 启动仍待后续波次；
   3. **SSA IR + liveness + 线性扫描寄存器分配 + 条件码内联**：目标 ≥600M insn/s、中轻度 APK 可交互、系统启动 ≤2 min（arm64-emulation §7-Q4）。
   锚点：box64 自述 Dynarec 相对解释 5–10×；FEX 自述原生 −25%–50%（arm64-emulation §7-Q4）【推断：arm-emu 取下沿】。
 - **ART 前置（P0.5）**：ART 自身是 JIT 且内核/运行时执行 cache 维护——必须支持 **SMC**（生成代码页宿主写保护 + SIGSEGV 失效，或捕获 `IC IALLU/IALLUIS/IVAU`、`DC CVAU`、TLBI 失效对应块），否则 Android 必崩（arm64-emulation §0-3/§7-Q2、§7-Q3）。集成点：`emu64_run()` 顶部 `jit_lookup(pc, el, daif, flags)`；未覆盖指令回退解释器并同步状态（arm64-emulation §7-Q2）。
@@ -236,7 +236,9 @@
 | ISA-06 | PAC/BTI/MTE stub + ID 寄存器特性自洽（为 M13 指纹铺垫） | M13 | P2 | ISA-01 | BTI 二进制可加载；`/proc/cpuinfo` features 与实现自洽 | 1 | 先 NOP/透明处理 |
 | ISA-07 | SVE/SVE2/SME | — | P3 不做 | — | 决策记录入档 | — | 避免资源错配（arm64-emulation §7-Q3 P3） |
 | JIT-01 | 线程化解释：computed-goto 分发 + 解码缓存 + 间接分支预测表 | M10 | P1 | TD-01 | 整数基准 ≥100M insn/s、访存 ≥65M；差分全绿 | 1 | 与现有 max_insns 时间片语义兼容 |
-| JIT-02 | 块级 TCG v1：热块录制 + 模板发射 + jump-slot 直链 + SMC 页失效 + 解释器兜底 | M10 | P1 | JIT-01、ISA-03 | ≥300M insn/s；翻译块命中率 ≥80%；三实现差分（含 JIT 模式）全绿 | 1（发射器等核心模块串行） | 宿主 mprotect/SIGSEGV 委托须先实测 |
+| ~~JIT-01~~ | **波5 已达成（2026-12-14）**：解码缓存+computed-goto、always_inline 小工具、内联 MMU-off 取指。紧整数 131.5M（基线 75.6M，同会话交替 79.3→136.9=1.73×）、访存 88.6M（基线 50.1M，交替 46.5→90.2=1.94×）；差分 51/51、单元 failures=0（`build/bench-baseline.log`/`build/bench-wave5-final.log`/`build/bench-wave5-interleaved.log`/`build/wave5-final-check.log`）。设计见 `docs/design/jit.md` | — | — | — | 已完成 | — |
+| ~~JIT-02~~ | **波6 部分达成（2026-12-14）**：PC 键 TB 缓存 + 模板式 x86_64 发射（整数/分支/访存子集）+ jump-slot 指针槽直链 + SMC/IC 整体 flush + 未覆盖回退解释器 + 预算尾部守卫。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；`make check`/`make diff`/`make boottest` 全绿且 `ARMEMU_JIT=1` 差分 51/51、fib/test_boot 串口逐字节一致。未完成：FP/NEON 翻译、翻译块命中率统计、Android 实机验收（`build/bench-wave6-*.log`、`docs/design/jit.md`） | — | — | — | 部分完成 | — |
+| JIT-02b | JIT-02 收尾：FP/NEON 翻译子集 + 命中率/链率统计 + Android headless 验收到 `adb shell` | M10 | P1 | JIT-02、ISA-01/02/03 | ≥300M insn/s 持续；Android 启动推进 | 1 | 依赖 ISA 缺口补齐 |
 | JIT-03 | SSA IR + liveness + 线性扫描寄存器分配 | M10 后 | P2 | JIT-02 | ≥600M insn/s；中轻度 APK 可交互 | 1 | 大投入，触发条件=前两档达标 |
 
 ### 6.6 L5（M12–M13）

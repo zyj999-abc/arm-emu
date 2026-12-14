@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+
 static int failures = 0;
 #define CHECK(cond, msg) do { \
     if (!(cond)) { printf("  FAIL: %s  (line %d)\n", msg, __LINE__); failures++; } \
@@ -82,6 +83,13 @@ static uint32_t eor_reg(int sf, int rd, int rn, int rm, int st, uint32_t amt) {
     return (sf ? 0xCA000000u : 0x4A000000u) | (st << 22) | (rm << 16) | (amt << 10) | (rn << 5) | rd;
 }
 static uint32_t ret(void)  { return 0xD65F03C0u; }
+static uint32_t cbz_x(int sf, int rt, int off_insns) {
+    return (sf ? 0xB4000000u : 0x34000000u) | ((uint32_t)(off_insns & 0x7FFFF) << 5) | rt;
+}
+static uint32_t cbnz_x(int sf, int rt, int off_insns) {
+    return (sf ? 0xB5000000u : 0x35000000u) | ((uint32_t)(off_insns & 0x7FFFF) << 5) | rt;
+}
+static uint32_t blr_x(int rn)   { return 0xD63F0000u | (rn << 5); }
 
 static void run_prog(emu64 *e, prog *p, int expect_halt) {
     if (emu64_load(e, p->buf, p->n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
@@ -117,12 +125,6 @@ static void test_mov_wide(void) {
  * ARMv8：寄存器形式 ADD/SUB（S=0）Rn=31/Rd=31 为 SP；ADDS/SUBS（S=1）为 XZR。
  * 曾把 Rn=31 当 XZR：内核 aarch64_insn_read 的 add x0,sp,x2 得 0+4=VA4，
  * ftrace_init_nop 校验读回 0 → -EINVAL → ftrace_bug（r18 实测） */
-static uint32_t add_reg(int sf, int rd, int rn, int rm) {
-    return (sf ? 0x8B000000u : 0x0B000000u) | (rm << 16) | (rn << 5) | rd;
-}
-static uint32_t sub_reg(int sf, int rd, int rn, int rm) {
-    return (sf ? 0xCB000000u : 0x4B000000u) | (rm << 16) | (rn << 5) | rd;
-}
 static void test_add_sp_reg(void) {
     printf("== test_add_sp_reg\n");
     emu64 *e = mk();
@@ -3154,7 +3156,7 @@ static void test_spsr_eret_el0(void) {
     emit_exit(&p);
     /* 用户态目标 0x30 处：SIGILL 停机（验证确实到达 EL0 用户 PC） */
     uint32_t trap = 0xD4200000u;            /* brk #0 */
-    emu64_load(e, &trap, 4, 0x30);
+    emu64_load(e, (const uint8_t *)&trap, 4, 0x30);
     emu64_load(e, p.buf, p.n, 0x1000);
     int rc = emu64_run(e, 0x1000, 100000);
     (void)rc;
@@ -3198,7 +3200,7 @@ static void test_sp_el0_mem(void) {
     emit_exit(&p);
     /* EL0 @0x30：movz x3,#0x55; str x3,[sp]; brk #0（停机） */
     uint32_t user[] = { 0xD2800AA3u, 0xF90003E3u, 0xD4200000u };
-    emu64_load(e, user, sizeof(user), 0x30);
+    emu64_load(e, (const uint8_t *)user, sizeof(user), 0x30);
     emu64_load(e, p.buf, p.n, 0x1000);
     emu64_run(e, 0x1000, 100000);
     CHECK(emu64_sp(e) == 0x2000, "msr sp_el0 与 EL0 访存 base 同源（SP_EL0=0x2000）");
@@ -3656,7 +3658,236 @@ static void test_debug_injection(void) {
     }
 }
 
+/* ---------- 波6：块级 JIT 执行等价 / 分支 / SMC / 回退 ---------- */
+static uint32_t add_imm(int sf, int rd, int rn, uint32_t imm) {
+    return (sf ? 0x91000000u : 0x11000000u) | (imm << 10) | (rn << 5) | rd;
+}
+static uint32_t tbz_x(int sf, int bit, int rt, int off_insns) {
+    uint32_t v = sf ? 0xB6000000u : 0x36000000u;
+    v |= ((uint32_t)(bit & 0x1F)) << 19;
+    v |= ((uint32_t)(off_insns & 0x3FFF)) << 5;
+    return v | rt;
+}
+static uint32_t tbnz_x(int sf, int bit, int rt, int off_insns) {
+    return tbz_x(sf, bit, rt, off_insns) | 0x01000000u;
+}
+
+typedef struct {
+    uint64_t x[31];
+    uint64_t nzcv, cyc;
+    uint8_t  mem[64];          /* 观测窗口：0x8000 起 */
+} jsnap;
+
+static void jsnap_take(emu64 *e, jsnap *s) {
+    for (int i = 0; i < 31; i++) s->x[i] = e->x[i];
+    s->nzcv = e->nzcv;
+    s->cyc = e->cycles;
+    memcpy(s->mem, e->mem + 0x8000, sizeof(s->mem));
+}
+static emu64 *run_mode(prog *p, int jit, uint64_t entry, jsnap *s) {
+    emu64 *e = mk();
+    emu64_set_jit(e, jit);
+    if (emu64_load(e, p->buf, p->n, 0x1000) != 0) { fprintf(stderr, "load\n"); exit(2); }
+    int rc = emu64_run(e, entry, 2000000);
+    if (rc == -1) { fprintf(stderr, "run error %d\n", emu64_last_error(e)); exit(2); }
+    jsnap_take(e, s);
+    return e;
+}
+static void cmp_snap(const jsnap *a, const jsnap *b, const char *tag) {
+    char msg[64];
+    int bad = 0;
+    for (int i = 0; i < 31; i++)
+        if (a->x[i] != b->x[i]) { snprintf(msg, sizeof msg, "%s: x%d %llx vs %llx",
+            tag, i, (unsigned long long)a->x[i], (unsigned long long)b->x[i]); bad++; }
+    if (a->nzcv != b->nzcv) { snprintf(msg, sizeof msg, "%s: nzcv %llx vs %llx", tag,
+        (unsigned long long)a->nzcv, (unsigned long long)b->nzcv); bad++; }
+    if (a->cyc != b->cyc) { snprintf(msg, sizeof msg, "%s: cycles %llu vs %llu", tag,
+        (unsigned long long)a->cyc, (unsigned long long)b->cyc); bad++; }
+    if (memcmp(a->mem, b->mem, sizeof a->mem) != 0) { snprintf(msg, sizeof msg,
+        "%s: mem 观测窗口不一致", tag); bad++; }
+    CHECK(bad == 0, msg);
+}
+
+/* 整数主干 + 循环 + 访存：JIT 开/关同一程序，寄存器/NZCV/周期/内存全等。 */
+static void test_jit_exec(void) {
+    printf("== test_jit_exec\n");
+    prog p = {0};
+    emit(&p, movz(1, 20, 0x8000, 0));   /* x20 = 观测基址 */
+    emit(&p, movz(1, 0, 0, 0));         /* 累加器 */
+    emit(&p, movz(1, 1, 50, 0));        /* 计数 */
+    emit(&p, add_imm(1, 0, 0, 1));      /* loop: x0 += 1 */
+    emit(&p, subs_imm(1, 1, 1, 1));     /* x1 -= 1, 置标志 */
+    emit(&p, b_cond(1, -2));            /* b.ne loop */
+    emit(&p, orr_reg(1, 2, 0, 0, 0, 1));/* x2 = x0 | (x0<<1) */
+    emit(&p, eor_reg(1, 3, 0, 2, 0, 0));/* x3 = x0 ^ x2 */
+    emit(&p, ldr_x(5, 20, 0));          /* 内存读 */
+    emit(&p, add_imm(1, 5, 5, 7));
+    emit(&p, str_x(5, 20, 0));          /* 内存写 */
+    emit(&p, str_x(0, 20, 8));
+    emit(&p, ldr_w(6, 20, 0));          /* 字加载零扩展 */
+    emit(&p, add_imm(1, 6, 6, 1));
+    emit(&p, strb_w(6, 20, 16));        /* 字节存储 */
+    emit(&p, str_w(1, 20, 24));
+    emit_exit(&p);
+    jsnap si, sj;
+    emu64 *ei = run_mode(&p, 0, ENTRY, &si);
+    emu64 *ej = run_mode(&p, 1, ENTRY, &sj);
+    cmp_snap(&si, &sj, "jit_exec");
+    uint64_t lk = 0, hit = 0, tr = 0;
+    armemu_jit_stats(ej, &lk, &hit, &tr);
+    CHECK(lk > 0 && hit > 0 && tr > 0, "jit_exec: lookup/hit/translation 统计非零");
+    uint64_t acc;
+    memcpy(&acc, sj.mem + 8, 8);
+    CHECK(acc == 50, "jit_exec: 循环结果累加值==50（退出序列前存回内存）");
+    uint64_t m0;
+    memcpy(&m0, sj.mem, 8);
+    CHECK(m0 == 7, "jit_exec: 内存观测值");
+    emu64_free(ei);
+    emu64_free(ej);
+}
+
+/* 分支子集：CBZ/CBNZ/TBZ/TBNZ/B.cond 命中与不命中路径，JIT 与解释器等价。 */
+static void test_jit_branch(void) {
+    printf("== test_jit_branch\n");
+    prog p = {0};
+    emit(&p, movz(1, 20, 0x8000, 0));
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, movz(1, 1, 6, 0));
+    emit(&p, movz(1, 8, 1, 0));
+    emit(&p, subs_imm(1, 31, 8, 1));    /* subs xzr,x8,#1：Z=1 */
+    emit(&p, cbz_x(1, 0, 2));           /* x0==0 → 跳过下一条 */
+    emit(&p, movz(1, 2, 2, 0));
+    emit(&p, cbnz_x(1, 1, 2));          /* x1!=0 → 跳过 */
+    emit(&p, movz(1, 3, 3, 0));
+    emit(&p, tbz_x(0, 0, 1, 2));        /* bit0(x1)=0 → 跳过 */
+    emit(&p, movz(1, 4, 4, 0));
+    emit(&p, tbnz_x(0, 2, 1, 2));       /* bit2(x1)=1 → 跳过 */
+    emit(&p, movz(1, 5, 5, 0));
+    emit(&p, subs_imm(1, 31, 8, 1));    /* 再置 Z=1 */
+    emit(&p, b_cond(1, 2));             /* b.ne：Z=1 → 不跳，执行 movz x6 */
+    emit(&p, movz(1, 6, 6, 0));
+    emit(&p, b_cond(0, 2));             /* b.eq：Z=1 → 跳过 */
+    emit(&p, movz(1, 7, 7, 0));
+    for (int i = 0; i < 8; i++) emit(&p, str_w(i, 20, i * 4));
+    emit_exit(&p);
+    jsnap si, sj;
+    emu64 *ei = run_mode(&p, 0, ENTRY, &si);
+    emu64 *ej = run_mode(&p, 1, ENTRY, &sj);
+    cmp_snap(&si, &sj, "jit_branch");
+    CHECK(sj.x[2] == 0 && sj.x[3] == 0 && sj.x[4] == 0 && sj.x[5] == 0,
+          "jit_branch: CBZ/CBNZ/TBZ/TBNZ 命中路径");
+    CHECK(sj.x[6] == 6 && sj.x[7] == 0, "jit_branch: b.ne/b.eq 路径");
+    emu64_free(ei);
+    emu64_free(ej);
+}
+
+/* SMC：先调用建立旧翻译块，再原地改写代码页并再次调用；
+ * 必须观察到新指令流（自修改生效），且与解释器结果一致。 */
+static void test_jit_smc(void) {
+    printf("== test_jit_smc\n");
+    prog p = {0};
+    emit(&p, movz(1, 0, 0x1111, 0));    /* 待改写指令 */
+    emit(&p, ret());                    /* 子程序返回 */
+    emit(&p, movz(1, 1, 0x1000, 0));    /* x1 = 子程序地址 */
+    emit(&p, blr_x(1));                 /* 第一次调用：x0=0x1111 */
+    emit(&p, movz(1, 2, 0xD28A, 1));    /* 构造新指令 movz x0,#0x5678 */
+    emit(&p, movk(1, 2, 0xCF00, 0));
+    emit(&p, str_w(2, 1, 0));           /* SMC：改写 0x1000 */
+    emit(&p, blr_x(1));                 /* 第二次调用：必须执行新指令 */
+    emit(&p, movz(1, 3, 0x8000, 0));
+    emit(&p, str_x(0, 3, 0));
+    emit_exit(&p);
+    jsnap si, sj;
+    emu64 *ei = run_mode(&p, 0, 0x1008, &si);
+    emu64 *ej = run_mode(&p, 1, 0x1008, &sj);
+    cmp_snap(&si, &sj, "jit_smc");
+    uint64_t sm0;
+    memcpy(&sm0, sj.mem, 8);
+    CHECK(sm0 == 0x5678, "jit_smc: 自修改后执行新指令流");
+    emu64_free(ei);
+    emu64_free(ej);
+}
+
+/* 未覆盖编码（MUL）回退解释器，前后 JIT 指令衔接正确。 */
+static void test_jit_fallback(void) {
+    printf("== test_jit_fallback\n");
+    prog p = {0};
+    emit(&p, movz(1, 20, 0x8000, 0));
+    emit(&p, movz(1, 0, 200, 0));
+    emit(&p, movz(1, 1, 3, 0));
+    emit(&p, mul_x(2, 0, 1));           /* 未覆盖：逐条解释执行 */
+    emit(&p, add_imm(1, 3, 2, 1));      /* 后续 JIT 指令 */
+    emit(&p, str_x(3, 20, 0));
+    emit_exit(&p);
+    jsnap si, sj;
+    emu64 *ei = run_mode(&p, 0, ENTRY, &si);
+    emu64 *ej = run_mode(&p, 1, ENTRY, &sj);
+    cmp_snap(&si, &sj, "jit_fallback");
+    uint64_t fb0;
+    memcpy(&fb0, sj.mem, 8);
+    CHECK(fb0 == 601, "jit_fallback: MUL 回退后结果正确");
+    emu64_free(ei);
+    emu64_free(ej);
+}
+
+/* 波5 JIT 基础设施：代码缓冲区 / 字节发射 / seal 执行 / 运行期开关。
+ * 不接入 guest 执行（本波无翻译器），只验证基础设施正确性与默认关闭。 */
+static void test_jit_infra(void) {
+    armemu_codebuf *cb = NULL;
+    CHECK(armemu_codebuf_init(&cb, 4096) == 0, "jit: codebuf init");
+    CHECK(armemu_codebuf_ok(cb), "jit: codebuf ok");
+    CHECK(armemu_codebuf_writable(cb), "jit: 未 seal 可写");
+    armemu_emit8(cb, 0x90);
+    armemu_emit32(cb, 0xD503201Fu);
+    armemu_emit64(cb, 0x1122334455667788ull);
+    CHECK(armemu_codebuf_offset(cb) == 13, "jit: emit 偏移累加");
+    CHECK(armemu_emit_align(cb, 16) == 0 && (armemu_codebuf_offset(cb) % 16) == 0,
+          "jit: align 到 16");
+    armemu_codebuf_free(cb);
+
+#if defined(__x86_64__)
+    /* 独立缓冲区：从偏移 0 开始执行，避免把数据字节当代码。 */
+    armemu_codebuf *xc = NULL;
+    CHECK(armemu_codebuf_init(&xc, 4096) == 0, "jit: exec codebuf init");
+    armemu_emit_x86_mov_eax_imm32(xc, 0x12345678u);
+    armemu_emit_x86_ret(xc);
+    CHECK(armemu_codebuf_seal(xc) == 0, "jit: seal RW->RX");
+    CHECK(!armemu_codebuf_writable(xc), "jit: seal 后不可写");
+    uint64_t (*fn)(void) = (uint64_t (*)(void))armemu_codebuf_base(xc);
+    CHECK(fn() == 0x12345678ull, "jit: 发射代码可执行并返回常量");
+    armemu_codebuf_free(xc);
+#endif
+
+    armemu_codebuf *small = NULL;
+    CHECK(armemu_codebuf_init(&small, 8) == 0, "jit: 小缓冲 init");
+    armemu_emit32(small, 1u);
+    armemu_emit32(small, 2u);
+    armemu_emit32(small, 3u);          /* 溢出 */
+    CHECK(!armemu_codebuf_ok(small) && armemu_codebuf_offset(small) == 8,
+          "jit: 溢出置错且不推进偏移");
+    armemu_codebuf_free(small);
+
+    emu64 *e = mk();
+    emu64_set_jit(e, 0);
+    CHECK(!emu64_jit_enabled(e), "jit: 显式关闭后默认关");
+    uint64_t lk = 1, hit = 1, tr = 1;
+    armemu_jit_stats(e, &lk, &hit, &tr);
+    CHECK(lk == 0 && hit == 0 && tr == 0, "jit: 初始统计为 0");
+    CHECK(emu64_set_jit(e, 1) == 0 && emu64_jit_enabled(e), "jit: 显式开启");
+    void *ent = armemu_jit_lookup(e, 0x1000, 1, 0, 0);
+    CHECK(ent == NULL, "jit: 全零编码未覆盖 -> 兜底 NULL");
+    armemu_jit_stats(e, &lk, &hit, &tr);
+    CHECK(lk == 1 && tr == 0, "jit: lookup 计数生效（未覆盖不产生翻译）");
+    CHECK(emu64_set_jit(e, 0) == 0 && !emu64_jit_enabled(e), "jit: 显式关闭");
+    emu64_free(e);
+}
+
 int main(void) {
+    test_jit_infra();
+    test_jit_exec();
+    test_jit_branch();
+    test_jit_smc();
+    test_jit_fallback();
     test_simd_movi();
     test_add_sp_reg();
     test_pl011_pidcid();
