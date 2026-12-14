@@ -46,7 +46,7 @@
 | 层 | 内容 | 验收命令 / 现象 | 判据 | 状态 |
 |---|---|---|---|---|
 | L3 复绿 | boottest 真绿 + check 门禁 | `make check && make boottest` | 均 RC=0，日志入 `build/` | 🔴→目标 ✅ |
-| L4a | 真实 Debian arm64 用户态 init 完整序列（`tools/init-l4.sh`） | 有界 CLI boot，串口出现完整验收序列（echo/uname/子进程/ps） | 无 panic；rc/err 以探针为准（HANDOFF ④教训） | 🚩 |
+| L4a | 真实 Debian arm64 用户态 init 完整序列（`tools/init-l4.sh`） | 有界 CLI boot，串口出现完整验收序列（echo/uname/子进程/ps） | 无 panic；rc/err 以探针为准（HANDOFF ④教训） | ◐ **波8**：序列全通、SIGSEGV=0、uname 出 `aarch64`/`ps` 出表头（`build/w8-boot-off.log`）；仍因 `/init` 结束触发 PID1 exit panic，待常驻化 |
 | L4a+ | adb over TCP | `adb connect 127.0.0.1:5555` → `adb shell getprop ro.build.version.sdk` | 连接成功且有返回 | ⬜ |
 | L4b | ACK 内核 + GSI + binder | android-boot §7-C 六条（内核版本串 / bootconfig / first stage / binder 三节点 + servicemanager,zygote / adb userdebug / 无 panic、无 AVB RED） | 6/6 | ⬜ |
 | 图形 D1 | DIY framebuffer + SwiftShader + dummy HWC | `dumpsys SurfaceFlinger` 出现主显示；宿主机窗口/scrcpy 出画面 | 画面持续刷新、无 SurfaceFlinger 崩溃 | ⬜ |
@@ -199,7 +199,7 @@
 |---|---|---|---|---|---|---|---|
 | L4A-01 | DRAM 扩容 ≥1GiB：`mkdtb.py`/后备内存/MEM_SIZE 同步 | M8 | P0 | TD-01 | DTB `/memory` size 与后备一致；有界 boot 不再触发 RAM 守卫 | 1 | 宿主 7.6G 下 JIT/帧缓冲共用内存预算 |
 | L4A-02 | EL0 未定义指令注入（EC=0x00 IL=1）+ SError/debug 异常骨架，未实现指令从停机改可恢复异常 | M8 | P0 | — | 测试程序触发未实现编码 → guest 收到 SIGILL 而非整机停机；`make check` 新增用例 | 1 | 需同步 ESR/ELR/FAR 语义 |
-| L4A-03 | Debian busybox init 完整序列稳定复现（tools/init-l4.sh 全序列 + tag） | M8 | P0 | TD-08、L4A-01/02 | 连续 3 次有界 boot 均出现完整验收序列，无 panic | 1 | glibc 长尾（SIMD/FP）缺口可能再现 |
+| L4A-03 | Debian busybox init 完整序列稳定复现（tools/init-l4.sh 全序列 + tag）｜**波8：SIGSEGV 已清零、全序列达成；PID1 退出 panic 遗留** | M8 | P0 | TD-08、L4A-01/02 | 连续 3 次有界 boot 均出现完整验收序列，无 panic | 1 | glibc 长尾（SIMD/FP）缺口可能再现；本波实际 2 次 SIGSEGV=printf VLA 栈探测 `cmp sp,x0`（ADD/SUB 扩展形式 S=1 Rn=SP 误读 XZR），修复见 `build/w8-boot-{off,jit}.log`/`build/w8-diag-kern-fixed.log`；剩余 `/init` 正常结束→PID1 exit panic（非故障）待 init 常驻化 |
 | L4A-04 | adb over TCP 拉通 | M9 | P1 | DEV-02 | `adb connect 127.0.0.1:5555` 成功、`getprop` 有返回 | 1 | 依赖 virtio-net 后端 |
 
 ### 6.3 设备模型（M9）
@@ -258,7 +258,7 @@
 
 | # | 风险 | 等级 | 缓解 | 来源 |
 |---|---|---|---|---|
-| R1 | ~~L4 收口根因未收敛~~ **波4b 已收口**：corrupted top size 写入者定位（strcpy 越界，根因 CMEQ#0 别名）、sigframe/sigreturn 实测打通（LDTR/STTR TTBR0）；busybox 脚本运行至末尾 L4 行 | 低 | 继续核中间 applet 输出完整性；剩余未定义指令按同法闭环（diag_r50h） | audit §6、HANDOFF 波4b |
+| R1 | ~~L4 收口根因未收敛~~ **波8 已收口残余 SIGSEGV**：2 次 SIGSEGV=printf VLA 栈探 `cmp sp,x0` 误用 XZR（扩展寄存器形式 S=1），清零且 uname/ps 首次正常输出；`make check`/`boottest`/`stress.py` 全绿（`build/w8-*`） | 低 | 遗留 `/init` 结束触发 PID1 exit panic（非故障）：init 常驻化或实现重启；glibc 长尾继续按 diag_w8*.c 取证闭环 | HANDOFF 波8、`build/w8-diag-kern-fixed.log` |
 | R2 | boottest 长期红 + 无 CI，文档状态与可复现状态脱节 | 高 | M7 强制修复 + `make audit/acceptance` + 状态表引用日志名 | audit §4.2、§8.1-R1 |
 | R3 | 指令缺口（FP/NEON/crypto/SVE）阻断 ART/APP | 高 | P0 顺序投 FP/NEON/SMC；crypto P1 跟进；SVE 明确不做 | arm64-emulation §7-Q3；audit §5.6 |
 | R4 | 未实现指令=整机停机，ART JIT 生成任意新编码即终止 | 高 | L4A-02 先落 SIGILL 注入与异常骨架，再谈 Android | audit §5.6、§8.1-R6 |

@@ -175,6 +175,95 @@ static void test_add_sp_reg(void) {
     emu64_free(e);
 }
 
+/* ---------- ADD/SUB 扩展寄存器形式 SP 语义（波8 printf VLA 栈探测卡点） ----------
+ * 扩展寄存器形式（bit21=1）Rn=31 读 SP，且与 S 位无关；S=1 只影响 Rd=31
+ * （一律 XZR）与是否置标志。此前实现写作 a=(s||!ext)?rd_r(rn):base_r(rn)，
+ * 把 SUBS/CMP/CMN 扩展形式的 Rn=SP 也当 XZR：
+ *   busybox printf 的 `cmp sp,x0`（编码同 0xEB2163FF）被算成 0-x0，Z 永假，
+ *   64KB 步长的栈探测循环每轮降 sp、撞 RLIMIT_STACK → SIGSEGV（uname/ps）。
+ * 正向：相等 cmp 置 Z；反向：不等/绕回 cmn 验证基址确为 SP 而非 0。 */
+static void test_sub_sp_ext(void) {
+    printf("== test_sub_sp_ext\n");
+    emu64 *e = mk();
+
+    /* 正向：cmp sp,x1 相等 → Z=1,C=1,N=0,V=0（NZCV=0b0110=6），b.eq 命中 */
+    prog p = {0};
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x9000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(1, 1, 0x8000, 0));        /* x1 = SP */
+    emit(&p, 0xEB2163FFu);                  /* cmp sp, x1 */
+    emit(&p, movz(1, 5, 0, 0));             /* 默认失败标记 */
+    emit(&p, b_cond(0x0, 2));               /* b.eq +2 → 成功标记 */
+    emit(&p, b_cond(0xE, 2));               /* b.al +2 → 落盘（跳过成功标记） */
+    emit(&p, movz(1, 5, 1, 0));             /* 成功标记 */
+    emit(&p, str_x(5, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r5;
+    memcpy(&r5, emu64_mem(e) + 0x9000, 8);
+    CHECK(emu64_nzcv(e) == 0x6, "扩展形式 cmp sp,x1 相等 → Z=1,C=1（非 XZR 相减）");
+    CHECK(r5 == 1, "cmp sp,x1 相等 b.eq 命中");
+
+    /* 反向 1：cmp sp,x1 不等 → Z=0,C=1（NZCV=0b0010=2），b.eq 不命中 */
+    p.n = 0;
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, movz(1, 1, 0x7FFF, 0));
+    emit(&p, 0xEB2163FFu);                  /* cmp sp, x1 */
+    emit(&p, movz(1, 5, 0, 0));
+    emit(&p, b_cond(0x0, 2));
+    emit(&p, b_cond(0xE, 2));
+    emit(&p, movz(1, 5, 1, 0));
+    emit(&p, str_x(5, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    memcpy(&r5, emu64_mem(e) + 0x9000, 8);
+    CHECK(emu64_nzcv(e) == 0x2, "扩展形式 cmp sp,x1 不等 → Z=0,C=1");
+    CHECK(r5 == 0, "cmp sp,x1 不等 b.eq 不命中");
+
+    /* 反向 2：subs x2,sp,x1 写结果寄存器并读 SP 基址（=1），SP 不被写 */
+    p.n = 0;
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, movz(1, 1, 0x7FFF, 0));
+    emit(&p, 0xEB2163E2u);                  /* subs x2, sp, x1 */
+    emit(&p, str_x(2, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r2;
+    memcpy(&r2, emu64_mem(e) + 0x9000, 8);
+    CHECK(r2 == 1, "扩展形式 subs x2,sp,x1 = SP-x1 = 1");
+    CHECK(emu64_nzcv(e) == 0x2, "扩展形式 subs 正差 C=1,Z=0");
+    CHECK(emu64_sp(e) == 0x8000ull, "S=1 时 Rd≠31 不写 SP");
+
+    /* 反向 3：cmn sp,x1（adds xzr,sp,x1）绕回：-1+1=0 → Z=1,C=1；
+     * 若基址误取 XZR 则得 0+1=1（Z=0），形成锐对照 */
+    p.n = 0;
+    emu64_set_sp(e, 0xFFFFFFFFFFFFFFFFull);
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, 0xAB2163FFu);                  /* cmn sp, x1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_nzcv(e) == 0x6, "扩展形式 cmn sp,x1 绕回 → Z=1,C=1（基址为 SP）");
+    emu64_free(e);
+
+    /* 正向：adds x2,sp,x1 结果与标志 */
+    e = mk(); p.n = 0;
+    emu64_set_sp(e, 0x8000);
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, movz(1, 1, 0x7FFF, 0));
+    emit(&p, 0xAB2163E2u);                  /* adds x2, sp, x1 = 0xFFFF */
+    emit(&p, str_x(2, 21, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    memcpy(&r2, emu64_mem(e) + 0x9000, 8);
+    CHECK(r2 == 0xFFFFull, "扩展形式 adds x2,sp,x1 = SP+x1");
+    CHECK(emu64_nzcv(e) == 0, "扩展形式 adds 无进位/溢出");
+    CHECK(emu64_sp(e) == 0x8000ull, "S=1 adds 不写 SP");
+    emu64_free(e);
+}
+
 /* ---------- 2. 标志位 ---------- */
 static void test_flags(void) {
     printf("== test_flags\n");
@@ -3890,6 +3979,7 @@ int main(void) {
     test_jit_fallback();
     test_simd_movi();
     test_add_sp_reg();
+    test_sub_sp_ext();
     test_pl011_pidcid();
     test_pl011_txirq();
     test_svc_el0_vector();

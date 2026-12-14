@@ -3273,7 +3273,14 @@ static int step(emu64 *e) {
          *  - 立即数形式：Rn=31 为 SP（下一段分支）。
          * S=1（ADDS/SUBS/CMP/CMN）时 Rd=31 一律 XZR。 */
         int ext = (insn >> 21) & 1;
-        uint64_t a = (s || !ext) ? rd_r(e, rn) : base_r(e, rn);
+        /* 基址操作数语义按形式区分（ARMv8 ADD/SUB）：
+         *  - 移位寄存器形式（bit21=0，含 neg/subs xzr,xRm）：Rn=31 读 XZR；
+         *  - 扩展寄存器形式（bit21=1）：Rn=31 读 SP——与 S 位无关。S=1 只影响
+         *    Rd=31 的解释（一律 XZR）和是否置标志，不影响基址取 SP。
+         * 曾写作 (s||!ext)：把扩展形式 SUBS/CMP/CMN 的 Rn=31 也当 XZR，
+         * 如 printf VLA 栈探测的 `cmp sp,x0` 得 0-x0，Z 永不为真 →
+         * 探测循环每轮降 0x10000、直到撞上 RLIMIT_STACK → SIGSEGV（波8）。 */
+        uint64_t a = (ext && rn == 31) ? base_r(e, rn) : rd_r(e, rn);
         if (!is64) a &= 0xFFFFFFFFull;   /* W 寄存器源零扩展：x 高位不得污染 32 位标志 */
         uint64_t b;
         if ((insn >> 21) & 1) {
