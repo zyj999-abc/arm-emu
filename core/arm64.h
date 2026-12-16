@@ -165,6 +165,41 @@ int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
  * 无 memory 节点返回 -1。boot_setup 用它做多段内存守卫 */
 int     armemu_dtb_ram_top(const uint8_t *dtb, size_t sz, uint64_t *top);
 
+/* ---- 波11 L4b：Android boot/vendor_boot/init_boot 解析与装载 ----
+ * 结构定义逐字段对齐 AOSP bootimg.h（packed），段偏移推导见 tools/android/bootimg.py。 */
+#define ARMEMU_BOOT_ARGS_SIZE        512
+#define ARMEMU_BOOT_EXTRA_ARGS_SIZE  1024
+typedef struct {
+    int      kind;          /* 0=boot, 1=vendor_boot, 2=init_boot */
+    int      version;       /* header version */
+    uint32_t page_size;     /* 段对齐粒度 */
+    uint32_t kernel_size, ramdisk_size, dtb_size, bootconfig_size;
+    size_t   kernel_off, ramdisk_off, dtb_off, bootconfig_off;
+    uint64_t kernel_addr, ramdisk_addr, dtb_addr, tags_addr;
+    uint32_t os_version;
+    char     cmdline[ARMEMU_BOOT_ARGS_SIZE + ARMEMU_BOOT_EXTRA_ARGS_SIZE + 1];
+} armemu_android_img;
+
+#define ARMEMU_ANDROID_KIND_BOOT        0
+#define ARMEMU_ANDROID_KIND_VENDOR_BOOT 1
+#define ARMEMU_ANDROID_KIND_INIT_BOOT   2
+
+/* 解析单个 Android 镜像头；kind_hint: -1=按 magic 自动，否则强制指定 kind。
+ * 成功返回 0，失败返回 -1。 */
+int     armemu_android_parse(const uint8_t *data, size_t size, int kind_hint,
+                             armemu_android_img *out);
+/* 按 Android 引导协议装载：boot 提供 GKI 内核（+ 可选 ramdisk），
+ * vendor_boot 提供 vendor ramdisk + DTB + bootconfig，init_boot 提供 generic
+ * ramdisk（Android 13+）。initramfs = vendor_ramdisk || generic_ramdisk ||
+ * bootconfig trailer（不得在 vendor/generic 之间插页对齐空隙）。
+ * dtb_fb 为 vendor_boot 无 DTB 时的兜底 DTB（可为 NULL）。失败返回 -1。 */
+int     armemu_boot_android_setup(emu64 *e,
+                                  const uint8_t *boot, size_t boot_sz,
+                                  const uint8_t *vendor_boot, size_t vb_sz,
+                                  const uint8_t *init_boot, size_t ib_sz,
+                                  const uint8_t *dtb_fb, size_t dtb_fb_sz,
+                                  uint64_t *entry);
+
 /* ---- L4A-02 异常/调试注入骨架 ----
  * EL0 执行未实现编码时，内核在指令边界自动注入 EL1 同步 Undefined Instruction
  * 异常（EC=0x00, IL=1, ISS=指令编码），使真实 Linux 的 do_undefinstr /

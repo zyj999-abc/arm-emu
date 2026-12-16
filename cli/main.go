@@ -61,7 +61,11 @@ func usage() {
   --regs   额外打印所有寄存器
   armemu boot <Image> [--dtb build/board.dtb] [--initrd build/initramfs.cpio] [--max 200000000] [--trace 10000]
     Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）
-    --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）`)
+    --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）
+  armemu androidboot <boot.img> [--vendor-boot vendor_boot.img] [--init-boot init_boot.img]
+      [--dtb build/board.dtb] [--max N] [--trace N]
+    Android 引导协议：解析 ANDROID!/VNDRBOOT/init_boot，按 generic boot 布局
+    组合 vendor_ramdisk||generic_ramdisk||bootconfig trailer 并装载内核+DTB。`)
 	os.Exit(2)
 }
 
@@ -72,6 +76,119 @@ func parseU64(s string) uint64 {
 		usage()
 	}
 	return v
+}
+
+// androidBootCmd — 波11 L4b：Android boot/vendor_boot/init_boot 装载与启动
+func androidBootCmd(args []string) {
+	path := args[0]
+	vendorPath, initPath, dtbPath := "", "", ""
+	maxInsns := uint64(200_000_000)
+	traceEvery := uint64(0)
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--vendor-boot":
+			i++
+			vendorPath = args[i]
+		case "--init-boot":
+			i++
+			initPath = args[i]
+		case "--dtb":
+			i++
+			dtbPath = args[i]
+		case "--max":
+			i++
+			maxInsns = parseU64(args[i])
+		case "--trace":
+			i++
+			traceEvery = parseU64(args[i])
+		default:
+			usage()
+		}
+	}
+	bootImg, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		os.Exit(1)
+	}
+	var vendorImg, initImg, dtb []byte
+	if vendorPath != "" {
+		vendorImg, err = os.ReadFile(vendorPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取 vendor_boot 失败:", err)
+			os.Exit(1)
+		}
+	}
+	if initPath != "" {
+		initImg, err = os.ReadFile(initPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取 init_boot 失败:", err)
+			os.Exit(1)
+		}
+	}
+	if dtbPath != "" {
+		dtb, err = os.ReadFile(dtbPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取 DTB 失败:", err)
+			os.Exit(1)
+		}
+	}
+
+	const (
+		physBase     = uint64(0x40000000)
+		dramSize     = uint64(1) << 30
+		bootMemSlack = uint64(64) << 20
+	)
+	memsize := physBase + dramSize + bootMemSlack
+	e := C.emu64_new(C.size_t(memsize))
+	if e == nil {
+		fmt.Fprintln(os.Stderr, "内存分配失败")
+		os.Exit(1)
+	}
+	m := C.armemu_machine_default(e)
+	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+
+	cboot := C.CBytes(bootImg)
+	defer C.free(cboot)
+	var cvendor, cinit, cdtb uintptr
+	if len(vendorImg) > 0 {
+		cvendor = uintptr(C.CBytes(vendorImg))
+		defer C.free(unsafe.Pointer(cvendor))
+	}
+	if len(initImg) > 0 {
+		cinit = uintptr(C.CBytes(initImg))
+		defer C.free(unsafe.Pointer(cinit))
+	}
+	if len(dtb) > 0 {
+		cdtb = uintptr(C.CBytes(dtb))
+		defer C.free(unsafe.Pointer(cdtb))
+	}
+
+	C.armemu_reset_capture()
+	C.armemu_setup_capture(e)
+	var entry C.uint64_t
+	if C.armemu_boot_android_setup(e,
+		(*C.uint8_t)(cboot), C.size_t(len(bootImg)),
+		(*C.uint8_t)(unsafe.Pointer(cvendor)), C.size_t(len(vendorImg)),
+		(*C.uint8_t)(unsafe.Pointer(cinit)), C.size_t(len(initImg)),
+		(*C.uint8_t)(unsafe.Pointer(cdtb)), C.size_t(len(dtb)), &entry) != 0 {
+		fmt.Fprintln(os.Stderr, "Android boot 镜像解析/装载失败")
+		os.Exit(1)
+	}
+	fmt.Printf("androidboot: boot=%d vendor=%d init=%d dtb=%d entry=0x%x el2\n",
+		len(bootImg), len(vendorImg), len(initImg), len(dtb), uint64(entry))
+	if traceEvery > 0 {
+		C.armemu_trace_every(e, C.uint(traceEvery))
+	}
+	rc := C.emu64_run(e, entry, C.uint64_t(maxInsns))
+	res := result{
+		RC:  int(rc),
+		PC:  uint64(C.emu64_pc(e)),
+		Out: C.GoString(C.armemu_get_capture()),
+		Err: int(C.emu64_last_error(e)),
+	}
+	out, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(out))
+	fmt.Print(res.Out)
 }
 
 // bootCmd — L3.2：装载真实 arm64 Linux Image + DTB 并启动
@@ -185,6 +302,10 @@ func main() {
 	args := os.Args[1:]
 	if len(args) >= 2 && args[0] == "boot" {
 		bootCmd(args[1:])
+		return
+	}
+	if len(args) >= 2 && args[0] == "androidboot" {
+		androidBootCmd(args[1:])
 		return
 	}
 	if len(args) < 2 || args[0] != "run" {

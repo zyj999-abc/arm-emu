@@ -292,3 +292,22 @@ VIRT_PLATFORM_BUS 0x0c000000         VIRT_PCIE_MMIO 0x10000000  RAM 起于 0x400
 
 > 未直读的一手文件（需离线补证）：`kernel/common` 的 `build/kernel/configs/gki_defconfig`、
 > `system/tools/mkbootimg/include/bootimg/bootimg.h`、`external/avb/README.md`。
+
+---
+
+## 9. 波11 L4b 实测更新（2026-12-17）
+
+状态与证据见 `docs/android/L4B-STATUS.md`。要点：
+
+1. **实际取到并验证的 ACK 内核**：emulator API34 镜像内 `kernel-ranchu` = gzip → ARM64 Image，版本
+   `6.1.23-android14-4-00257-g7e35917775b8-ab9964412`；嵌入 `.config` 证实 binder/binderfs/ashmem 齐备。
+   该内核 `CONFIG_CMDLINE="console=ttynull ... bootconfig ..."` 且 **`CMDLINE_FROM_BOOTLOADER=n`**——
+   `/chosen/bootargs` 被忽略，引导方必须把 console/earlycon 写进内核内置 cmdline 或另建 GKI。
+2. **mainline 不可用结论仍成立**（C binder 已删、ashmem 移出 staging），实测内核确为 ACK。
+3. arm-emu 实测发现并修复两个缺陷：**32 位 ADD/SUB 进位标志**（原实现 `res<a` 在 mask 前判进位恒 0，
+   ACK `skip_atoi` 的 `cmn w11,#0xb` 因此误判，格式化 "Booting Linux…" 撞 BUG）；
+   **ACK/GKI VA_BITS=39 高位 VA 回落映射**（`0xFFFFFFC0_0800_0000` 基址）。
+4. **当前阻塞**：ACK 内核进入 `start_kernel` 后停在 `setup_machine_fdt()`——`fixmap_remap_fdt`
+   对 boot DTB 校验返回 NULL（内核 log：invalid device tree blob @PA 0x42eb0000 / VA 0x0），
+   串口因此从未注册。Debian(VA_BITS=48) 同路径正常；缺口定位在 `create_mapping_noalloc`/页表遍历，
+   需带符号 vmlinux 与页表写入探针继续（详见 L4B-STATUS §3）。

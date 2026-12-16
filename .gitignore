@@ -5,3 +5,5 @@ __pycache__/
 *.so
 *.dtb
 tools/kernel-db/
+
+tools/assets/

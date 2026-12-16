@@ -16,6 +16,10 @@
 
 #define ARM64_IMAGE_MAGIC   0x644D5241u   /* "ARM\x64" 小端 u32 */
 #define ARMEMU_DTB_ALIGN    4096
+
+/* 前向声明：Android 组合 initramfs 装载复用 /chosen 原地回填（定义在后） */
+static int fdt_patch_chosen_u64(uint8_t *dtb, size_t dtb_size,
+                                const char *name, uint64_t val);
 /* DRAM 基址来自 arm64.h 的引导装载契约（ARMEMU_PHYS_BASE）：内核装载在
  * PHYS_BASE + text_offset；内核自建页表/线性映射的 __pa 计算依赖该基址
  * （曾因装载在 PA 0 致 TTBR1/init_pg_dir 指针整体偏低 0x40000000、
@@ -216,8 +220,8 @@ int armemu_boot_parse_image(const uint8_t *img, size_t size, armemu_image_info *
 }
 
 /* 成功返回 0 并把内核入口写入 *entry；失败返回 -1 */
-int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
-                      const uint8_t *dtb, size_t dtb_size, uint64_t *entry) {
+static int boot_place_kernel(emu64 *e, const uint8_t *img, size_t size,
+                             const uint8_t *dtb, size_t dtb_size, uint64_t *entry) {
     if (!e || !img || !dtb || !entry) return -1;
     armemu_image_info info;
     if (armemu_boot_parse_image(img, size, &info) != 0) return -1;
@@ -283,6 +287,11 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     e->nzcv = 0;
     *entry = info.entry;
     return 0;
+}
+
+int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
+                      const uint8_t *dtb, size_t dtb_size, uint64_t *entry) {
+    return boot_place_kernel(e, img, size, dtb, dtb_size, entry);
 }
 
 /* ---- 指令级 trace（诊断用）：每 every 步经输出回调打印 PC ---- */
@@ -363,13 +372,10 @@ static int fdt_patch_chosen_u64(uint8_t *dtb, size_t dtb_size,
     return -1;
 }
 
-int armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
-                             const uint8_t *dtb, size_t dtb_size,
-                             const uint8_t *initrd, size_t initrd_size,
-                             uint64_t *entry) {
-    if (armemu_boot_setup(e, img, size, dtb, dtb_size, entry) != 0) return -1;
+/* initrd 放 DTB 之后 2MB 对齐处并回填 /chosen；返回 0 成功。 */
+static int boot_place_initrd(emu64 *e, const uint8_t *initrd, size_t initrd_size,
+                             size_t dtb_size) {
     if (!initrd || !initrd_size) return 0;
-    /* initrd 放 DTB 之后 2MB 对齐处，须落在 guest RAM（0x40000000..memsz）内 */
     uint64_t dtb_addr = e->x[0];
     uint64_t initrd_addr = (dtb_addr + dtb_size + 0x1FFFFFull) & ~0x1FFFFFull;
     if (initrd_addr + initrd_size > e->memsz) return -1;
@@ -381,3 +387,238 @@ int armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
     return 0;
 }
 
+int armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
+                             const uint8_t *dtb, size_t dtb_size,
+                             const uint8_t *initrd, size_t initrd_size,
+                             uint64_t *entry) {
+    if (armemu_boot_setup(e, img, size, dtb, dtb_size, entry) != 0) return -1;
+    return boot_place_initrd(e, initrd, initrd_size, dtb_size);
+}
+
+
+/* ============================================================================
+ * 波11 L4b：Android boot/vendor_boot/init_boot 解析与装载
+ *
+ * 结构定义（packed）逐字段对齐 AOSP bootimg.h；同一套偏移推导见
+ * tools/android/bootimg.py（Python 侧 selftest 双向覆盖）。
+ *   boot v3/v4:      [header 4096][kernel][ramdisk][signature(v4)]
+ *   init_boot v4:    [header 4096][ramdisk]      （复用 boot v4 头布局）
+ *   vendor_boot v3:  [header page][vendor_ramdisk][dtb]
+ *   vendor_boot v4:  [header page][vendor_ramdisk][dtb][vnd table][bootconfig]
+ * bootconfig footer（Linux include/linux/bootconfig.h）：
+ *   [text][padding][size le32][checksum le32]["#BOOTCONFIG\n"]
+ *   checksum = text 逐字节求和（padding 前计算），size 含 padding。
+ * ==========================================================================*/
+#define ANDRV_BOOT_MAGIC        "ANDROID!"
+#define ANDRV_VENDOR_MAGIC      "VNDRBOOT"
+#define ANDRV_BOOTCONFIG_MAGIC  "#BOOTCONFIG\n"
+#define ANDRV_BOOTCONFIG_MAGIC_LEN 12u
+#define ANDRV_VNDR_HDR_V3_SIZE  2112u
+#define ANDRV_VNDR_HDR_V4_SIZE  2128u
+
+static uint32_t le32at(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t le64at(const uint8_t *p) {
+    return ((uint64_t)le32at(p) << 32) | le32at(p + 4);
+}
+static uint32_t al4k(uint64_t n, uint32_t a) {
+    return (uint32_t)((n + a - 1) / a * a);
+}
+static void cp_str(char *dst, size_t cap, const uint8_t *src, size_t n) {
+    size_t i;
+    for (i = 0; i < n && i + 1 < cap; i++) {
+        dst[i] = (char)src[i];
+        if (!src[i]) return;
+    }
+    dst[i < cap ? i : cap - 1] = 0;
+}
+
+/* kind_hint: -1 自动，0/1/2 强制 */
+int armemu_android_parse(const uint8_t *data, size_t size, int kind_hint,
+                         armemu_android_img *out) {
+    if (!data || !out || size < 8) return -1;
+    int is_vendor = (memcmp(data, ANDRV_VENDOR_MAGIC, 8) == 0);
+    int is_boot = (memcmp(data, ANDRV_BOOT_MAGIC, 8) == 0);
+    if (!is_vendor && !is_boot) return -1;
+    int kind = is_vendor ? ARMEMU_ANDROID_KIND_VENDOR_BOOT
+                         : ARMEMU_ANDROID_KIND_BOOT;
+    if (kind_hint >= 0) {
+        if (kind_hint == ARMEMU_ANDROID_KIND_VENDOR_BOOT && !is_vendor) return -1;
+        if (kind_hint != ARMEMU_ANDROID_KIND_VENDOR_BOOT && is_vendor) return -1;
+        kind = kind_hint;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = kind;
+
+    if (kind == ARMEMU_ANDROID_KIND_VENDOR_BOOT) {
+        if (size < ANDRV_VNDR_HDR_V3_SIZE) return -1;
+        uint32_t ver = le32at(data + 0x08);
+        if (ver != 3 && ver != 4) return -1;
+        out->version = (int)ver;
+        out->page_size = le32at(data + 0x0C) ? le32at(data + 0x0C) : 4096;
+        out->kernel_addr = le32at(data + 0x10);
+        out->ramdisk_addr = le32at(data + 0x14);
+        out->ramdisk_size = le32at(data + 0x18);
+        out->tags_addr = le32at(data + 0x81C);
+        out->dtb_size = le32at(data + 0x834);
+        out->dtb_addr = le64at(data + 0x838);
+        cp_str(out->cmdline, sizeof out->cmdline, data + 0x1C, 2048);
+        uint32_t hdr_sz = (ver == 3) ? ANDRV_VNDR_HDR_V3_SIZE : ANDRV_VNDR_HDR_V4_SIZE;
+        uint32_t hdr_space = al4k(hdr_sz, out->page_size);
+        out->ramdisk_off = hdr_space;
+        uint64_t off = (uint64_t)al4k((uint64_t)hdr_space + out->ramdisk_size,
+                                      out->page_size);
+        out->dtb_off = off;
+        off = (uint64_t)al4k(off + out->dtb_size, out->page_size);
+        if (ver == 4) {
+            uint32_t table_size = le32at(data + 0x840);
+            out->bootconfig_size = le32at(data + 0x84C);
+            /* bootconfig 段紧随 vendor ramdisk table */
+            off = (uint64_t)al4k(off + table_size, out->page_size);
+            out->bootconfig_off = off;
+        }
+        /* 段边界守卫 */
+        if (out->ramdisk_off + out->ramdisk_size > size) return -1;
+        if (out->dtb_off + out->dtb_size > size) return -1;
+        if (out->bootconfig_off + out->bootconfig_size > size) return -1;
+        return 0;
+    }
+
+    /* boot / init_boot（magic ANDROID!） */
+    uint32_t ver = le32at(data + 0x28);
+    if ((ver == 3 || ver == 4) && size >= 0x630) {
+        out->version = (int)ver;
+        out->page_size = 4096;
+        out->kernel_size = le32at(data + 0x08);
+        out->ramdisk_size = le32at(data + 0x0C);
+        out->os_version = le32at(data + 0x10);
+        cp_str(out->cmdline, sizeof out->cmdline, data + 0x2C, 1536);
+        out->kernel_off = 4096;
+        uint64_t off = (uint64_t)al4k(4096 + out->kernel_size, 4096);
+        out->ramdisk_off = off;
+        off = (uint64_t)al4k(off + out->ramdisk_size, 4096);
+        if (kind == ARMEMU_ANDROID_KIND_INIT_BOOT && out->kernel_size) return -1;
+        if (out->kernel_off + out->kernel_size > size) return -1;
+        if (out->ramdisk_off + out->ramdisk_size > size) return -1;
+        return 0;
+    }
+
+    /* v0/v1/v2：仅解析常用字段与 kernel/ramdisk 偏移 */
+    if (size < 0x65C) return -1;
+    out->version = (int)ver;
+    out->page_size = le32at(data + 0x24) ? le32at(data + 0x24) : 4096;
+    out->kernel_size = le32at(data + 0x08);
+    out->kernel_addr = le32at(data + 0x0C);
+    out->ramdisk_size = le32at(data + 0x10);
+    out->ramdisk_addr = le32at(data + 0x14);
+    out->os_version = le32at(data + 0x28);
+    cp_str(out->cmdline, sizeof out->cmdline, data + 0x3C, 512);
+    out->kernel_off = al4k(out->page_size, out->page_size);
+    uint64_t off = (uint64_t)al4k(out->kernel_off + out->kernel_size, out->page_size);
+    out->ramdisk_off = off;
+    if (out->kernel_off + out->kernel_size > size) return -1;
+    if (out->ramdisk_off + out->ramdisk_size > size) return -1;
+    return 0;
+}
+
+/* bootconfig footer 追加：dst 须预置 text（可不含结尾 NUL）；返回追加后总长。 */
+static size_t boot_append_bootconfig(uint8_t *dst, size_t cur_len,
+                                     const uint8_t *text, size_t text_len) {
+    size_t i, n = text_len;
+    memcpy(dst + cur_len, text, text_len);
+    if (n == 0 || text[text_len - 1] != 0) {
+        dst[cur_len + n] = 0;   /* 调用方保证 dst 有 +1 余量 */
+        n++;
+    }
+    uint32_t sum = 0;
+    for (i = 0; i < n; i++) sum += dst[cur_len + i];
+    size_t total = cur_len + n + ANDRV_BOOTCONFIG_MAGIC_LEN + 8;
+    size_t pad = (4 - (total & 3)) & 3;
+    memset(dst + cur_len + n, 0, pad);
+    size_t size_field = n + pad;
+    uint8_t *f = dst + cur_len + size_field;
+    f[0] = (uint8_t)(size_field); f[1] = (uint8_t)(size_field >> 8);
+    f[2] = (uint8_t)(size_field >> 16); f[3] = (uint8_t)(size_field >> 24);
+    f[4] = (uint8_t)sum; f[5] = (uint8_t)(sum >> 8);
+    f[6] = (uint8_t)(sum >> 16); f[7] = (uint8_t)(sum >> 24);
+    memcpy(f + 8, ANDRV_BOOTCONFIG_MAGIC, ANDRV_BOOTCONFIG_MAGIC_LEN);
+    return cur_len + size_field + ANDRV_BOOTCONFIG_MAGIC_LEN + 8;
+}
+
+int armemu_boot_android_setup(emu64 *e,
+                              const uint8_t *boot, size_t boot_sz,
+                              const uint8_t *vendor_boot, size_t vb_sz,
+                              const uint8_t *init_boot, size_t ib_sz,
+                              const uint8_t *dtb_fb, size_t dtb_fb_sz,
+                              uint64_t *entry) {
+    if (!e || !boot || !boot_sz || !entry) return -1;
+    armemu_android_img bi, vi, ini;
+    memset(&vi, 0, sizeof vi);
+    memset(&ini, 0, sizeof ini);
+    if (armemu_android_parse(boot, boot_sz, ARMEMU_ANDROID_KIND_BOOT, &bi) != 0)
+        return -1;
+    if (vendor_boot && vb_sz &&
+        armemu_android_parse(vendor_boot, vb_sz,
+                             ARMEMU_ANDROID_KIND_VENDOR_BOOT, &vi) != 0)
+        return -1;
+    if (init_boot && ib_sz &&
+        armemu_android_parse(init_boot, ib_sz,
+                             ARMEMU_ANDROID_KIND_INIT_BOOT, &ini) != 0)
+        return -1;
+    if (bi.kernel_size == 0) return -1;
+
+    /* DTB：优先 vendor_boot，其次 boot v2 自带，最后兜底参数 */
+    const uint8_t *dtb = NULL;
+    size_t dtb_sz = 0;
+    if (vi.dtb_size) {
+        dtb = vendor_boot + vi.dtb_off;
+        dtb_sz = vi.dtb_size;
+    } else if (bi.dtb_size) {
+        dtb = boot + bi.dtb_off;
+        dtb_sz = bi.dtb_size;
+    } else if (dtb_fb && dtb_fb_sz) {
+        dtb = dtb_fb;
+        dtb_sz = dtb_fb_sz;
+    } else {
+        return -1;
+    }
+
+    /* 组合 initramfs：vendor_ramdisk || generic_ramdisk || bootconfig trailer */
+    const uint8_t *generic = NULL;
+    size_t generic_sz = 0;
+    if (bi.ramdisk_size) {
+        generic = boot + bi.ramdisk_off;
+        generic_sz = bi.ramdisk_size;
+    } else if (ini.ramdisk_size) {
+        generic = init_boot + ini.ramdisk_off;
+        generic_sz = ini.ramdisk_size;
+    }
+    size_t body = (size_t)vi.ramdisk_size + generic_sz;
+    /* +1 余量用于补 bootconfig 结尾 NUL */
+    size_t cap = body + vi.bootconfig_size + 8 + 16;
+    uint8_t *ramdisk = (uint8_t *)malloc(cap ? cap : 1);
+    if (!ramdisk) return -1;
+    size_t cur = 0;
+    if (vi.ramdisk_size) {
+        memcpy(ramdisk, vendor_boot + vi.ramdisk_off, vi.ramdisk_size);
+        cur = vi.ramdisk_size;
+    }
+    if (generic_sz) {
+        memcpy(ramdisk + cur, generic, generic_sz);
+        cur += generic_sz;
+    }
+    if (vi.bootconfig_size) {
+        cur = boot_append_bootconfig(ramdisk, cur,
+                                     vendor_boot + vi.bootconfig_off,
+                                     vi.bootconfig_size);
+    }
+
+    int rc = boot_place_kernel(e, boot + bi.kernel_off, bi.kernel_size,
+                               dtb, dtb_sz, entry);
+    if (rc == 0)
+        rc = boot_place_initrd(e, ramdisk, cur, dtb_sz);
+    free(ramdisk);
+    return rc;
+}

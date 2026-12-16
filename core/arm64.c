@@ -1437,10 +1437,16 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
         if (mmu_walk(e, addr, &pa) == 0) return pa;
         /* 遍历失败：回落旧恒等规则（便于渐进排错），仍失败则按访存越界上报 */
     }
-    /* 内核链接 VA 基址 0xFFFF8000_0800_0000 对应 DRAM 基址 0x4000_0000（见 boot.c） */
+    /* 内核链接 VA 基址 0xFFFF8000_0800_0000 对应 DRAM 基址 0x4000_0000（见 boot.c）。
+     * 波11 L4b：ACK/GKI android14-6.1 内核的 TTBR1 线性映射基址是
+     * 0xFFFFFFC0_0800_0000（ARM64 默认 48-bit VA 高位段，实测 literal
+     * 0xffffffc009afae64 = stext），同样需要回落到 PA。 */
     if (addr >= 0xFFFF800008000000ull && addr < 0xFFFF800008000000ull + e->memsz)
         return addr - 0xFFFF800008000000ull + 0x40000000ull;
-    if (addr >= 0xFFFF800000000000ull) addr &= 0x7FFFFFFFull;
+    if (addr >= 0xFFFFFFC008000000ull && addr < 0xFFFFFFC008000000ull + e->memsz)
+        return addr - 0xFFFFFFC008000000ull + 0x40000000ull;
+    if (addr >= 0xFFFF800000000000ull || addr >= 0xFFFFFFC000000000ull)
+        addr &= 0x7FFFFFFFull;
     return addr;
 }
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
@@ -3323,13 +3329,20 @@ static int step(emu64 *e) {
             b = do_shift(rd_r(e, rm), (insn >> 22) & 3, fld(insn, 15, 10), is64);
         }
         uint64_t res; int carry = 0, ovf = 0;
-        if (op == 0) { /* ADD */
-            res = a + b;
-            carry = (res < a) ? 1 : 0;
+        if (op == 0) { /* ADD：进位须按操作数宽度判定（32 位溢出到 bit32，
+                     *   旧实现用未截断的 u64 res<a 判进位恒为 0——ACK 内核
+                     *   skip_atoi 的 cmn w11,#0xb 依赖该 C 位，曾致 early BUG） */
+            unsigned __int128 fsum = (unsigned __int128)a + b;
+            res = (uint64_t)fsum & mask;
+            carry = (int)((fsum >> (is64 ? 64 : 32)) & 1);
             ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
-        } else {       /* SUB */
-            res = a - b;
-            carry = (a >= b) ? 1 : 0;
+        } else {       /* SUB：C = NOT borrow（a>=b 则 1），结果按宽度回绕 */
+            if (a >= b) { res = a - b; carry = 1; }
+            else {
+                unsigned __int128 base = (unsigned __int128)1 << (is64 ? 64 : 32);
+                res = (uint64_t)(base + a - b) & mask;
+                carry = 0;
+            }
             ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
         }
         res &= mask;
@@ -3355,12 +3368,17 @@ static int step(emu64 *e) {
             uint64_t b = (uint64_t)fld(insn, 21, 10) << (sh ? 12 : 0);
             if (!is64) b &= 0xFFFFFFFFull;
             if (op == 0) {
-                res = a + b;
-                carry = (res < a) ? 1 : 0;
+                unsigned __int128 fsum = (unsigned __int128)a + b;
+                res = (uint64_t)fsum & mask;
+                carry = (int)((fsum >> (is64 ? 64 : 32)) & 1);
                 ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
             } else {
-                res = a - b;
-                carry = (a >= b) ? 1 : 0;
+                if (a >= b) { res = a - b; carry = 1; }
+                else {
+                    unsigned __int128 base = (unsigned __int128)1 << (is64 ? 64 : 32);
+                    res = (uint64_t)(base + a - b) & mask;
+                    carry = 0;
+                }
                 ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
             }
         }
@@ -4967,7 +4985,8 @@ int emu64_set_bug_table(emu64 *e, const uint32_t *off, const uint16_t *flags, in
 static int bug_lookup(emu64 *e, uint64_t pc, uint16_t *flags) {
     for (int i = 0; i < e->nbug; i++) {
         uint64_t off = e->bug_off[i];
-        if (pc == off || pc == 0xFFFF800008000000ull + off || pc == 0x40000000ull + off) {
+        if (pc == off || pc == 0xFFFF800008000000ull + off ||
+            pc == 0x40000000ull + off || pc == 0xFFFFFFC008000000ull + off) {
             if (flags) *flags = e->bug_flags[i];
             return 1;
         }

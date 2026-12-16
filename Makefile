@@ -18,7 +18,7 @@ TESTBIN := build/test_core
 LIB     := build/libarmemu.so
 CLI     := build/armemu
 
-.PHONY: all test test_virtio diff enc check cli boottest dtb audit clean
+.PHONY: all test test_virtio diff enc check android_check cli boottest dtb audit clean
 all: $(TESTBIN) $(LIB)
 
 $(TESTBIN): $(CORE) tests/test_core.c $(HDRS)
@@ -45,9 +45,18 @@ diff: $(LIB)
 enc:
 	python3 tools/enc_conformance.py
 
-check: test test_virtio diff enc dtb
+check: test test_virtio diff enc dtb android_check
 	BOOT_MEM_MB=$(BOOT_MEM_MB) python3 tools/fdt_check.py
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c $(LDFLAGS) && ./build/test_memguard
+
+# ---- 波11 L4b：Android boot/vendor_boot/init_boot 协议层验收 ----
+# 全部合成镜像，不依赖外部资产；make check 回归时无需联网。
+build/test_bootimg: $(CORE) tests/test_bootimg.c $(HDRS)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -Icore -o $@ core/arm64.c core/machine.c core/boot.c core/virtio.c core/virtio_net.c tests/test_bootimg.c $(LDFLAGS)
+
+android_check: build/test_bootimg $(DTB)
+	python3 tools/android/bootimg.py selftest
+	./build/test_bootimg $(DTB)
 
 # 波10：virtio-mmio transport + 宿主 NIC/NAT 后端单测
 build/test_virtio: $(CORE) tests/test_virtio.c $(HDRS)
