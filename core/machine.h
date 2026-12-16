@@ -23,6 +23,7 @@
 #define ARM_EMU_MACHINE_H
 
 #include "arm64.h"
+#include "virtio.h"
 
 typedef struct {
     uint64_t uart_base;
@@ -33,6 +34,10 @@ typedef struct {
     uint64_t fb_reg_base;     /* 默认 0x0A005000，窗口 0x40 */
     uint64_t fb_scan_base;    /* 默认 0x6F000000 */
     uint32_t fb_width, fb_height;  /* 默认 1280x720 XRGB8888 */
+    /* 波10 virtio-net：槽0 transport @默认 0x0A00_0000（0x200），IRQ SPI16=48。
+     * base==0 时取默认；virtio_net_off 非 0 显式禁用（仅测试隔离用）。 */
+    uint64_t virtio_net_base;
+    int      virtio_net_off;
 } armemu_machine_cfg;
 
 typedef struct armemu_machine armemu_machine;
@@ -66,5 +71,8 @@ int  armemu_machine_map_ok(const armemu_machine *m);
 /* 调试：读取内部状态，name 支持 t0.value/t0.control/t0.ris/t0.load、
  * gic.pending.N/gic.enable.N/gic.active.N/gic.ctlr/gic.pmr；成功返回 0 */
 int  armemu_machine_dbg(armemu_machine *m, const char *name, uint64_t *out);
+
+/* 波10：绑定/解绑 net 后端与 transport（后端创建后调用；测试也可用） */
+void armemu_machine_net_attach(armemu_machine *m, virtio_net_backend *be);
 
 #endif

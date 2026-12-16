@@ -12,19 +12,19 @@ BOOT_PHYS_BASE ?= 0x40000000
 BOOT_MEM_MB    ?= 1024
 ARMEMU_CPPFLAGS = -DARMEMU_PHYS_BASE=$(BOOT_PHYS_BASE) -DARMEMU_DRAM_MB=$(BOOT_MEM_MB)
 
-CORE    := core/arm64.c core/machine.c core/boot.c
-HDRS    := core/arm64.h core/arm64_internal.h core/machine.h
+CORE    := core/arm64.c core/machine.c core/boot.c core/virtio.c core/virtio_net.c
+HDRS    := core/arm64.h core/arm64_internal.h core/machine.h core/virtio.h
 TESTBIN := build/test_core
 LIB     := build/libarmemu.so
 CLI     := build/armemu
 
-.PHONY: all test diff enc check cli boottest dtb audit clean
+.PHONY: all test test_virtio diff enc check cli boottest dtb audit clean
 all: $(TESTBIN) $(LIB)
 
-$(TESTBIN): $(CORE) tests/test_core.c core/arm64.h
+$(TESTBIN): $(CORE) tests/test_core.c $(HDRS)
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -o $@ $(CORE) tests/test_core.c $(LDFLAGS)
 
-$(LIB): $(CORE) core/arm64.h
+$(LIB): $(CORE) $(HDRS)
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -fPIC -shared -o $@ $(CORE) $(LDFLAGS)
 
 # 注意：cgo 需要 CGO_ENABLED=1 且本机无 gcc，用 clang 作为 C 编译器
@@ -36,15 +36,22 @@ cli: $(CLI)
 test: $(TESTBIN)
 	./$(TESTBIN)
 
+test_virtio: build/test_virtio
+	./build/test_virtio
+
 diff: $(LIB)
 	BOOT_MEM_MB=$(BOOT_MEM_MB) python3 tools/difftest.py
 
 enc:
 	python3 tools/enc_conformance.py
 
-check: test diff enc dtb
+check: test test_virtio diff enc dtb
 	BOOT_MEM_MB=$(BOOT_MEM_MB) python3 tools/fdt_check.py
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c $(LDFLAGS) && ./build/test_memguard
+
+# 波10：virtio-mmio transport + 宿主 NIC/NAT 后端单测
+build/test_virtio: $(CORE) tests/test_virtio.c $(HDRS)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -Icore -o $@ $(CORE) tests/test_virtio.c $(LDFLAGS)
 
 # ---- L3.1 引导协议层验收 ----
 DTB      := build/board.dtb
@@ -59,8 +66,8 @@ $(TESTIMG): tests/boot_test.S tools/linkbin.py
 	clang --target=aarch64-linux-gnu -c tests/boot_test.S -o build/boot_test.o
 	python3 tools/linkbin.py build/boot_test.o $(TESTIMG) --phys-base $(BOOT_PHYS_BASE)
 
-build/test_boot: core/arm64.c core/machine.c core/boot.c tests/test_boot.c core/arm64.h
-	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -Icore -o $@ core/arm64.c core/machine.c core/boot.c tests/test_boot.c $(LDFLAGS)
+build/test_boot: $(CORE) tests/test_boot.c $(HDRS)
+	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -Icore -o $@ core/arm64.c core/machine.c core/boot.c core/virtio.c core/virtio_net.c tests/test_boot.c $(LDFLAGS)
 
 # 验收：测试内核引导（头解析+DTB+EL2→EL1降落+UART） + 真实 Image 头解析。
 # build/Image 为外部资产（.gitignore）：缺失时明确记录并跳过第二阶段，不静默失败。

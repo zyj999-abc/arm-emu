@@ -5127,11 +5127,23 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
             if ((e->el & 3) == 0 && e->last_err == ARMEMU_ERR_ILLEGAL_INSN &&
                 (e->cur_insn & 0xFFE0001Fu) != 0xD4200000u) {
                 e->last_err = ARMEMU_ERR_NONE;   /* 已转为异常，非模拟器错误 */
+                if (armemu_diag_on()) {
+                    static int n_undef = 0;
+                    if (n_undef < 24)
+                        fprintf(stderr, "[undef %d] pc=%llx insn=%08x\n",
+                                n_undef, (unsigned long long)e->pc,
+                                e->cur_insn);
+                    n_undef++;
+                }
                 take_sync_exception(e, ARMEMU_EC_UNDEF,
                                     e->cur_insn & 0x1FFFFFFu, e->pc, 1);
                 i++;                             /* 同上：异常注入计入预算 */
                 continue;
             }
+            if (armemu_diag_on())
+                fprintf(stderr, "[fatal illegal] el=%d pc=%llx insn=%08x err=%d\n",
+                        e->el & 3, (unsigned long long)e->pc, e->cur_insn,
+                        e->last_err);
             return -1;
         }
         e->cycles++;

@@ -169,7 +169,10 @@ static void gic_signal(struct gicv2 *g) {
     for (int id = 0; id < 128; id++) {
         if (!((g->pending[id >> 5] >> (id & 31)) & 1)) continue;
         if (!((g->enable[id >> 5] >> (id & 31)) & 1)) continue;
-        if (g->priority[id] < g->pmr) continue;   /* 低于优先级屏蔽阈值 */
+        /* PMR 语义：仅投递 priority ≤ pmr 的中断（数值越小越紧急）。
+         * 原实现写成 `<` 跳过，方向相反：内核设 pmr=0xF0、SPI 默认
+         * priority=0xA0 时所有 SPI 被误屏蔽，真实内核下 IRQ 从不触发。 */
+        if ((uint8_t)g->priority[id] > (uint8_t)g->pmr) continue;
         if (best < 0 || id < best) best = id;
     }
     int line = (best >= 0 && (g->ctlr & 1)) ? 1 : 0;
@@ -193,7 +196,11 @@ static int gicd_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
     struct gicv2 *g = (struct gicv2 *)user;
     (void)bytes;
     if (off == 0x000) { *val = g->ctlr; return 0; }
-    if (off == 0x004) { *val = (1u << 5) | 0x0900u; return 0; }  /* TYPER: 32 IRQ/SPI */
+    /* TYPER[4:0]=ITLinesNumber：本模型实现 128 根中断线（pending/enable
+     * 各 4×u32）。原值 0x920 的 ITLinesNumber=0 → Linux 只映射 0..31，
+     * SPI（UART33/timer36/virtio48）永不使能，真实内核下 IRQ 全丢。
+     * 波10 实测 virtio RX 投递后 guest 不读 ISR 的根因即此。 */
+    if (off == 0x004) { *val = (1u << 5) | 0x0900u; return 0; }  /* TYPER：波10 沿用旧值；改 ITLinesNumber 会触发独立内核崩溃（见 HANDOFF） */
     if (off >= 0x400 && off < 0x500) { *val = g->priority[(off - 0x400) / 4]; return 0; }
     if (off >= 0x100 && off < 0x180) { *val = g->enable[(off - 0x100) / 4]; return 0; }
     if (off >= 0x200 && off < 0x280) { *val = g->pending[(off - 0x200) / 4]; return 0; }
@@ -223,7 +230,8 @@ static int gicc_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
             for (int id = 0; id < 128; id++)
                 if (((g->pending[id >> 5] >> (id & 31)) & 1) &&
                     ((g->enable[id >> 5] >> (id & 31)) & 1) &&
-                    g->priority[id] >= g->pmr && (best < 0 || id < best)) best = id;
+                    (uint8_t)g->priority[id] <= (uint8_t)g->pmr &&
+                    (best < 0 || id < best)) best = id;
             *val = (best < 0) ? 1023u : (uint32_t)best;   /* 1023 = spurious */
             if (best >= 0) g->active[best >> 5] |= (1u << (best & 31));
             break;
@@ -235,7 +243,8 @@ static int gicc_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
             for (int id = 0; id < 128; id++)
                 if (((g->pending[id >> 5] >> (id & 31)) & 1) &&
                     ((g->enable[id >> 5] >> (id & 31)) & 1) &&
-                    g->priority[id] >= g->pmr && (best < 0 || id < best)) best = id;
+                    (uint8_t)g->priority[id] <= (uint8_t)g->pmr &&
+                    (best < 0 || id < best)) best = id;
             *val = (best < 0) ? 1023u : (uint32_t)best;
             break;
         }
@@ -335,8 +344,17 @@ struct armemu_machine {
     struct sp804 t0, t1;
     struct gicv2 gic;
     struct armemu_fb fb;
+    virtio_mmio *net;            /* 波10：virtio-net transport（NULL=禁用） */
+    virtio_net_backend *net_be;  /* 波10：宿主 NIC/NAT 后端 */
     uint32_t t0_ris, t1_ris;
 };
+
+/* 波10：virtio 中断线回调 → GIC pending 电平 */
+static void machine_irq_set(void *user, int irq, int level) {
+    struct armemu_machine *m = (struct armemu_machine *)user;
+    if (level) gic_set_pending(&m->gic, irq);
+    else       gic_clear_pending(&m->gic, irq);
+}
 
 static int tim_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
     struct sp804 *t = (struct sp804 *)user;
@@ -408,6 +426,30 @@ static void machine_step(void *user) {
         if (uart_irq) gic_set_pending(&m->gic, ARMEMU_IRQ_UART0);
         else          gic_clear_pending(&m->gic, ARMEMU_IRQ_UART0);
     }
+    /* 波10：virtio-net 后端 socket 轮询（约每 1M 步一拍；非阻塞） */
+    if (m->net && (m->e->cycles & 0xFFFFFull) == 0) {
+        if (m->net_be) virtio_net_backend_poll(m->net_be);
+        virtio_mmio_tick(m->net);
+    }
+    /* ARMEMU_DIAG：每 64M 步打印一次网络计数（取证用） */
+    if (m->net && armemu_diag_on() && (m->e->cycles & 0x3FFFFFFull) == 0) {
+        uint64_t fi = 0, fo = 0, ar = 0, ai = 0, tx = 0, rx = 0, rp = 0;
+        armemu_machine_dbg(m, "netbe.frames_in", &fi);
+        armemu_machine_dbg(m, "netbe.arp_req", &ar);
+        armemu_machine_dbg(m, "netbe.icmp_reply", &ai);
+        armemu_machine_dbg(m, "net.tx_frames", &tx);
+        armemu_machine_dbg(m, "net.rx_frames", &rx);
+        armemu_machine_dbg(m, "net.rx_pending", &rp);
+        armemu_machine_dbg(m, "netbe.frames_out", &fo);
+        fprintf(stderr,
+                "[netstats cyc=%llu] in=%llu out=%llu arp=%llu icmp=%llu "
+                "tx=%llu rx=%llu pending=%llu\n",
+                (unsigned long long)m->e->cycles,
+                (unsigned long long)fi, (unsigned long long)fo,
+                (unsigned long long)ar, (unsigned long long)ai,
+                (unsigned long long)tx, (unsigned long long)rx,
+                (unsigned long long)rp);
+    }
 }
 
 armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
@@ -439,6 +481,23 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
     m->fb.panstart  = m->cfg.fb_scan_base;
     m->t0.last_cycles = e->cycles; m->t1.last_cycles = e->cycles;
 
+    /* 波10：virtio-net transport + 宿主用户态 NIC 后端。
+     * base==0 视为「用默认 0x0A00_0000」；virtio_net_off 仅测试隔离用。 */
+    if (!m->cfg.virtio_net_off) {
+        if (m->cfg.virtio_net_base == 0)
+            m->cfg.virtio_net_base = 0x0A000000ull;
+        virtio_net_cfg ncfg;
+        virtio_net_cfg_default(&ncfg);
+        m->net = virtio_mmio_net_new(e, m->cfg.virtio_net_base,
+                                     ARMEMU_IRQ_VIRTIO_NET,
+                                     machine_irq_set, m);
+        m->net_be = virtio_net_backend_new(&ncfg, m->net);
+        if (m->net) {
+            virtio_mmio_set_backend(m->net, m->net_be);
+            virtio_mmio_net_set_config(m->net, ncfg.guest_mac, 1 /* LINK_UP */);
+        }
+    }
+
     emu64_add_mmio(e, m->cfg.uart_base, m->cfg.uart_base + 0x1000,
                    uart_rd, uart_wr, &m->uart);
 
@@ -463,6 +522,8 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
 
 void armemu_machine_free(struct armemu_machine *m) {
     if (!m) return;
+    if (m->net_be) virtio_net_backend_free(m->net_be);
+    if (m->net)    virtio_mmio_free(m->net);
     emu64_set_step_hook(m->e, NULL, NULL);
     free(m);
 }
@@ -473,20 +534,30 @@ armemu_machine *armemu_machine_default(emu64 *e) {
 
 int armemu_machine_map_ok(const armemu_machine *m) {
     if (!m) return -1;
-    struct { uint64_t s, e; } r[] = {
-        { m->cfg.uart_base,      m->cfg.uart_base + 0x1000 },
-        { m->cfg.timer_base,     m->cfg.timer_base + 0x100 },
-        { m->cfg.timer_base + 0x100, m->cfg.timer_base + 0x200 },
-        { m->cfg.gicd_base,      m->cfg.gicd_base + 0x1000 },
-        { m->cfg.gicc_base,      m->cfg.gicc_base + 0x1000 },
-        { m->cfg.fb_reg_base,    m->cfg.fb_reg_base + FB_REG_SIZE },
-    };
-    int n = (int)(sizeof(r) / sizeof(r[0]));
+    struct rgn { uint64_t s, e; } r[7];
+    int n = 0;
+    r[n].s = m->cfg.uart_base;          r[n].e = m->cfg.uart_base + 0x1000; n++;
+    r[n].s = m->cfg.timer_base;         r[n].e = m->cfg.timer_base + 0x100; n++;
+    r[n].s = m->cfg.timer_base + 0x100; r[n].e = m->cfg.timer_base + 0x200; n++;
+    r[n].s = m->cfg.gicd_base;          r[n].e = m->cfg.gicd_base + 0x1000; n++;
+    r[n].s = m->cfg.gicc_base;          r[n].e = m->cfg.gicc_base + 0x1000; n++;
+    r[n].s = m->cfg.fb_reg_base;        r[n].e = m->cfg.fb_reg_base + FB_REG_SIZE; n++;
+    if (!m->cfg.virtio_net_off && m->cfg.virtio_net_base) {
+        r[n].s = m->cfg.virtio_net_base;
+        r[n].e = m->cfg.virtio_net_base + 0x200;
+        n++;
+    }
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++)
             if (r[i].s < r[j].e && r[j].s < r[i].e)
                 return -1;
     return 0;
+}
+
+void armemu_machine_net_attach(armemu_machine *m, virtio_net_backend *be) {
+    if (!m || !be) return;
+    m->net_be = be;
+    if (m->net) virtio_mmio_set_backend(m->net, be);
 }
 
 void armemu_machine_tick(armemu_machine *m) { machine_step(m); }
@@ -516,5 +587,11 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
     if (!strcmp(name, "fb.vblank_count")) { *out = m->fb.vblank_count; return 0; }
     if (!strcmp(name, "timer_base"))  { *out = m->cfg.timer_base; return 0; }
     if (!strcmp(name, "fb_reg_base")) { *out = m->cfg.fb_reg_base; return 0; }
+    /* 波10：virtio-net transport/后端观测（net.* / netbe.*） */
+    if (!strcmp(name, "net_base"))   { *out = m->cfg.virtio_net_base; return 0; }
+    if (m->net && !strncmp(name, "net.", 4))
+        return virtio_mmio_dbg(m->net, name + 4, out);
+    if (m->net_be && !strncmp(name, "netbe.", 6))
+        return virtio_net_backend_dbg(m->net_be, name + 6, out);
     return -1;
 }

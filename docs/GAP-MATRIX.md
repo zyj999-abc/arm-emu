@@ -112,10 +112,10 @@
 - 风险：guest 内 SwiftShader 构建/加载为最大不确定项（graphics-perf §10）；DIY fb 约 2~6 人周。
 
 ### D9 adb / 网络
-- 当前状态：无网络设备、无 adb 通道。
-- 真机级目标：`adb connect 127.0.0.1:5555` + `adb shell getprop ro.build.version.sdk` 有返回（L4A-04）；guest `ip addr`/`ping` 通宿主。
-- 缺口：virtio-net 后端（UDP 隧道 + 轻量 TCP 中继，~700–900 行 C，devices §2.3）；adbd 集成；DNS/网关约定。
-- 证据：devices §2.3 用户态 NIC 后端四方案对比（A 自研 SLIRP / B raw socket / C TUN/TAP / D UDP 隧道+TCP 中继）；PLAN-NEXT L4A-04。
+- 当前状态（波10）：virtio-net transport + 宿主用户态 NIC/NAT 后端已实现并真核实测（ARP/ICMP/UDP/TCP；UDP 25B 往返、TCP 取回 132B HTTP 全文，`build/w10-boot-net.log`）；adb 通道未实现。
+- 真机级目标：`adb connect 127.0.0.1:5555` + `adb shell getprop ro.build.version.sdk` 有返回（L4A-04）；guest `ip addr`/`ping` 通宿主（ping applet 受模拟器 FP/SIMD 缺口影响，需补指令或用裸 syscall 验证）。
+- 缺口：adbd 集成（需 guest Bionic；入站 TCP 中继/端口映射状态机已实现但默认关）；DNS/外部出网 ICMP/分片。
+- 证据：devices §2.6 波10 实现状态与真核实测；`tools/net-demo.sh`（一键复现）、`tests/test_virtio.c`；PLAN-NEXT L4A-04。
 - 优先级：P1（M9，随 DEV-02）。
 - 依赖：DEV-01/02/03；D6（Android adbd）。
 - 建议波次：波9。

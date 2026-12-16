@@ -57,6 +57,9 @@ def main():
     ap.add_argument("--extra", action="append", default=[],
                     metavar="/path=in/file",
                     help="向 rootfs 增加文件（可重复）")
+    ap.add_argument("--dir", action="append", default=[],
+                    metavar="/path",
+                    help="向 rootfs 增加目录（可重复；--extra 依赖父目录存在）")
     a = ap.parse_args()
 
     with open(a.busybox, "rb") as f:
@@ -79,6 +82,10 @@ def main():
     out += newc(b"proc", 0o40755, b"", nlink=2)
     out += newc(b"tmp", 0o40755, b"", nlink=2)
     out += newc(b"init", 0o100755, initscript)
+    for d in a.dir:
+        if not d.startswith("/") or d.endswith("/"):
+            ap.error("--dir 名称须为非空绝对路径: %s" % d)
+        out += newc(d[1:].encode(), 0o40755, b"", nlink=2)
     for spec in a.extra:
         if "=" not in spec:
             ap.error("--extra 需为 /path=in/file 形式: %s" % spec)

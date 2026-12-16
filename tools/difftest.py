@@ -27,7 +27,8 @@ TRACE_ADDR = 0x7FF0
 
 def _ensure_shim():
     """TD-03：把 simd_shim.c 与 core/*.c 编入独立 .so（core 只读复用）。"""
-    srcs = [os.path.join(ROOT, "core", f) for f in ("arm64.c", "machine.c", "boot.c")]
+    srcs = [os.path.join(ROOT, "core", f) for f in ("arm64.c", "machine.c", "boot.c",
+                                                    "virtio.c", "virtio_net.c")]
     srcs.append(os.path.join(HERE, "simd_shim.c"))
     if os.path.exists(SHIM) and all(os.path.getmtime(s) <= os.path.getmtime(SHIM) for s in srcs):
         return

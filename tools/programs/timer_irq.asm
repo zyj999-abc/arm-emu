@@ -7,7 +7,8 @@ msr daifset, #2
 movz x5, #0x1200
 msr vbar_el1, x5
 // ---- 配置定时器：LOAD=200 周期模式 + 中断使能 ----
-movz x0, #0x0A00, lsl #16     // 0x0A000000
+movz x0, #0x0A00, lsl #16     // 0x0A00_4000（波9 SP804 迁址）
+movk x0, #0x4000, lsl #0
 movz x1, #200
 str x1, [x0]                  // LOAD
 movz x1, #0xE0                // ENABLE|PERIOD|IRQENA
@@ -80,7 +81,8 @@ ldr w11, [x10, #0x0C]         // IAR
 movz x12, #0x3000
 str w11, [x12]                // marker = 中断号
 str w11, [x10, #0x10]         // EOIR
-movz x13, #0x0A00, lsl #16    // TIMER0
+movz x13, #0x0A00, lsl #16    // TIMER0 @0x0A00_4000
+movk x13, #0x4000, lsl #0
 movz w14, #1
 str w14, [x13, #0x0C]         // INTCLR
 eret

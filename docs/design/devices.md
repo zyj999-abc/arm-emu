@@ -1,8 +1,8 @@
 # M9 设备模型改造设计（devices）
 
-> 版本：v1.1（2026-12-16，波9 D0 实现收口）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
+> 版本：v1.2（2026-12-17，波10：virtio-mmio transport + 宿主用户态 NIC/NAT 后端实测落地）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
 > 实现状态见 §0.1（实测地址映射）与各节「实现状态」标注；未实现项一律写「占位未实现」。
-> 定位：v1 仅设计；**v1.1 起 D0（DEV-01/03/05）已实施并实测收口**，接口草案中为签名级、已落地的标注实现状态。
+> 定位：v1 仅设计；**v1.1 起 D0（DEV-01/03/05）已实施并实测收口**；**v1.2 起 virtio-net transport + 宿主后端（D1 网络环）已实施并实测收口**，接口草案中为签名级、已落地的标注实现状态。
 > 标注：**【事实】**＝本地代码/调研一手；**【推断】**＝本设计分析；**【未核验】**＝需在实现期实测核对。
 > 来源：`docs/PLAN-NEXT.md` §4.4/§5/§6.3；`docs/research/android-boot.md` §4/§5.1-5.3/§7-B；`docs/research/graphics-perf.md` §1-§3/§4/§6；`docs/research/android-containers.md` §3.4；`core/machine.{h,c}`、`core/boot.c`、`core/arm64.h`、`core/arm64_internal.h`、`tools/mkdtb.py`、`cli/main.go`。
 
@@ -29,7 +29,8 @@
 | GICD | `0x0800_0000` | `0x1000` | — | ✅ 已实现（未回退） |
 | GICC | `0x0801_0000` | `0x1000` | — | ✅ 已实现（未回退） |
 | PL011 UART0 | `0x0900_0000` | `0x1000` | SPI1 → 全局 33 | ✅ 已实现（未回退） |
-| VIRT_MMIO slot0/1/2 | `0x0A00_0000`/`0200`/`0400` | `0x200`×3 | SPI16/17/18 → 全局 48/49/50 | ⚠️ **仅 DTB 声明占位，设备模型未实现** |
+| VIRT_MMIO slot0 | `0x0A00_0000` | `0x200` | SPI16 → 全局 48 | ✅ **virtio-net transport + 宿主 NIC 后端已实现（波10 §2.6）** |
+| VIRT_MMIO slot1/2 | `0x0A00_0200`/`0400` | `0x200`×2 | SPI17/18 → 全局 49/50 | ⚠️ 仅 DTB 声明占位，未注册 MMIO（读后备内存零 → 驱动报 Wrong magic value） |
 | SP804 t0/t1 | `0x0A00_4000` / `+0x100` | `0x100`×2 | SPI4/SPI5 → 全局 36/37 | ✅ 已实现（DEV-01 迁址完成） |
 | framebuffer 寄存器窗 | `0x0A00_5000` | `0x40` | 无 IRQ 接线（预留 SPI20=52） | ✅ 骨架已实现（只读字段+PANESTART+VSYNC W1C） |
 | framebuffer 扫描区 | `0x5F00_0000` | `0x708000`（双缓冲） | DRAM 内 guest 物理内存，`no-map` reserved-memory 排除出 System RAM | ✅ simpledrm 已注册 `/dev/fb0`（见下） |
@@ -108,20 +109,22 @@ virtio-mmio **modern 模式（version 2）** 寄存器布局（MagicValue=0x7472
 
 | 偏移 | 寄存器 | 处理 |
 |---|---|---|
-| 0x000 | MagicValue / DeviceID / VendorID / DeviceFeatures（bit0-31 分两次读） | net: DeviceID=1, VendorID=0x554D4551（QEMU）；Feature bit0 VIRTIO_NET_F_MAC |
+| 0x000 | MagicValue / DeviceID / VendorID / DeviceFeatures（bit0-31 分两次读） | net: DeviceID=1, VendorID=0x554D4551（QEMU）；DeviceFeatures[0]=`VIRTIO_NET_F_MAC(bit5)|VIRTIO_NET_F_STATUS(bit16)`、[1]=`VIRTIO_F_VERSION_1(bit32)` |
 | 0x014 | DeviceFeaturesSel | 选择 feature 高位 |
 | 0x020 | DriverFeatures（+Sel） | 写 guest 认可位；`status` 置 FEATURES_OK 前必须等于 device 支持子集 |
 | 0x030 | QueueSel | 选队列（net: 0=RX,1=TX；console 多队列） |
 | 0x038/0x040 | QueueNumMax/QueueNum | 写 QueueNum=256（必须 ≤ Max 且 2 的幂） |
 | 0x050 | QueueReady | 写 1 使能；复位写 0 |
-| 0x060/0x064 | QueueDescLow/High 等 6 个地址寄存器（desc/avail/used） | guest 填 GPA，设备端读 `e->mem+gpa` |
+| 0x060/0x064 | QueueDescLow/High 等 6 个地址寄存器（desc/avail/used） | guest 填 GPA，设备端读 `e->mem+gpa`；**偏移以 `include/uapi/linux/virtio_mmio.h` 为准：Desc=0x080/0x084、Avail=0x090/0x094、Used=0x0A0/0x0A4**（波10 实测纠偏：旧稿误作 Avail 0x088、Used 0x090，致真核 TX 完全不生效） |
 | 0x070 | QueueNotify | guest 写队列号触发 kick |
 | 0x080/0x084 | InterruptStatus/ACK | 读 ISR 清中断；ACK 写位 |
 | 0x0F0 | Status | ACKNOWLEDGE(1)→DRIVER(2)→FEATURES_OK(8)→DRIVER_OK(4)→复位 |
 
+> 注：表内 0x060/0x064/0x070/0x080/0x084/0x0F0 六行为旧稿寄存器名与偏移未同步的残留（把 Queue* 行当作 0x060 段）；**实际以 `core/virtio.h` 常量与上文 Desc/Avail/Used 纠正值为准**：QueueSel=0x030、NumMax=0x034、Num=0x038、Ready=0x044、Notify=0x050、ISR=0x060、ACK=0x064、Status=0x070、ConfigGeneration=0x0FC、Config=0x100。
+
 **与现有机制集成**：新增 `core/virtio.c`，通过 `emu64_add_mmio(e, 0x0a000000, 0x0a000200, ...)` 注册每槽；在 `machine_step`（machine.c:325）里轮询 kick 并推进队列（或 step hook 链式调用）。队列处理为**同步推进**：kick 时把 TX avail ring 的描述符链解析成包，交给 net 后端；RX 方向由后端线程有包时写 used ring + `gic_set_pending(&m->gic, 48)`。
 
-**Feature 位最小集**【事实：virtio-net 规范】：VIRTIO_NET_F_MAC(bit0，必选)、VIRTIO_NET_F_STATUS(bit16，可选)。M9 只实现 MAC + 基本收发；`ctrl` 队列/合并缓冲/MRG_RXBUF 一律不 advertise。Guest `virtio_net` 会探测 DeviceFeatures 决定是否开 GSO/CSO——不 advertise 即自动关闭，安全。
+**Feature 位最小集**【事实：`include/uapi/linux/virtio_net.h` + 波10 真核反汇编校正】：`VIRTIO_NET_F_MAC`=**bit5**（旧稿误写 bit0；bit0 是 CSUM，误发会导致校验和语义错误）、`VIRTIO_NET_F_STATUS`=bit16、另加 `VIRTIO_F_VERSION_1`=bit32（Linux `virtio_features_ok()` 强制要求）。不 advertise CSUM/GSO/MRG_RXBUF/CTRL_VQ/INDIRECT。DeviceFeatures[0]=0x10020。
 
 ### 2.3 virtio-net 用户态后端选型对比
 
@@ -152,6 +155,34 @@ virtio-mmio **modern 模式（version 2）** 寄存器布局（MagicValue=0x7472
 | DNS | `10.0.2.3` |
 | guest MAC | `52:54:00:12:34:56`（写入 virtio-net config 空间） |
 | MTU | 1500 |
+
+### 2.6 波10 实现状态与真核实测（v1.2）
+
+> **已实现**：net 槽 `0x0A00_0000` virtio-mmio modern(v2) transport + 宿主用户态 NIC/NAT 后端；未用 blk/console 槽保持占位。
+
+**代码**
+- `core/virtio.{h,c}`：transport。MMIO 最小组按 `include/uapi/linux/virtio_mmio.h`：Magic/Version/DeviceID/VendorID、DeviceFeatures(Sel)/DriverFeatures(Sel)、QueueSel/NumMax(256)/Num/Ready、Desc=0x080/84、**Avail=0x090/94、Used=0x0A0/A4**、Notify、ISR(读清)/ACK、Status、ConfigGeneration、Config（MAC[6]+status u16 LE=1）。队列 0=RX/1=TX，描述符链拼接，used ring 回写（TX len=0、RX len=写入字节数），ISR bit0 拉高 GIC48、读 ISR/ACK 撤销（电平语义）。复位（Status 写 0）清协商/队列/待注入帧。
+- **Feature**：`VIRTIO_NET_F_MAC`(bit5)|`VIRTIO_NET_F_STATUS`(bit16)|`VIRTIO_F_VERSION_1`(bit32)。`FEATURES_OK` 校验 driver ⊆ device，失败清 FEATURES_OK 置 FAILED。
+- **净荷前缀 = 12B**：VERSION_1 下 Linux 用 `struct virtio_net_hdr_v1`（含 num_buffers）；反汇编 `virtio_net.ko::virtnet_probe` 证实由 features 选择 12/10，本设备固定 12。
+- `core/virtio_net.c`：后端（进程内线程模型，非独立进程；对宿主仅用普通 `AF_INET/SOCK_DGRAM|SOCK_STREAM` socket，无 root/TAP/raw）。功能：ARP 代理（答 gw/guest IP）、ICMP echo 代答（仅 gw_ip）、UDP NAT（会话表 32 条，回程改 dst IP/port）、TCP 中继（出站 + 入站 listen；guest 侧最小 TCP 状态机，自分配 ISN，双向字节泵；会话 16 条）。**约定：发往 gw_ip `10.0.2.2` 的流量重定向到宿主 loopback `127.0.0.1`**（无 root 下访问宿主服务的等价手段）；非 gw 目标按原 IP 出宿主机路由。`listen_port` 默认 0（关闭）；`target_port` 默认 5555。
+- `machine.{h,c}`：默认创建并注册 net 槽；step hook 每 1M 步 poll 后端 socket + 投递待注入帧；dbg 暴露 `net.*`/`netbe.*` 计数；`armemu_machine_map_ok()` 纳入 net 槽。
+
+**单元测试**：`tests/test_virtio.c`（接入 `make check`）：寄存器识别/config MAC/link、协商正反用例、非法 QueueNum、TX 帧→后端计数/used ring/IRQ48、RX 投递/载荷解析/used 长度、未用槽占位、后端 ARP/ICMP/UDP 本地环回/TCP 出站环回（SYN|ACK、数据往返、ack 序号）。
+
+**真核实测**（Debian 6.1.0-50 + 自带 `virtio_mmio/net_failover/virtio_net.ko`，复现脚本 `tools/net-demo.sh`）：
+- 命令：`sh tools/net-demo.sh`（构建 initramfs → 起宿主 HTTP:8080 / UDP echo:9999 → `boot_run.py --jit 0 --max 1250000000`）。
+- 串口：`UDP: recv n=25`（宿主 `build/w10-udp.log`：`RX b'w10-udp-ping'`）；`TCP: connect 10.0.2.2:8080 OK`、`TCP: recv n=132`（宿主 `build/w10-http.log`：`127.0.0.1 /`，132B 响应全文含 `HELLO-FROM-HOST w10`）；`W10-NET: done`。日志 `build/w10-boot-net.log`。
+- 注：guest busybox `sleep/ping/wget` applet 命中模拟器既有 FP/SIMD 覆盖缺口（`movi d15,#0`、`fcsel`）而 SIGILL；故真实内核数据面用自研裸 syscall 程序 `tools/init-net.S` 验证，ICMP 双向由单测覆盖。
+
+**波10 顺带修复的既有缺陷**
+- `machine.c` GICC 优先级过滤方向写反（`priority < pmr` 跳过）→ 真核设 pmr=0xF0、SPI 默认 priority=0xA0 时**所有 SPI 中断被误屏蔽**，virtio RX 投递后 guest 永不读 ISR。改为「priority > pmr 才屏蔽」。
+- `tools/programs/timer_irq.asm` 仍用 SP804 旧基址 `0x0A00_0000`（M9 已迁 `0x0A00_4000`），落在 net MMIO 上致差分失败；已修正（差分恢复 51/51）。
+- `tools/difftest.py` shim 源码列表补 `core/virtio*.c`（machine.c 引用后 shim 才能链接）。
+
+**未实现/边界（如实）**
+- 入站 TCP（宿主端口→guest）状态机已实现但默认关（`listen_port`），adb over TCP 尚未在真核 guest 验证：需 guest adbd（Bionic）+ 串口配置 IP，当前 guest rootfs 为 Debian busybox，无 adbd。
+- 不支持：ICMP 出网（ping 外网）、IP 分片重组、广播/组播、DNS/DHCP 代理、外部网络 NAT 伪装源 IP（宿主 socket 用容器源地址，回程靠 socket 五元组而非 IP 改写）。
+- TYPER 维持旧值：实测将 ITLinesNumber 改为真实线数会触发一个与本波无关的内核早期崩溃（PID1 SIGSEGV，待后续定位）；PMR 修复后真核 SPI 中断已可正常投递。
 
 ---
 
