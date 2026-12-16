@@ -244,7 +244,7 @@ TIMER0_IRQ = 36
 class DefaultMachine:
     """与 core/machine.c 相同布局与语义的默认机器"""
 
-    def __init__(self, e, uart_base=0x09000000, timer_base=0x0A000000,
+    def __init__(self, e, uart_base=0x09000000, timer_base=0x0A004000,
                  gicd_base=0x08000000, gicc_base=0x08010000):
         self.e = e
         self.uart = PL011(e, out_cb=getattr(e, "out_cb", None))

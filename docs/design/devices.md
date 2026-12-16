@@ -1,7 +1,8 @@
 # M9 设备模型改造设计（devices）
 
-> 版本：v1（2026-12-13）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
-> 定位：**只写设计，不改 core/ 与任何源码**；接口草案为签名级，集成点标注到现有文件/函数。
+> 版本：v1.1（2026-12-16，波9 D0 实现收口）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
+> 实现状态见 §0.1（实测地址映射）与各节「实现状态」标注；未实现项一律写「占位未实现」。
+> 定位：v1 仅设计；**v1.1 起 D0（DEV-01/03/05）已实施并实测收口**，接口草案中为签名级、已落地的标注实现状态。
 > 标注：**【事实】**＝本地代码/调研一手；**【推断】**＝本设计分析；**【未核验】**＝需在实现期实测核对。
 > 来源：`docs/PLAN-NEXT.md` §4.4/§5/§6.3；`docs/research/android-boot.md` §4/§5.1-5.3/§7-B；`docs/research/graphics-perf.md` §1-§3/§4/§6；`docs/research/android-containers.md` §3.4；`core/machine.{h,c}`、`core/boot.c`、`core/arm64.h`、`core/arm64_internal.h`、`tools/mkdtb.py`、`cli/main.go`。
 
@@ -20,6 +21,23 @@
 | 中断注入 | GIC pending 电平保持 + `emu64_raise_irq` 上升沿 | machine.c:167-190 |
 
 **硬冲突**：SP804@`0x0A00_0000` 与 QEMU virt `VIRT_MMIO` 首槽完全重叠（每槽 0x200，IRQ SPI16 起），上 virtio 前必须迁走（android-boot §5.2 R4）。
+
+### 0.1 波9 D0 实现后实测地址映射（2026-12-16，事实）
+
+| 区域 | 基址 | 尺寸 | IRQ / 说明 | 实现状态 |
+|---|---|---|---|---|
+| GICD | `0x0800_0000` | `0x1000` | — | ✅ 已实现（未回退） |
+| GICC | `0x0801_0000` | `0x1000` | — | ✅ 已实现（未回退） |
+| PL011 UART0 | `0x0900_0000` | `0x1000` | SPI1 → 全局 33 | ✅ 已实现（未回退） |
+| VIRT_MMIO slot0/1/2 | `0x0A00_0000`/`0200`/`0400` | `0x200`×3 | SPI16/17/18 → 全局 48/49/50 | ⚠️ **仅 DTB 声明占位，设备模型未实现** |
+| SP804 t0/t1 | `0x0A00_4000` / `+0x100` | `0x100`×2 | SPI4/SPI5 → 全局 36/37 | ✅ 已实现（DEV-01 迁址完成） |
+| framebuffer 寄存器窗 | `0x0A00_5000` | `0x40` | 无 IRQ 接线（预留 SPI20=52） | ✅ 骨架已实现（只读字段+PANESTART+VSYNC W1C） |
+| framebuffer 扫描区 | `0x5F00_0000` | `0x708000`（双缓冲） | DRAM 内 guest 物理内存，`no-map` reserved-memory 排除出 System RAM | ✅ simpledrm 已注册 `/dev/fb0`（见下） |
+| CMA reserved-memory | `0x6000_0000` | `0x1000_0000` | shared-dma-pool/reusable | ✅ DTB 声明，真实内核已建池（见下） |
+| dma-buf heap | `0x7000_0000` | `0x1000_0000` | shared-dma-pool/reusable | ✅ DTB 声明，真实内核已建池（见下） |
+| DRAM | `0x4000_0000` | `0x4000_0000`（1GiB） | 后备 `0x8400_0000` | ✅ 守卫/memguard/DTB/CLI 契约一致；后备 mmap(NORESERVE) 惰性分配 |
+
+实证（本轮）：`armemu_machine_map_ok()` 六段 MMIO 两两不重叠（`tests/test_core.c::test_sp804_fb_m9`）；`tools/fdt_check.py` 正向 20 节点 + 反向 3 例全 PASS。真实 `build/Image` 引导串口：`Reserved memory: created CMA memory pool at 0x0000000060000000, size 256 MiB`、`... 0x70000000 ...`、`NUMA: Faking a node at [mem 0x0000000040000000-0x000000007fffffff]`、`Memory: 97312K/1048576K available`、`simple-framebuffer 5f000000.simple-framebuffer: fb0: simplefb registered!`（1280x720x32）（日志 `build/w9-boot-off.log`）。后备惰性证据：2112MiB `emu64_new` 后 RSS 不变，触碰 32MiB 后 RSS≈43MB（`build/_w9_lazy_rss.log`）。扫描区由原设计 `0x6F00_0000` 下移 `0x5F00_0000`：原值落入 CMA `0x6000_0000..0x6FFF_FFFF`，early_init 报 `OVERLAP DETECTED`；且须 `no-map` 排除出 `/memory`，否则 simplefb `request_mem_region` 撞 System RAM（`-ENOMEM cannot reserve video memory`）。
 
 ---
 
@@ -50,6 +68,8 @@
 
 ### 1.2 DRAM 扩容
 
+> **实现状态（波9）**：✅ 已按 1GiB 落地。`ARMEMU_DRAM_MB` 默认 1024、`Makefile BOOT_MEM_MB ?= 1024`、`mkdtb.py --mem-mb` 默认 1024、CLI/boot_run 后备 `PHYS_BASE + 1GiB + 64MiB = 0x8400_0000`；`boot.c` RAM 守卫改用多节点最大顶 `armemu_dtb_ram_top()`。
+
 - 目标 **1GiB**：`ARMEMU_DRAM_MB` 默认 64→**1024**，`Makefile BOOT_MEM_MB ?= 1024`，`mkdtb.py --mem-mb 1024`，CLI `--mem` 默认 `1GiB + 64MiB`（后备留 Image/DTB/initrd 余量，`boot.c` RAM 守卫要求 `ram_base+ram_size <= memsz`，即 `0x4000_0000+1GiB = 0x8000_0000 <= memsz`，故后备至少 `0x8000_0000 + 64MiB`）。
 - 三者同步点（PLAN-NEXT L4A-01）：`arm64.h:87-90`、`Makefile:14/24`、`mkdtb.py:171`、`cli/main.go` 默认 memsize。
 - 宿主预算：7.6GiB 宿主下 1GiB guest RAM + framebuffer 双缓冲（§4.3 约 16MiB）+ JIT/TB 缓存，RSS 目标 ≤ 2.5GiB【推断，graphics-perf §7】。
@@ -58,12 +78,14 @@
 
 不单独占 MMIO 地址空间：扫描区是 **DRAM 内一段 guest 物理内存**，由 DT 属性告知 guest 基址（§4.3）。
 
-- 扫描区基址 **`0x6F00_0000`**：DRAM 顶 `0x8000_0000`；dma-buf heap 占 `0x7000_0000..0x7FFF_FFFF`（256MiB），CMA 占 `0x6000_0000..0x6FFF_FFFF`（256MiB）。扫描区放 CMA 之下：`0x6F00_0000` 起，双缓冲各 `0x384000`，共 `0x708000`，终 `0x6F70_8000`。
+- 扫描区基址 ~~`0x6F00_0000`~~ **实现改为 `0x5F00_0000`**（见 §4.2 实测修正：原值与 CMA 重叠）。dma-buf heap 占 `0x7000_0000..0x7FFF_FFFF`（256MiB），CMA 占 `0x6000_0000..0x6FFF_FFFF`（256MiB）。扫描区放 CMA 之下：`0x5F00_0000` 起，双缓冲各 `0x384000`，共 `0x708000`，终 `0x5F70_8000`。
 - MMIO 仅暴露寄存器窗口 **`0x0A00_5000`**（SP804 t0@`0x0A00_4000`、t1@`0x0A00_4100`，fb 在 +0x1000，无重叠）。
 
 ---
 
 ## 2. virtio-mmio transport 设计
+
+> **实现状态（波9 D0）**：⚠️ **占位未实现**。DTB 侧已生成 slot0/1/2（net/blk/console）节点（`compatible=virtio,mmio`、reg `0x200`、hwirq=SPI16+n、`dma-coherent`），但 `core/virtio.c`、MMIO 设备模型与用户态 NIC 后端均未实现；guest 若探测这些节点将无设备响应。
 
 ### 2.1 设备发现（DT 节点）
 
@@ -135,6 +157,8 @@ virtio-mmio **modern 模式（version 2）** 寄存器布局（MagicValue=0x7472
 
 ## 3. DTB 生成器扩展（tools/mkdtb.py）
 
+> **实现状态（波9）**：✅ 已实现。新增 `--sp804-base`、`--cma-size`、`--dma-buf-heap`、`--mem-node`、`--disable-virtio`、`--disable-fb`；默认输出 reserved-memory（CMA+dma-buf）、virtio×3、framebuffer、SP804@0x0A00_4000、memory 1GiB。保留手写逐字节 FDT，不依赖 dtc；生成期断言地址冲突。`fdt_check.py` 正向/反向校验已接入 `make check`。
+
 保持现有逐字节手写 FDT 风格（不引入 dtc）。新增参数与节点：
 
 ```
@@ -159,7 +183,7 @@ reserved-memory {
                               reg = <0 0x70000000 0 0x10000000>; };
 };
 ```
-【事实：android-containers §3.4 `CONFIG_DMABUF_HEAPS=y`；CMA 供 GPU/gralloc 预留】【推断：地址与 §1.3 一致——CMA `0x6000_0000`(256MiB)、dma-buf `0x7000_0000`(256MiB)，fb 扫描区 `0x6F00_0000` 紧接 CMA 之下，互不重叠】。
+【事实：android-containers §3.4 `CONFIG_DMABUF_HEAPS=y`；CMA 供 GPU/gralloc 预留】【推断→实测纠正：CMA `0x6000_0000`(256MiB)、dma-buf `0x7000_0000`(256MiB)；原写「fb 扫描区 `0x6F00_0000` 紧接 CMA 之下」有误（该值在 CMA 区间内），波9 实测后扫描区定为 `0x5F00_0000` 并 no-map 预留，见 §4.2/§0.1】。
 
 **bootconfig（Android 12+）**：作为 `/chosen` 属性或独立节点。Android 规范要求 bootconfig 附在 initramfs 末尾（`#BOOTCONFIG\n` magic），**不是** DT 节点；但 `linux,bootconfig` 亦可被 `CONFIG_BOOT_CONFIG` 接受为 DT 属性【事实：android-boot §2.3】。M9 采用**两者兼容**：`mkdtb.py --bootconfig` 生成 bootconfig blob 文件供打包进 vendor_boot ramdisk 尾部；同时在 `/chosen` 写 `androidboot.use_memfd=1` 兜底（cmdline 并存策略，android-boot §2.3 风险项）。
 
@@ -169,14 +193,23 @@ reserved-memory {
 
 **fb 节点**：
 ```dts
-framebuffer@0a005000 {
+framebuffer@0a005000 {            /* 自研寄存器窗（含扫描区声明） */
     compatible = "armemu,framebuffer";
-    reg = <0x0a005000 0x20 0x6f000000 0x703000>;  /* 寄存器窗 + 扫描区 */
-    width = <1280>; height = <720>; format = "XR24";
-    interrupt-parent = <0x1>; interrupts = <0 36 4>;  /* 复用 SPI20? 见 §4 */
+    reg = <0x0a005000 0x40 0x5f000000 0x708000>;
+    width = <1280>; height = <720>; format = "x8r8g8b8";
+    status = "okay";             /* M9 不接线 IRQ */
+};
+simple-framebuffer@5f000000 {     /* simpledrm 接管 /dev/fb0 */
+    compatible = "simple-framebuffer";
+    reg = <0x5f000000 0x708000>;  /* 仅扫描区：simplefb 只取 reg[0] */
+    width = <1280>; height = <720>; stride = <5120>; format = "x8r8g8b8";
     status = "okay";
 };
+reserved-memory {                 /* 扫描区 no-map 排除出 System RAM */
+    framebuffer@5f000000 { no-map; reg = <0 0x5f000000 0 0x708000>; };
+};
 ```
+实测约束（6.1.0-50）：simplefb 强制要求 `stride`，format 名须为 `x8r8g8b8`（`XR24` 报 Invalid format value）；`reg[0]` 会被当作显存基址，故扫描区必须单独节点。
 
 ### 3.2 校验
 
@@ -201,14 +234,18 @@ framebuffer@0a005000 {
 
 **分辨率固定 1280×720 XRGB8888**（每像素 4B，单缓冲 3,686,400B ≈ 3.5MiB）。M9 不做动态改分辨率（D2 再做）。
 
+> **实现状态（波9）**：✅ 寄存器骨架已实现于 `core/machine.c`（fb_rd/fb_wr，MMIO 窗 `0x0A00_5000` 大小 `0x40`，覆盖上表偏移并留余量）。只读字段（MAGIC/VERSION/WIDTH/HEIGHT/FORMAT）写忽略；PANESTART 可读写回显；FB_VSYNC 写 1 递增计数并置 STATUS bit1，STATUS 写 bit1 为 W1C。DTB 侧两个节点：`framebuffer@0a005000`（compatible=`armemu,framebuffer`，reg=寄存器窗+扫描区）与 `simple-framebuffer@5f000000`（reg=扫描区，供 simpledrm 自动接管）；另有 `reserved-memory/framebuffer@5f000000`（no-map）把扫描区从 System RAM 排除。实测真核 `simpledrm` 成功注册 `fb0`。**占位未实现**：IRQ 注入、vblank 定时、双缓冲切换时序、动态分辨率、宿主 fb dump 子命令（guest 侧显示链路已可用但无内容合成验证）。
+
 ### 4.2 扫描区内存布局
 
+> **实现修正（波9 实测）**：扫描区实际基址取 **`0x5F00_0000`**（不是原设计 `0x6F00_0000`）。原因：`0x6F00_0000..0x6F70_8000` 落在 CMA `0x6000_0000..0x6FFF_FFFF` 内，`early_init_dt_reserve_memory` 报 `OVERLAP DETECTED`；且该区必须作为 `no-map` reserved-memory 从 `/memory` 排除，否则 simplefb `request_mem_region` 与 memblock System RAM 冲突。
+
 ```
-0x6F00_0000  buffer0  1280*720*4 = 3,686,400 B = 0x384000
-0x6F38_4000  buffer1  同尺寸 0x384000
-0x6F70_8000  结束（< 0x7000_0000 dma-buf heap 起点，间隔 0x8F8000）
+0x5F00_0000  buffer0  1280*720*4 = 3,686,400 B = 0x384000
+0x5F38_4000  buffer1  同尺寸 0x384000
+0x5F70_8000  结束（< CMA 0x6000_0000，间隔 0x8F8000）
 ```
-精确：`0x384000 × 2 = 0x708000`，起 `0x6F000000` → 终 `0x6F708000`。
+精确：`0x384000 × 2 = 0x708000`，起 `0x5F000000` → 终 `0x5F708000`。
 
 guest 写 buffer 即写 guest RAM（`e->mem`），宿主随时可读——**零拷贝**。
 

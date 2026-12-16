@@ -8,7 +8,7 @@
 
 #include "arm64.h"
 
-#define ARMEMU_MAX_MMIO 8
+#define ARMEMU_MAX_MMIO 16
 
 /* 诊断开关：ARMEMU_DIAG 非空时恢复全部取证/限容探针的 stderr 输出。
  * 默认静默，避免污染正常 boot 的串口/日志；环境变量只读取一次并缓存。
@@ -38,6 +38,7 @@ struct emu64 {
     uint64_t daif;               /* D A I F（bit3..0） */
     uint8_t *mem;
     size_t   memsz;
+    int      mem_mmap;           /* 波9：mem 来自 mmap(NORESERVE) 时为 1 */
     int      last_err;
     uint64_t fault_addr;         /* 最近一次访存/取指越界的地址（诊断用） */
     int       halted;              /* semihosting SYS_EXIT 置位（与 pc==0 解耦） */

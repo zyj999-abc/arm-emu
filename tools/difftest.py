@@ -20,7 +20,7 @@ from refmodel import RefModel, RefError
 
 CC = os.environ.get("CC", "clang")
 PHYS = os.environ.get("BOOT_PHYS_BASE", "0x40000000")
-MEMMB = os.environ.get("BOOT_MEM_MB", "64")
+MEMMB = os.environ.get("BOOT_MEM_MB", "1024")  # 波9 DEV-03：与 Makefile 默认契约一致
 SHIM = os.path.join(ROOT, "build", "libsimdshim.so")
 TRACE_ADDR = 0x7FF0
 

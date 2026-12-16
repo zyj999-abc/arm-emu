@@ -1139,11 +1139,25 @@ uint64_t armemu_jit_wave7a_calls(const emu64 *e) {
 
 static int bug_lookup(emu64 *e, uint64_t pc, uint16_t *flags);
 
+/* 波9 DEV-03：guest RAM backing 惰性分配。
+ * 后备内存按 PHYS_BASE + DRAM_SIZE + 余量（默认 0x8400_0000，约 2GiB 虚存）
+ * 预留地址空间；用 mmap(MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE) 使物理页
+ * 按需分配（首次触碰才产生 RSS），既不真正吃掉宿主 2GiB 内存，也不占用
+ * swap 承诺额度（容器 overcommit 受限环境可启动）。mmap 失败回落 calloc。 */
+static uint8_t *armemu_alloc_mem(size_t size, int *mapped) {
+    *mapped = 0;
+    if (!size) return NULL;
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p != MAP_FAILED) { *mapped = 1; return (uint8_t *)p; }
+    return (uint8_t *)calloc(1, size);
+}
+
 emu64 *emu64_new(size_t mem_size) {
     emu64 *e = (emu64 *)calloc(1, sizeof(*e));
     if (!e) return NULL;
     e->memsz = mem_size;
-    e->mem = (uint8_t *)calloc(1, mem_size);
+    e->mem = armemu_alloc_mem(mem_size, &e->mem_mmap);
     if (!e->mem) { free(e); return NULL; }
     e->el = 1;
     e->sp[1] = mem_size; /* 栈顶放内存末尾 */
@@ -1327,7 +1341,8 @@ void emu64_free(emu64 *e) {
     jit_ctx_free(e->jit);
     free(e->bug_off);
     free(e->bug_flags);
-    free(e->mem);
+    if (e->mem_mmap) munmap(e->mem, e->memsz);
+    else             free(e->mem);
     free(e);
 }
 

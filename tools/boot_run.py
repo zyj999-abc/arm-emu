@@ -71,7 +71,9 @@ def main():
     dtb = open(os.path.join(ROOT, a.dtb), "rb").read()
     initrd = open(os.path.join(ROOT, a.initrd), "rb").read()
 
-    memsize = (1 << 30) + (64 << 20)
+    # 波9 DEV-03：后备 = PHYS_BASE + 1GiB DRAM + 64MiB 余量 = 0x8400_0000，
+    # 与 cli/main.go 默认一致；backing 惰性分配（mmap NORESERVE）
+    memsize = 0x40000000 + (1 << 30) + (64 << 20)
     e = lib.emu64_new(memsize)
     if not e:
         raise SystemExit("emu64_new failed")

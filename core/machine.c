@@ -262,6 +262,71 @@ static int gicc_wr(uint64_t off, int bytes, uint64_t val, void *user) {
     return 0;
 }
 
+/* ---------------- framebuffer 寄存器骨架（DEV-05，M9） ----------------
+ * 布局见 docs/design/devices.md §4.1：固定 1280x720 XRGB8888。
+ * 扫描区是 DRAM 内的 guest 物理内存（默认 0x6F00_0000），MMIO 只暴露
+ * 寄存器窗；guest 写扫描区即写 e->mem，宿主可读（零拷贝）。
+ * M9 仅骨架：无 IRQ 注入、无双缓冲翻转时序、无 vsync 定时器。 */
+#define FB_MAGIC_OFF   0x00
+#define FB_VERSION_OFF 0x04
+#define FB_STATUS_OFF  0x08
+#define FB_WIDTH_OFF   0x0C
+#define FB_HEIGHT_OFF  0x10
+#define FB_FORMAT_OFF  0x14
+#define FB_PANESTART_OFF 0x18
+#define FB_VSYNC_OFF   0x20
+#define FB_REG_SIZE    0x40
+#define FB_MAGIC_VAL   0x46424D45ull   /* "FBME" */
+#define FB_VERSION_VAL 1u
+#define FB_FORMAT_XRGB8888 2u
+#define FB_STATUS_READY    0x1u
+#define FB_STATUS_VBLANK   0x2u
+
+struct armemu_fb {
+    emu64 *e;
+    uint64_t reg_base, scan_base;
+    uint32_t width, height, format;
+    uint32_t status;            /* bit0 ready 恒 1；bit1 vblank_pending（W1C） */
+    uint32_t vblank_count;      /* 仅计数：写 FB_VSYNC 递增（M9 不注入 IRQ） */
+    uint64_t panstart;          /* guest 写的扫描区 GPA 回显 */
+};
+
+static int fb_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
+    struct armemu_fb *f = (struct armemu_fb *)user;
+    (void)bytes;
+    switch (off) {
+        case FB_MAGIC_OFF:     *val = FB_MAGIC_VAL; break;
+        case FB_VERSION_OFF:   *val = FB_VERSION_VAL; break;
+        case FB_STATUS_OFF:    *val = f->status | FB_STATUS_READY; break;
+        case FB_WIDTH_OFF:     *val = f->width; break;
+        case FB_HEIGHT_OFF:    *val = f->height; break;
+        case FB_FORMAT_OFF:    *val = f->format; break;
+        case FB_PANESTART_OFF: *val = f->panstart; break;
+        case FB_VSYNC_OFF:     *val = f->vblank_count; break;   /* 读回请求次数 */
+        default:               *val = 0; break;
+    }
+    return 0;
+}
+
+static int fb_wr(uint64_t off, int bytes, uint64_t val, void *user) {
+    struct armemu_fb *f = (struct armemu_fb *)user;
+    (void)bytes;
+    switch (off) {
+        /* 状态/分辨率/格式为只读骨架；写忽略（除 W1C 的 vblank 位） */
+        case FB_STATUS_OFF:
+            if (val & FB_STATUS_VBLANK) f->status &= ~FB_STATUS_VBLANK;
+            break;
+        case FB_PANESTART_OFF:
+            f->panstart = val;
+            break;
+        case FB_VSYNC_OFF:
+            if (val & 1u) { f->vblank_count++; f->status |= FB_STATUS_VBLANK; }
+            break;
+        default: break;
+    }
+    return 0;
+}
+
 /* ---------------- 机器本体 ---------------- */
 struct armemu_machine {
     emu64 *e;
@@ -269,6 +334,7 @@ struct armemu_machine {
     struct pl011 uart;
     struct sp804 t0, t1;
     struct gicv2 gic;
+    struct armemu_fb fb;
     uint32_t t0_ris, t1_ris;
 };
 
@@ -351,12 +417,26 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
     if (cfg) m->cfg = *cfg;
     else {
         m->cfg.uart_base  = 0x09000000ull;
-        m->cfg.timer_base = 0x0A000000ull;
+        m->cfg.timer_base = 0x0A004000ull;   /* DEV-01：迁离 VIRT_MMIO 首槽 */
         m->cfg.gicd_base  = 0x08000000ull;
         m->cfg.gicc_base  = 0x08010000ull;
     }
+    /* fb 字段为波9 新增：调用方只填旧 4 项时（fb_reg_base==0）补默认值，
+     * 保持向后兼容；显式传 0 想禁用 fb 的场景本波不涉及。 */
+    if (m->cfg.fb_reg_base == 0) {
+        m->cfg.fb_reg_base  = 0x0A005000ull;
+        m->cfg.fb_scan_base = 0x6F000000ull;
+        m->cfg.fb_width     = 1280;
+        m->cfg.fb_height    = 720;
+    }
     m->uart.e = e;
-    m->t0.e = e; m->t1.e = e; m->gic.e = e;
+    m->t0.e = e; m->t1.e = e; m->gic.e = e; m->fb.e = e;
+    m->fb.reg_base  = m->cfg.fb_reg_base;
+    m->fb.scan_base = m->cfg.fb_scan_base;
+    m->fb.width     = m->cfg.fb_width;
+    m->fb.height    = m->cfg.fb_height;
+    m->fb.format    = FB_FORMAT_XRGB8888;
+    m->fb.panstart  = m->cfg.fb_scan_base;
     m->t0.last_cycles = e->cycles; m->t1.last_cycles = e->cycles;
 
     emu64_add_mmio(e, m->cfg.uart_base, m->cfg.uart_base + 0x1000,
@@ -374,6 +454,8 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
                    gicd_rd, gicd_wr, &m->gic);
     emu64_add_mmio(e, m->cfg.gicc_base, m->cfg.gicc_base + 0x1000,
                    gicc_rd, gicc_wr, &m->gic);
+    emu64_add_mmio(e, m->cfg.fb_reg_base, m->cfg.fb_reg_base + FB_REG_SIZE,
+                   fb_rd, fb_wr, &m->fb);
 
     emu64_set_step_hook(e, machine_step, m);
     return m;
@@ -387,6 +469,24 @@ void armemu_machine_free(struct armemu_machine *m) {
 
 armemu_machine *armemu_machine_default(emu64 *e) {
     return armemu_machine_new(e, NULL);
+}
+
+int armemu_machine_map_ok(const armemu_machine *m) {
+    if (!m) return -1;
+    struct { uint64_t s, e; } r[] = {
+        { m->cfg.uart_base,      m->cfg.uart_base + 0x1000 },
+        { m->cfg.timer_base,     m->cfg.timer_base + 0x100 },
+        { m->cfg.timer_base + 0x100, m->cfg.timer_base + 0x200 },
+        { m->cfg.gicd_base,      m->cfg.gicd_base + 0x1000 },
+        { m->cfg.gicc_base,      m->cfg.gicc_base + 0x1000 },
+        { m->cfg.fb_reg_base,    m->cfg.fb_reg_base + FB_REG_SIZE },
+    };
+    int n = (int)(sizeof(r) / sizeof(r[0]));
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++)
+            if (r[i].s < r[j].e && r[j].s < r[i].e)
+                return -1;
+    return 0;
 }
 
 void armemu_machine_tick(armemu_machine *m) { machine_step(m); }
@@ -408,5 +508,13 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
     if (!strncmp(name, "gic.pending.", 12)) { int i = atoi(name + 12); *out = (i<4)?m->gic.pending[i]:0; return 0; }
     if (!strncmp(name, "gic.enable.", 11))  { int i = atoi(name + 11); *out = (i<4)?m->gic.enable[i]:0; return 0; }
     if (!strncmp(name, "gic.active.", 11))  { int i = atoi(name + 11); *out = (i<4)?m->gic.active[i]:0; return 0; }
+    if (!strcmp(name, "fb.magic"))    { *out = FB_MAGIC_VAL; return 0; }
+    if (!strcmp(name, "fb.status"))   { *out = m->fb.status | FB_STATUS_READY; return 0; }
+    if (!strcmp(name, "fb.panstart")) { *out = m->fb.panstart; return 0; }
+    if (!strcmp(name, "fb.width"))    { *out = m->fb.width; return 0; }
+    if (!strcmp(name, "fb.height"))   { *out = m->fb.height; return 0; }
+    if (!strcmp(name, "fb.vblank_count")) { *out = m->fb.vblank_count; return 0; }
+    if (!strcmp(name, "timer_base"))  { *out = m->cfg.timer_base; return 0; }
+    if (!strcmp(name, "fb_reg_base")) { *out = m->cfg.fb_reg_base; return 0; }
     return -1;
 }

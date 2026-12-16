@@ -46,12 +46,12 @@ import (
 )
 
 type result struct {
-	RC   int              `json:"rc"`
-	PC   uint64           `json:"pc"`
-	NZCV uint32           `json:"nzcv"`
+	RC   int               `json:"rc"`
+	PC   uint64            `json:"pc"`
+	NZCV uint32            `json:"nzcv"`
 	Regs map[string]uint64 `json:"regs,omitempty"`
-	Out  string           `json:"out"`
-	Err  int              `json:"err"`
+	Out  string            `json:"out"`
+	Err  int               `json:"err"`
 }
 
 func usage() {
@@ -80,7 +80,16 @@ func bootCmd(args []string) {
 	dtbPath, maxInsns := "", uint64(200_000_000)
 	initrdPath := ""
 	traceEvery := uint64(0)
-	memsize := uint64(1 << 30) + uint64(64<<20) /* DRAM 基址 0x40000000 + Image/DTB 空间 */
+	/* 波9 DEV-03：后备内存 = PHYS_BASE + 1GiB DRAM + 64MiB 余量
+	 * = 0x4000_0000 + 0x4000_0000 + 0x0400_0000 = 0x8400_0000。
+	 * 必须 ≥ DTB /memory 顶（0x8000_0000），否则 boot.c RAM 守卫拒绝启动；
+	 * backing 为 mmap(NORESERVE) 惰性分配，虚存大不等于 RSS 大。 */
+	const (
+		physBase     = uint64(0x40000000)
+		dramSize     = uint64(1) << 30
+		bootMemSlack = uint64(64) << 20
+	)
+	memsize := physBase + dramSize + bootMemSlack
 	for i := 1; i < len(args); i++ {
 		switch args[i] {
 		case "--dtb":
@@ -213,7 +222,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "内存分配失败")
 		os.Exit(1)
 	}
-	m := C.armemu_machine_default(e)   // 挂载默认设备模型（UART/定时器/GIC）
+	m := C.armemu_machine_default(e) // 挂载默认设备模型（UART/定时器/GIC）
 	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
 
 	cblob := C.CBytes(blob)

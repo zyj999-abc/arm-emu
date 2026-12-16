@@ -129,9 +129,12 @@ void armemu_emit_x86_ret(armemu_codebuf *cb);
 #define ARMEMU_PHYS_BASE 0x40000000
 #endif
 #ifndef ARMEMU_DRAM_MB
-#define ARMEMU_DRAM_MB 64
+#define ARMEMU_DRAM_MB 1024   /* 波9 DEV-03：64MiB → 1GiB（Android 下限） */
 #endif
 #define ARMEMU_DRAM_SIZE ((uint64_t)ARMEMU_DRAM_MB * 1024u * 1024u)
+/* 后备内存（emu64_new 的 memsz）必须 ≥ PHYS_BASE + DRAM_SIZE，
+ * 并另留 Image/DTB/initrd 余量（默认 64MiB）：memsz 默认 0x8400_0000。
+ * backing 采用 mmap(MAP_NORESERVE) 惰性分配，未触碰页不占宿主 RSS。 */
 #define ARMEMU_TEXT_OFFSET 0x80000
 
 /* ---- L3 引导协议层（core/boot.c） ---- */
@@ -158,6 +161,9 @@ int     armemu_boot_setup_initrd(emu64 *e, const uint8_t *img, size_t size,
  * 找不到返回 -1。boot_setup 用它校验 guest RAM 不超出后备内存（r14 根因防护） */
 int     armemu_dtb_ram_range(const uint8_t *dtb, size_t sz,
                              uint64_t *base, uint64_t *ramsize);
+/* 波9 DEV-03：扫描全部 /memory@* 节点，返回最大顶地址 max(base+size)；
+ * 无 memory 节点返回 -1。boot_setup 用它做多段内存守卫 */
+int     armemu_dtb_ram_top(const uint8_t *dtb, size_t sz, uint64_t *top);
 
 /* ---- L4A-02 异常/调试注入骨架 ----
  * EL0 执行未实现编码时，内核在指令边界自动注入 EL1 同步 Undefined Instruction

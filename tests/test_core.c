@@ -3971,6 +3971,106 @@ static void test_jit_infra(void) {
     emu64_free(e);
 }
 
+/* ---------- 波9 DEV-01/DEV-05：SP804 迁址 + framebuffer 骨架 + 映射冲突自检 ---------- */
+static void test_sp804_fb_m9(void) {
+    printf("== test_sp804_fb_m9\n");
+    emu64 *e = mk();
+    armemu_machine *m = armemu_machine_default(e);
+    if (!m) { fprintf(stderr, "machine alloc failed\n"); exit(2); }
+    uint64_t v = 0;
+    CHECK(armemu_machine_dbg(m, "timer_base", &v) == 0 && v == 0x0A004000ull,
+          "DEV-01：默认 SP804 基址 = 0x0A00_4000（迁离 VIRT_MMIO 首槽）");
+    CHECK(armemu_machine_dbg(m, "fb_reg_base", &v) == 0 && v == 0x0A005000ull,
+          "DEV-05：framebuffer 寄存器窗 = 0x0A00_5000");
+    CHECK(armemu_machine_map_ok(m) == 0, "默认 cfg 六段 MMIO 两两不重叠");
+
+    prog p = {0};
+    /* x1 = 0x0A00_5000（fb 寄存器窗） */
+    emit(&p, movz(1, 1, 0x0A00, 1));
+    emit(&p, movk(1, 1, 0x5000, 0));
+    emit(&p, 0xB9400022u);            /* ldr w2,[x1,#0x00] MAGIC */
+    emit(&p, 0xB9400423u);            /* ldr w3,[x1,#0x04] VERSION */
+    emit(&p, 0xB9400C24u);            /* ldr w4,[x1,#0x0C] WIDTH */
+    emit(&p, 0xB9401025u);            /* ldr w5,[x1,#0x10] HEIGHT */
+    emit(&p, 0xB9401426u);            /* ldr w6,[x1,#0x14] FORMAT */
+    /* 写 PANESTART=0x6F00_0001 并读回（可写骨架） */
+    emit(&p, movz(1, 7, 0x6F00, 1));
+    emit(&p, movk(1, 7, 0x0001, 0));
+    emit(&p, 0xF9000C27u);            /* str x7,[x1,#0x18]（imm12=3，×8） */
+    emit(&p, 0xF9400C28u);            /* ldr x8,[x1,#0x18] */
+    /* 写 FB_VSYNC=1 → 计数+1、STATUS bit1 置位；再 W1C 清 vblank */
+    emit(&p, 0x52800029u);            /* w9 = 1 */
+    emit(&p, 0xB9002029u);            /* str w9,[x1,#0x20] VSYNC（imm12=8，×4） */
+    emit(&p, 0xB940082Au);            /* ldr w10,[x1,#0x08] STATUS */
+    emit(&p, 0xB940202Bu);            /* ldr w11,[x1,#0x20] 读回请求次数 */
+    emit(&p, 0x5280004Cu);            /* w12 = 2 */
+    emit(&p, 0xB900082Cu);            /* str w12,[x1,#0x08] STATUS W1C */
+    emit(&p, 0xB940082Du);            /* ldr w13,[x1,#0x08] STATUS 回读 */
+    /* 只读字段写无效：写 0 到 MAGIC/WIDTH/FORMAT，读回不得变 */
+    emit(&p, 0x5280000Eu);            /* w14 = 0 */
+    emit(&p, 0xB900002Eu);            /* str w14,[x1,#0x00] */
+    emit(&p, 0xB9000C2Eu);            /* str w14,[x1,#0x0C] */
+    emit(&p, 0xB900142Eu);            /* str w14,[x1,#0x14] */
+    emit(&p, 0xB940002Fu);            /* ldr w15,[x1,#0x00] */
+    emit(&p, 0xB9400C30u);            /* ldr w16,[x1,#0x0C] */
+    emit(&p, 0xB9401431u);            /* ldr w17,[x1,#0x14] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+
+    CHECK(emu64_reg(e, 2) == 0x46424D45ull, "FB_MAGIC = 0x4642_4D45 (\"FBME\")");
+    CHECK(emu64_reg(e, 3) == 1u, "FB_VERSION = 1");
+    CHECK(emu64_reg(e, 4) == 1280u, "FB_WIDTH = 1280");
+    CHECK(emu64_reg(e, 5) == 720u, "FB_HEIGHT = 720");
+    CHECK(emu64_reg(e, 6) == 2u, "FB_FORMAT = 2 (XRGB8888)");
+    CHECK(emu64_reg(e, 8) == 0x6F000001ull, "FB_PANESTART 写入读回一致");
+    CHECK(emu64_reg(e, 10) == 0x3u, "VSYNC 后 STATUS = ready|vblank_pending");
+    CHECK(emu64_reg(e, 11) == 1u, "FB_VSYNC 请求计数 = 1");
+    CHECK(emu64_reg(e, 13) == 0x1u, "STATUS 写 1 清 vblank（W1C）");
+    CHECK(emu64_reg(e, 15) == 0x46424D45ull, "MAGIC 只读：写 0 无效");
+    CHECK(emu64_reg(e, 16) == 1280u, "WIDTH 只读：写 0 无效");
+    CHECK(emu64_reg(e, 17) == 2u, "FORMAT 只读：写 0 无效");
+    CHECK(armemu_machine_dbg(m, "fb.panstart", &v) == 0 && v == 0x6F000001ull,
+          "dbg fb.panstart 反映 guest 写入");
+    CHECK(armemu_machine_dbg(m, "fb.vblank_count", &v) == 0 && v == 1u,
+          "dbg fb.vblank_count = 1");
+
+    /* SP804 新基址行为：写 LOAD/CTRL 后 dbg 可见。
+     * 旧地址 0x0A00_0000 已无 MMIO 注册（读取/写入将走后备内存或越界），
+     * 其「不再命中定时器」由 fdt_check.py 反向用例（timer@0a000000 不得存在）
+     * 与 armemu_machine_map_ok 的映射表共同实证。 */
+    prog q = {0};
+    emit(&q, movz(1, 21, 0x0A00, 1));
+    emit(&q, movk(1, 21, 0x4000, 0)); /* x21 = 0x0A00_4000 */
+    emit(&q, 0x52820002u);            /* w2 = 0x1000 */
+    emit(&q, 0xB90002A2u);            /* str w2,[x21,#0x00] LOAD */
+    emit(&q, 0x52801C02u);            /* w2 = 0xE0 */
+    emit(&q, 0xB9000AA2u);            /* str w2,[x21,#0x08] CTRL */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(armemu_machine_dbg(m, "t0.load", &v) == 0 && v == 0x1000u,
+          "SP804 t0 LOAD @0x0A00_4000 写入生效");
+    CHECK(armemu_machine_dbg(m, "t0.control", &v) == 0 && v == 0xE0u,
+          "SP804 t0 CTRL @0x0A00_4000 写入生效");
+
+    /* 反向：cfg 地址重叠必须被 map_ok 检出 */
+    {
+        emu64 *e2 = emu64_new(1u << 20);
+        armemu_machine_cfg c = {0};
+        c.uart_base = 0x0A004000ull;
+        c.timer_base = 0x0A004000ull;   /* 与 UART 完全重叠 */
+        c.gicd_base = 0x08000000ull;
+        c.gicc_base = 0x08010000ull;
+        armemu_machine *m2 = armemu_machine_new(e2, &c);
+        CHECK(m2 != NULL && armemu_machine_map_ok(m2) != 0,
+              "反向：UART/timer 地址重叠被 map_ok 检出");
+        armemu_machine_free(m2);
+        emu64_free(e2);
+    }
+
+    armemu_machine_free(m);
+    emu64_free(e);
+}
+
 int main(void) {
     test_jit_infra();
     test_jit_exec();
@@ -3982,6 +4082,7 @@ int main(void) {
     test_sub_sp_ext();
     test_pl011_pidcid();
     test_pl011_txirq();
+    test_sp804_fb_m9();
     test_svc_el0_vector();
     test_mov_wide();
     test_add_reg_wrap();

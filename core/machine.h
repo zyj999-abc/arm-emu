@@ -1,15 +1,23 @@
-/* machine.h — arm-emu 默认机器模型（L2）
+/* machine.h — arm-emu 默认机器模型（L2 + M9 设备基础改造）
  *
- * 地址映射（与 QEMU virt 惯例一致，便于复用现成 DTB）：
+ * 地址映射（波9 DEV-01/DEV-05：SP804 迁离 VIRT_MMIO 首槽）：
  *   0x0800_0000  GICD      (GICv2 distributor)
  *   0x0801_0000  GICC      (GICv2 CPU interface)
- *   0x0900_0000  PL011 UART0
- *   0x0A00_0000  SP804 定时器 0
- *   0x0A00_0100  SP804 定时器 1
+ *   0x0900_0000  PL011 UART0            (0x1000)  IRQ SPI1  = 33
+ *   0x0A00_0000  VIRT_MMIO slot0..31    (每槽 0x200) IRQ SPI16+n（占位未实现）
+ *   0x0A00_4000  SP804 定时器 0        (0x100)   IRQ SPI4  = 36
+ *   0x0A00_4100  SP804 定时器 1        (0x100)   IRQ SPI5  = 37
+ *   0x0A00_5000  framebuffer 寄存器窗   (0x40)    骨架（M9 无 IRQ 接线）
+ *   0x4000_0000  DRAM 1GiB（默认，ARMEMU_DRAM_MB 驱动）
  *
- * 中断号（自定义，配套 DTB 会写明）：
+ * 中断号（GIC 全局号 = 32 + SPI 号；DTB 里 hwirq 字段写 SPI 号）：
  *   UART0   = 33 (SPI 1)
  *   TIMER0  = 36 (SPI 4)
+ *   TIMER1  = 37 (SPI 5)
+ *   VIRTIO_NET     = 48 (SPI 16，slot0 @0x0A00_0000)
+ *   VIRTIO_BLK     = 49 (SPI 17，slot1 @0x0A00_0200)
+ *   VIRTIO_CONSOLE = 50 (SPI 18，slot2 @0x0A00_0400)
+ *   FB              = 52 (SPI 20，预留未接线)
  */
 #ifndef ARM_EMU_MACHINE_H
 #define ARM_EMU_MACHINE_H
@@ -18,14 +26,26 @@
 
 typedef struct {
     uint64_t uart_base;
-    uint64_t timer_base;
+    uint64_t timer_base;      /* SP804 t0 基址（t1 = +0x100），默认 0x0A004000 */
     uint64_t gicd_base;
     uint64_t gicc_base;
+    /* DEV-05 framebuffer：寄存器窗 + DRAM 扫描区（波9 骨架，guest 尚未驱动） */
+    uint64_t fb_reg_base;     /* 默认 0x0A005000，窗口 0x40 */
+    uint64_t fb_scan_base;    /* 默认 0x6F000000 */
+    uint32_t fb_width, fb_height;  /* 默认 1280x720 XRGB8888 */
 } armemu_machine_cfg;
 
 typedef struct armemu_machine armemu_machine;
 
-enum { ARMEMU_IRQ_UART0 = 33, ARMEMU_IRQ_TIMER0 = 36 };
+enum {
+    ARMEMU_IRQ_UART0         = 33,
+    ARMEMU_IRQ_TIMER0        = 36,
+    ARMEMU_IRQ_TIMER1        = 37,
+    ARMEMU_IRQ_VIRTIO_NET    = 48,   /* SPI16，DTB hwirq=16 */
+    ARMEMU_IRQ_VIRTIO_BLK    = 49,   /* SPI17 */
+    ARMEMU_IRQ_VIRTIO_CONSOLE= 50,   /* SPI18 */
+    ARMEMU_IRQ_FB            = 52,   /* SPI20，预留 */
+};
 
 armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg);
 armemu_machine *armemu_machine_default(emu64 *e);   /* 使用默认地址映射 */
@@ -37,6 +57,11 @@ void            armemu_machine_tick(armemu_machine *m);
 
 /* 宿主 -> 客户机串口输入（注入一个字符到 RX FIFO） */
 int  armemu_uart_putc(armemu_machine *m, char ch);
+
+/* DEV-01/DEV-05 地址冲突自检：返回 0 表示当前 cfg 下所有 MMIO 区域
+ * （UART/t0/t1/GICD/GICC/fb）两两不重叠，非 0 表示存在重叠。
+ * 用于 make check 实证排除映射冲突（devices.md DR4）。 */
+int  armemu_machine_map_ok(const armemu_machine *m);
 
 /* 调试：读取内部状态，name 支持 t0.value/t0.control/t0.ris/t0.load、
  * gic.pending.N/gic.enable.N/gic.active.N/gic.ctlr/gic.pmr；成功返回 0 */

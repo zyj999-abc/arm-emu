@@ -42,7 +42,9 @@ int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t
     uint32_t off_strings = fdt_be32(dtb + 16);
     if (off_struct >= sz || off_strings >= sz) return -1;
     size_t off = off_struct;
-    int in_memory = 0, depth = 0;
+    int depth = 0, mem_stack[64];   /* 每层节点是否 memory 的精确栈
+                                     * （旧实现用单个 in_memory 标志，离开 memory
+                                     *  节点后残留 true，会把后续同名 reg 误算） */
     while (off + 4 <= sz) {
         uint32_t tok = fdt_be32(dtb + off); off += 4;
         if (tok == 1u) { /* FDT_BEGIN_NODE */
@@ -50,11 +52,13 @@ int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t
             while (off < sz && dtb[off]) off++;
             off++; /* 跳过 NUL（FDT 要求名字后至少 1 字节） */
             off = (off + 3) & ~(size_t)3;
+            int is_mem = (start + 6 <= sz) && dtb[start] == 'm' &&
+                         strncmp((const char *)dtb + start, "memory", 6) == 0;
+            if (depth < (int)(sizeof mem_stack / sizeof mem_stack[0]))
+                mem_stack[depth] = is_mem;
             depth++;
-            in_memory = (start + 6 <= sz) && dtb[start] == 'm' &&
-                        strncmp((const char *)dtb + start, "memory", 6) == 0;
         } else if (tok == 2u) { /* FDT_END_NODE */
-            depth--; in_memory = in_memory && depth > 0;
+            if (depth > 0) depth--;
         } else if (tok == 3u) { /* FDT_PROP */
             if (off + 8 > sz) return -1;
             uint32_t len = fdt_be32(dtb + off);
@@ -62,7 +66,10 @@ int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t
             off += 8;
             if (off + len > sz || nameoff >= off_strings || off_strings >= sz) return -1;
             const uint8_t *s = dtb + off_strings + nameoff;
-            if (in_memory && len == 16 && strncmp((const char *)s, "reg", 3) == 0) {
+            int in_mem = depth > 0 &&
+                         depth <= (int)(sizeof mem_stack / sizeof mem_stack[0]) &&
+                         mem_stack[depth - 1];
+            if (in_mem && len == 16 && strncmp((const char *)s, "reg", 3) == 0) {
                 *base = fdt_be64(dtb + off);
                 *ramsize = fdt_be64(dtb + off + 8);
                 return 0;
@@ -73,6 +80,58 @@ int armemu_dtb_ram_range(const uint8_t *dtb, size_t sz, uint64_t *base, uint64_t
         }
     }
     return -1;
+}
+
+/* armemu_dtb_ram_top — 波9 DEV-03：扫描 DTB 中全部 /memory@* 节点，
+ * 返回所有声明区间的最大顶地址（max(base+size)）。多 memory 节点布局
+ * （如未来 Cuttlefish 把 fb/CMA 拆出 /memory）下守卫仍须覆盖整个声明面。
+ * 找不到任何 memory 节点返回 -1；top 通过出参返回。 */
+int armemu_dtb_ram_top(const uint8_t *dtb, size_t sz, uint64_t *top) {
+    if (!dtb || !top || sz < 40 || fdt_be32(dtb) != 0xD00DFEEDu) return -1;
+    uint32_t off_struct = fdt_be32(dtb + 12);
+    uint32_t off_strings = fdt_be32(dtb + 16);
+    if (off_struct >= sz || off_strings >= sz) return -1;
+    size_t off = off_struct;
+    int depth = 0, mem_stack[64], found = 0;
+    uint64_t best = 0;
+    while (off + 4 <= sz) {
+        uint32_t tok = fdt_be32(dtb + off); off += 4;
+        if (tok == 1u) {
+            size_t start = off;
+            while (off < sz && dtb[off]) off++;
+            off++;
+            off = (off + 3) & ~(size_t)3;
+            int is_mem = (start + 6 <= sz) && dtb[start] == 'm' &&
+                         strncmp((const char *)dtb + start, "memory", 6) == 0;
+            if (depth < (int)(sizeof mem_stack / sizeof mem_stack[0]))
+                mem_stack[depth] = is_mem;
+            depth++;
+        } else if (tok == 2u) {
+            if (depth > 0) depth--;
+        } else if (tok == 3u) {
+            if (off + 8 > sz) return -1;
+            uint32_t len = fdt_be32(dtb + off);
+            uint32_t nameoff = fdt_be32(dtb + off + 4);
+            off += 8;
+            if (off + len > sz || nameoff >= off_strings || off_strings >= sz) return -1;
+            const uint8_t *s = dtb + off_strings + nameoff;
+            int in_mem = depth > 0 &&
+                         depth <= (int)(sizeof mem_stack / sizeof mem_stack[0]) &&
+                         mem_stack[depth - 1];
+            if (in_mem && len == 16 && strncmp((const char *)s, "reg", 3) == 0) {
+                uint64_t b = fdt_be64(dtb + off);
+                uint64_t n = fdt_be64(dtb + off + 8);
+                if (b + n > best) best = b + n;
+                found = 1;
+            }
+            off = (off + len + 3) & ~(size_t)3;
+        } else if (tok == 9u) {
+            break;
+        }
+    }
+    if (!found) return -1;
+    *top = best;
+    return 0;
 }
 
 /* ---------- __bug_table 扫描（r16：BUG/WARN 分流） ----------
@@ -164,11 +223,12 @@ int armemu_boot_setup(emu64 *e, const uint8_t *img, size_t size,
     if (armemu_boot_parse_image(img, size, &info) != 0) return -1;
 
     /* guest RAM 声明必须落在后备内存内：DTB 声明的 RAM 顶超出 memsz 时，
-     * 内核顶部分配的页（memblock 首页等）首次访问即宿主 OOB（r14 根因） */
+     * 内核顶部分配的页（memblock 首页等）首次访问即宿主 OOB（r14 根因）。
+     * 波9：多 memory 节点取所有节点最大顶地址。 */
     {
-        uint64_t ram_base = 0, ram_size = 0;
-        if (armemu_dtb_ram_range(dtb, dtb_size, &ram_base, &ram_size) == 0 &&
-            ram_base + ram_size > e->memsz)
+        uint64_t ram_top = 0;
+        if (armemu_dtb_ram_top(dtb, dtb_size, &ram_top) == 0 &&
+            ram_top > e->memsz)
             return -1;
     }
 

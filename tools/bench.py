@@ -32,7 +32,7 @@ CC = os.environ.get("CC", "clang")
 CPPFLAGS = [
     "-std=c11", "-O1", "-g", "-Wall", "-Wextra",
     "-DARMEMU_PHYS_BASE=" + os.environ.get("BOOT_PHYS_BASE", "0x40000000"),
-    "-DARMEMU_DRAM_MB=" + os.environ.get("BOOT_MEM_MB", "64"),
+    "-DARMEMU_DRAM_MB=" + os.environ.get("BOOT_MEM_MB", "1024"),
 ]
 SRCS = [os.path.join(ROOT, "core", f) for f in ("arm64.c", "machine.c", "boot.c")]
 

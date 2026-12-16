@@ -7,8 +7,9 @@ LDFLAGS ?= -lm
 # ---- 引导装载契约（唯一可调参数；须与 core/arm64.h 默认值一致）----
 # Image 装载地址 = BOOT_PHYS_BASE + Image 头 text_offset
 # DTB /memory size = BOOT_MEM_MB，后备 memsz >= PHYS_BASE + DRAM_SIZE
+# 波9 DEV-03：DRAM 默认 64MiB → 1GiB（后备内存相应取 0x8400_0000，见 cli/boot_run）
 BOOT_PHYS_BASE ?= 0x40000000
-BOOT_MEM_MB    ?= 64
+BOOT_MEM_MB    ?= 1024
 ARMEMU_CPPFLAGS = -DARMEMU_PHYS_BASE=$(BOOT_PHYS_BASE) -DARMEMU_DRAM_MB=$(BOOT_MEM_MB)
 
 CORE    := core/arm64.c core/machine.c core/boot.c
@@ -36,13 +37,13 @@ test: $(TESTBIN)
 	./$(TESTBIN)
 
 diff: $(LIB)
-	python3 tools/difftest.py
+	BOOT_MEM_MB=$(BOOT_MEM_MB) python3 tools/difftest.py
 
 enc:
 	python3 tools/enc_conformance.py
 
 check: test diff enc dtb
-	python3 tools/fdt_check.py
+	BOOT_MEM_MB=$(BOOT_MEM_MB) python3 tools/fdt_check.py
 	$(CC) $(CFLAGS) $(ARMEMU_CPPFLAGS) -I. -o build/test_memguard $(CORE) tests/test_memguard.c $(LDFLAGS) && ./build/test_memguard
 
 # ---- L3.1 引导协议层验收 ----
