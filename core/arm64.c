@@ -1387,19 +1387,37 @@ static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
+/* 翻译起始级（自顶向下编号）：4K granule 下 VA_BITS<=39 只需 3 级
+ * （ARM64_HW_PGTABLE_LEVELS=(va-4)/9），根表索引用 VA[38:30]（shift 30）；
+ * VA_BITS>39 用 4 级（shift 39）。TCR.TxSZ 未设置时保持旧 4 级行为。 */
+static int mmu_top_level(uint64_t tcr, int use_hi) {
+    uint64_t sz = use_hi ? ((tcr >> 16) & 0x3f) : (tcr & 0x3f);
+    if (!sz) return 0;
+    return ((64 - sz) <= 39) ? 1 : 0;
+}
+
 static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
                          uint64_t *desc_out, uint64_t *tbl, int *ntbl,
                          int maxtbl) {
-    /* 48-bit VA：va[63:48] 全 1 → TTBR1（内核空间），否则 TTBR0（用户空间）。
-     * r50 D13：LDTR/STTR（unprivileged）即使在高地址也必须用 EL0 域 TTBR0，
-     * 否则内核 copy_to_user/sigframe 写用户栈时按 TTBR1 遍历失败。 */
-    uint64_t root = ((va >> 48) && !e->unpriv_access) ? e->ttbr1_el1 : e->ttbr0_el1;
-    root &= 0xFFFFFFFFF000ull;             /* BADDR：bits[47:1]，4K 粒度取 bits[47:12] */
+    uint64_t t0sz = e->tcr_el1 & 0x3f;
+    uint64_t t1sz = (e->tcr_el1 >> 16) & 0x3f;
+    int use_hi;
+    if (e->unpriv_access) {
+        use_hi = 0;                   /* r50 D13：LDTR/STTR 走 EL0 域 */
+    } else if (t0sz && t1sz) {
+        /* 规范地址判定：VA[63:64-t1sz] 全 1 → TTBR1；否则 TTBR0 */
+        use_hi = (va >> (64 - t1sz)) == ((1ull << t1sz) - 1);
+    } else {
+        use_hi = (va >> 48) != 0;      /* TCR 未初始化（裸机测试）：旧行为 */
+    }
+    uint64_t root = use_hi ? e->ttbr1_el1 : e->ttbr0_el1;
+    root &= 0xFFFFFFFFF000ull;         /* BADDR：bits[47:12]，4K 粒度 */
     if (!root) return -1;
-    static const int shifts[4] = {39, 30, 21, 12};
+    static const int shifts[4] = {39, 30, 21, 12};  /* 自顶向下各级索引移位 */
+    int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, use_hi) : 0;
     uint64_t table = root;
     uint64_t leaf = 0;
-    for (int lvl = 0; lvl < 4; lvl++) {
+    for (int lvl = top; lvl < 4; lvl++) {
         /* 波7d：记录访问过的表页 PA（供 JIT 标记 PTE 写入失效范围） */
         if (tbl && ntbl && *ntbl < maxtbl)
             tbl[(*ntbl)++] = table & ~4095ull;
@@ -1409,8 +1427,8 @@ static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
         if (prc) return -1;
         if (!(desc & 1)) return -1;        /* 无效项 */
         if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
-            /* lvl0 页=4K；lvl>=1 块/页位宽=shifts[lvl]（PUD 30 位、PMD 21 位），非 shifts[lvl+1] */
-            int block_bits = (lvl == 3 || lvl == 0) ? 12 : shifts[lvl];
+            /* 块/页输出地址位宽 = 本级 shifts（顶层 39=512GB，…，3 级 12=4K） */
+            int block_bits = shifts[lvl];
             uint64_t outmask = ~0ull << block_bits;
             /* PA 仅 bits 47:12（无 FEAT_LPA）；bits 51:48 是属性位（如 DBM），不得计入 PA */
             *pa_out = (desc & outmask & 0x0000FFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
@@ -5062,11 +5080,23 @@ void emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user) {
 }
 
 int armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]) {
-    uint64_t table = (va >> 48) ? e->ttbr1_el1 : e->ttbr0_el1;
+    for (int i = 0; i < 4; i++) desc[i] = 0;
+    uint64_t t0sz = e->tcr_el1 & 0x3f;
+    uint64_t t1sz = (e->tcr_el1 >> 16) & 0x3f;
+    int use_hi;
+    if (e->unpriv_access) {
+        use_hi = 0;
+    } else if (t0sz && t1sz) {
+        use_hi = (va >> (64 - t1sz)) == ((1ull << t1sz) - 1);
+    } else {
+        use_hi = (va >> 48) != 0;
+    }
+    uint64_t table = use_hi ? e->ttbr1_el1 : e->ttbr0_el1;
     static const int shifts[4] = {39, 30, 21, 12};
     table &= 0xFFFFFFFFF000ull;
     if (!table) return -1;
-    for (int lvl = 0; lvl < 4; lvl++) {
+    int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, use_hi) : 0;
+    for (int lvl = top; lvl < 4; lvl++) {
         if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc[lvl]))
             return -1;
         if (!(desc[lvl] & 1)) return -1;

@@ -1,6 +1,7 @@
-# 波11 L4b：Android 引导准备 — 状态与证据
+# 波12 L4b：MMU VA_BITS=39 页表遍历修复 — 状态与证据
 
-> 日期：2026-12-17。HEAD=06bfb15。执行者：arm-emu 实现工程师。
+> 日期：2026-12-17。基线 HEAD=201d0e5（工作树含本波修改，未提交）。执行者：arm-emu 实现工程师。
+> 波11 历史见文末 §9 之前各节；本波以「波12」小节为准。
 > 口径：**事实**＝当次命令输出/日志/文件一手证据；**推断**＝多源归纳；**未核验**＝未完成实测。
 > 本文件与 `docs/research/android-boot.md` 配套；调研前提见该文。
 
@@ -11,7 +12,7 @@
 | 里程碑 | 状态 | 一句话 |
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
-| L4b-2 真实 Android 内核启动到串口 | **PARTIAL/BLOCKED** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）真实 Image 已执行进入 `start_kernel`，日志缓冲出现 "Booting Linux…/linux_banner"；在 `setup_machine_fdt` 的 DTB fixmap 校验处死循环（`fixmap_remap_fdt` 返回 NULL），串口从未注册 |
+| L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
 | L4b-3 init/早期用户态 | **NOT STARTED** | 依赖 L4b-2 打通；且 GSI 无 vendor/HAL，需另建 device/vendor |
 
 本波顺带修复了两个真实模拟器缺陷（见 §5）：32 位 ADD/SUB 进位标志、ACK/GKI 高位内核 VA 回落映射。
@@ -184,11 +185,100 @@ tools/android/make_android_boot.sh build/assets/kernel-ack.img build/android/gen
 当前阻塞：第 5 步内核停在 §3 的 DTB fixmap 闸门；网络放开主要解决「ACK 预编译产物官方化 + 带符号 vmlinux」，
 不直接解除该模拟器缺口。
 
-## 8. 新增/改动文件
+## 8. 新增/改动文件（波11）
 
 ```
 tools/android/{bootimg.py, ramdisk.py, simg2raw.py, make_android_boot.sh}
 core/boot.c, core/arm64.h, core/arm64.c, cli/main.go, tests/test_bootimg.c, Makefile
 docs/android/L4B-STATUS.md
 诊断（保留作证据）：tools/diag_android_boot.c, diag_skipatoi_min.c, diag_flags.c
+```
+
+---
+
+## 9. 波12：MMU VA_BITS=39 页表遍历修复（本波）
+
+### 9.1 根因（事实，已闭环）
+
+波11 的 DTB fixmap 闸门根因是**页表遍历器硬编码 48-bit/4 级模型**：
+
+- ACK 内嵌 `.config`：`CONFIG_ARM64_VA_BITS_39=y`、4K granule。
+- 引导实测 `tcr_el1=0x4500071b5593519` → **T0SZ=T1SZ=25**（VA_BITS=39），TG0=0/TG1=2（均 4K）。
+  证据：`build/w12-diag-mmu.log`（修复前）第 7 行。
+- 4K granule + VA_BITS=39 的硬件翻译为 **3 级**（ARM64_HW_PGTABLE_LEVELS=(39-4)/9=3），
+  首级索引用 VA[38:30]（shift 30）；模拟器 `mmu_walk_core` 固定从 shift 39 起 4 级，
+  对规范高地址恒取索引 0x1FF，而 TTBR1 根表实际只有 `root[256]/[503]/[504]` 非零
+  （`build/w12-diag-mmu.log` 根表 dump），遍历必失败。
+- 失败后 `mmu_boot_translate` legacy 回落恰好能翻译内核线性区，故内核看似运行；
+  但 `early_memremap_ro`/fixmap 窗口（非恒等 VA）全部回落到错误 PA →
+  `fdt_totalsize()` 读到垃圾 → `fixmap_remap_fdt()` 返回 NULL →
+  `setup_machine_fdt` 死循环。修复前证据：同日志 `[mem-fallback]`、`curwalk va=... rc=-1 desc=0/0/0/0`、
+  DFS 找不到 DTB 映射。
+
+### 9.2 修复（已入库）
+
+`core/arm64.c`：
+
+- 新增 `mmu_top_level(tcr, use_hi)`：按 TCR.T0SZ/T1SZ 计算 VA 位宽，≤39 → 起点 n=1（shift30，3 级），否则 n=0（4 级）；
+- `mmu_walk_core`/`armemu_dbg_walk_dump`：域选择改为规范判定（VA[63:64-tsz] 全 1 → TTBR1，unpriv_access 仍强制 TTBR0；
+  TCR 未初始化时保持旧行为），并按起点级别循环；块/页输出位宽取本级 shift（顶层 39=512GB、30=1GB、21=2MB、12=4KB）。
+
+双向单测：`tests/test_core.c::test_va_bits_walk`（11 项，全部 PASS）——
+VA39 三级 table/block/page 端到端写读、AF/PXN/UXN 属性位保留、块内 +0x1FFFF0 偏移折算、
+无效描述符/未映射索引返回 -1、TTBR0/TTBR1 域选择、T1SZ=16（48-bit）起点切换边界。
+
+### 9.3 L4b-2 推进（事实）
+
+命令：`./build/armemu androidboot build/android/boot-cmdline.img --vendor-boot ... --init-boot ... --max 200000000`
+日志：`build/w12-boot-fix.log`。串口关键行（摘要）：
+
+```
+[0.000000] Machine model: armemu,virt
+[0.000000] earlycon: pl11 at MMIO 0x0000000009000000 (options '')
+[0.000000] printk: bootconsole [pl11] enabled
+[0.000000] Load bootconfig: 96 bytes 7 nodes
+[0.000000] percpu: Embedded 29 pages/cpu ...
+[0.000000] Memory: 462912K/1048576K available ...
+[0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1
+[0.000000] trace event string verifier disabled
+```
+
+即：**ACK 真实内核已通过 `fixmap_remap_fdt` 并注册 earlycon，串口持续输出到 `start_kernel` 深层**；
+相比波11 的死循环点前进约整个 `setup_arch`/`mm_init` 阶段。
+
+### 9.4 下一阻塞（确定性，未突破）
+
+串口停止后 CLI rc=-1 err=1，现场（`build/w12-diag-fault7.log`，探针 `tools/diag_l4b_mmu.c`）：
+
+- PC=`0xffffffc008342778`，`cur_insn=d42aa240` = **`brk #0x5512`**（Clang UBSan `-fsanitize-trap` 陷阱，非 BUG() 的 brk#0x800）。
+- kallsyms 定位：`__rmqueue_pcplist+0xef8`；fp 回溯链：
+  `workqueue_init_early → idr_alloc → radix_tree_node_alloc → kmem_cache_alloc →
+  new_slab → ___slab_alloc → __alloc_pages → get_page_from_freelist → __rmqueue_pcplist`。
+- 该次分配 `__alloc_pages` 入口 gfp=`0x52018`（含 `__GFP_MOVABLE|__GFP_RECLAIMABLE`），
+  在本内核 enum（CMA 位于 MIGRATE_PCPTYPES 之前）下 `migratetype=3`；
+  实测 `fallbacks[3]={0,0,0}`（与 Debian 6.1.176 vmlinux 同名表逐字节一致），
+  代码三次检查 `free_area[10].free_list[0]` 均为空后落入 UBSan abort 块。
+  现场 `free_area[10].nr_free=0x6c`、`free_list[1]`（MOVABLE）非空。
+- 已核实该路径的页表翻译本身正确（`va2pa` 结果与线性映射直读一致），故**不是**本轮修复的遍历语义直接导致；
+  是否为内核自身断言路径、还是模拟器仍存的指令/内存语义缺陷，需带符号 vmlinux/DWARF 或上游源码逐块比对。
+  候选缺口：`brk #imm` 异常投递语义（当前模拟器仅特判 brk#0x800）、页面分配器 list/状态在上游指令下的细微差异。
+
+### 9.5 本波回归（当次命令）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | **0** | 单元 failures=0（含新增 test_va_bits_walk 11 项）；差分 asm 51/51、fpvec 842/842；enc 53/53；android_check PASS；memguard failures=0 | `build/w12-make-check-final.log` |
+| `make boottest` | **0** | BOOTTEST PASS；真实 Image PARSE-ONLY PASS | `build/w12-make-boottest.log` |
+| `make android_check` | **0** | SELFTEST PASS；ANDROID BOOTIMG PASS | `build/w12-android-check.log` |
+| `python3 tools/stress.py` | **0** | 4 个 stress 程序 PASS（JIT 开/关一致） | `build/w12-stress.log`、`build/w12-stress.json` |
+| Debian 真核回归 | **0** | 用户态完整运行：6 条 `L4-REAL-USERLAND` 标记，含「/init is running on armemu」；串口可比对 | `build/w12-debian-regress.log` |
+
+### 9.6 本波工具/文件
+
+```
+core/arm64.c                    # mmu_top_level + mmu_walk_core/armemu_dbg_walk_dump TCR 自适应
+tests/test_core.c               # test_va_bits_walk 双向单测
+tools/kallsyms_extract.py       # 从 Image 内嵌 kallsyms 还原 System.map（N=93914, relbase=0xffffffc008000000）
+tools/diag_l4b_mmu.c            # 波12 故障探针（TCR/sysreg/回退访问/寄存器/页表 dump）
+build/w12-*.log                 # 本波全部当次证据日志
 ```

@@ -4071,7 +4071,116 @@ static void test_sp804_fb_m9(void) {
     emu64_free(e);
 }
 
+/* 波12：TCR.T0SZ/T1SZ 自适应页表遍历双向单测。
+ * 覆盖 VA_BITS=39（3 级，首级 shift30）与 48-bit（4 级）、块/页描述符、
+ * 属性位保留、无效项/未映射边界、TTBR0/TTBR1 规范域选择。 */
+static void test_va_bits_walk(void) {
+    printf("== test_va_bits_walk\n");
+    emu64 *e = emu64_new(1u << 23);
+    if (!e) { fprintf(stderr, "emu64_new failed\n"); exit(2); }
+    uint8_t *mem = emu64_mem(e);
+    const uint64_t hi = 0xFFFFFF8000000000ull;   /* VA_BITS=39 PAGE_OFFSET */
+    const uint64_t ttbr1 = 0x40000, l1 = 0x41000, l0 = 0x42000;
+    const uint64_t ttbr0 = 0x50000, ul1 = 0x51000, ul0 = 0x52000;
+    const uint64_t pa_block = 0x200000, pa_page = 0x400000;  /* 2MB/4K 对齐 */
+
+    /* TTBR1：root -> L1；L1[0]=2MB block，L1[1]=table->L0；L0[0]=4K page */
+    ((uint64_t *)(void *)mem)[ttbr1 / 8 + 0] = l1 | 3;
+    ((uint64_t *)(void *)mem)[l1 / 8 + 0] =
+        pa_block | 1 | (1u << 10) | (1ull << 53) | (1ull << 54);   /* AF/PXN/UXN */
+    ((uint64_t *)(void *)mem)[l1 / 8 + 1] = l0 | 3;
+    ((uint64_t *)(void *)(void *)mem)[l0 / 8 + 0] =
+        pa_page | 3 | (1u << 10) | (1ull << 53) | (1ull << 54);
+    /* TTBR0：代码页 VA 0x1000 -> PA 0x1000（3 级同样适用 t0sz=25） */
+    ((uint64_t *)(void *)mem)[ttbr0 / 8 + 0] = ul1 | 3;
+    ((uint64_t *)(void *)mem)[ul1 / 8 + 0] = ul0 | 3;
+    ((uint64_t *)(void *)mem)[ul0 / 8 + 1] = 0x1000 | 3;
+
+    /* tcr: T0SZ=T1SZ=25（VA_BITS=39），TG1=4K（编码 2） */
+    e->tcr_el1 = 25 | (25ull << 16) | (2ull << 30);
+    e->ttbr0_el1 = ttbr0;
+    e->ttbr1_el1 = ttbr1;
+    e->sctlr_el1 |= 1;
+    e->el = 1;
+
+    /* 域选择：高 VA 必须走 TTBR1 */
+    uint64_t d[4];
+    CHECK(armemu_dbg_walk_dump(e, hi, d) == 0 && (d[2] & (1ull << 53)),
+          "VA39 高地址走 TTBR1，叶子描述符保留 PXN");
+    CHECK(armemu_dbg_walk_dump(e, hi, d) == 0 && (d[2] & (1ull << 54)),
+          "叶子描述符保留 UXN");
+    CHECK(armemu_dbg_walk_dump(e, hi, d) == 0 && (d[2] & (1u << 10)),
+          "叶子描述符保留 AF");
+    CHECK((d[2] & 2) == 0, "2MB 项为块描述符（bit1=0）");
+    CHECK(armemu_dbg_walk_dump(e, 0x1000, d) == 0,
+          "低 VA 走 TTBR0 域");
+
+    /* 关闭 TTBR1 后高 VA 遍历失败（域选择生效，非回落猜测） */
+    e->ttbr1_el1 = 0;
+    CHECK(armemu_dbg_walk_dump(e, hi, d) == -1, "TTBR1=0 时高 VA 遍历失败");
+    e->ttbr1_el1 = ttbr1;
+
+    /* 端到端程序一：[hi] = 模式1（块首）；[hi+0x1FFFF0] = 模式1（块内偏移） */
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x0000, 0));            /* x1 = 0xFFFFFF8000000000 */
+    emit(&p, movk(1, 1, 0x0000, 1));
+    emit(&p, movk(1, 1, 0xFF80, 2));
+    emit(&p, movk(1, 1, 0xFFFF, 3));
+    emit(&p, movz(1, 2, 0x4444, 0));            /* x2 = 0x1111222233334444 */
+    emit(&p, movk(1, 2, 0x3333, 1));
+    emit(&p, movk(1, 2, 0x2222, 2));
+    emit(&p, movk(1, 2, 0x1111, 3));
+    emit(&p, str_x(2, 1, 0));                   /* [hi] = 模式1 */
+    emit(&p, movz(1, 4, 0xFFF0, 0));            /* x4 = hi + 0x1FFFF0 */
+    emit(&p, movk(1, 4, 0x001F, 1));
+    emit(&p, movk(1, 4, 0xFF80, 2));
+    emit(&p, movk(1, 4, 0xFFFF, 3));
+    emit(&p, str_x(2, 4, 0));                   /* [hi+0x1FFFF0] = 模式1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r_block = 0, r_tail = 0;
+    memcpy(&r_block, mem + pa_block, 8);
+    memcpy(&r_tail, mem + pa_block + 0x1FFFF0, 8);
+    CHECK(r_block == 0x1111222233334444ull, "VA39 2MB 块首写入落 PA 0x200000");
+    CHECK(r_tail == 0x1111222233334444ull,
+          "VA39 块内 +0x1FFFF0 偏移正确折算到 PA 0x3FFFF0");
+
+    /* 端到端程序二：[hi+0x200000] = 模式2（L1[1] table -> L0[0] page） */
+    prog q = {0};
+    emit(&q, movz(1, 1, 0x0000, 0));            /* x1 = 0xFFFFFF8000000000 */
+    emit(&q, movk(1, 1, 0x0000, 1));
+    emit(&q, movk(1, 1, 0xFF80, 2));
+    emit(&q, movk(1, 1, 0xFFFF, 3));
+    emit(&q, movz(1, 6, 0x0020, 1));            /* x6 = 0x200000 */
+    emit(&q, 0x8B000000u | (6u << 16) | (1u << 5) | 6), /* add x6,x1,x6 */
+    emit(&q, movz(1, 5, 0x8888, 0));            /* x5 = 0x5555666677778888 */
+    emit(&q, movk(1, 5, 0x7777, 1));
+    emit(&q, movk(1, 5, 0x6666, 2));
+    emit(&q, movk(1, 5, 0x5555, 3));
+    emit(&q, str_x(5, 6, 0));                   /* [hi+0x200000] = 模式2 */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    uint64_t r_page = 0;
+    memcpy(&r_page, mem + pa_page, 8);
+    CHECK(r_page == 0x5555666677778888ull, "VA39 4KB 页写入落 PA 0x400000");
+
+    /* 边界：无效描述符（valid=0）与未映射索引均返回 -1 */
+    ((uint64_t *)(void *)mem)[l0 / 8 + 0] = pa_page | 2;   /* 清 valid 位 */
+    CHECK(armemu_dbg_walk_dump(e, hi + 0x200000ull, d) == -1,
+          "无效描述符（bit0=0）遍历失败");
+    CHECK(armemu_dbg_walk_dump(e, hi + 0x400000ull, d) == -1,
+          "未映射 L1 索引遍历失败");
+
+    /* 48-bit 边界：T1SZ=16 时遍历器切回 shift39 起点，旧 3 级树不再命中 */
+    e->tcr_el1 = 16 | (16ull << 16) | (2ull << 30);
+    CHECK(armemu_dbg_walk_dump(e, hi, d) == -1,
+          "T1SZ=16（48-bit）起点切换后旧 3 级树不再命中（边界）");
+
+    emu64_free(e);
+}
+
 int main(void) {
+    test_va_bits_walk();
     test_jit_infra();
     test_jit_exec();
     test_jit_branch();

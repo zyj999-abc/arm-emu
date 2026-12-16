@@ -369,3 +369,11 @@
 
 ## 6. 纪律（沿用）
 三实现互为基准（C 被测 / Python refmodel / clang 编码对拍）；「理论上能跑」不算完成，必须有本机可复现实测；所有改动落在本目录内；环境受限项写明替代验证。
+
+## 7. 波12 L4b 状态（2026-12-17）
+- **根因闭环**：ACK `android14-6.1` 为 VA_BITS=39（实测 tcr T0SZ=T1SZ=25、4K granule），硬件翻译 3 级、首级 shift30；模拟器 `mmu_walk_core` 硬编码 48-bit/4 级（shift39），规范高地址恒取根索引 0x1FF → fixmap/early_memremap 全部遍历失败走 legacy 回落 → `fixmap_remap_fdt` NULL → setup_machine_fdt 死循环。证据：`build/w12-diag-mmu.log`（修复前）。
+- **修复**：`core/arm64.c` 新增 `mmu_top_level()`，按 TCR.T0SZ/T1SZ 选择规范域与起点级别（≤39 三级 shift30；否则四级），块输出位宽取本级 shift；`armemu_dbg_walk_dump` 同步。双向单测 `tests/test_core.c::test_va_bits_walk` 11 项全 PASS（block/page、AF/PXN/UXN、偏移边界、无效项、域选择、48-bit 切换）。
+- **推进**：ACK 通过 `fixmap_remap_fdt`，注册 earlycon pl11，串口输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）。日志 `build/w12-boot-fix.log`。
+- **下一阻塞**：pc=`0xffffffc008342778` = `__rmqueue_pcplist+0xef8`，`brk #0x5512`（Clang UBSan trap）。调用链 workqueue_init_early→idr_alloc→radix_tree_node_alloc→kmem_cache_alloc→new_slab→__alloc_pages→get_page_from_freelist→__rmqueue_pcplist；gfp=0x52018→migratetype=3(CMA)，fallbacks[3]={0,0,0}，free_area[10].free_list[0] 三次为空后落入 abort 块（nr_free=0x6c、fl[1] 非空）。页表翻译已核实正确；需带符号 vmlinux/DWARF 或上游源码逐块比对，候选缺口含 brk#imm 异常投递语义。证据 `build/w12-diag-fault7.log`。
+- **回归**：make check 0（failures=0、asm 51/51、fpvec 842/842、enc 53/53、memguard 0）、boottest/android_check/stress 全 0；Debian 真核回归 rc=0 且 6 条 L4-REAL-USERLAND（含 /init running）。日志 `build/w12-make-check-final.log`、`build/w12-debian-regress.log`。
+- **工具**：`tools/kallsyms_extract.py`（Image 内嵌 kallsyms→System.map，N=93914）、`tools/diag_l4b_mmu.c`（TCR/回退访问/寄存器/页表 dump 探针）。
