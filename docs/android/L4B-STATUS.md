@@ -282,3 +282,74 @@ tools/kallsyms_extract.py       # 从 Image 内嵌 kallsyms 还原 System.map（
 tools/diag_l4b_mmu.c            # 波12 故障探针（TCR/sysreg/回退访问/寄存器/页表 dump）
 build/w12-*.log                 # 本波全部当次证据日志
 ```
+
+---
+
+## 10. 波13：UBSan trap 定性——三个真实模拟器语义缺陷（非内核误报）
+
+### 10.1 结论（先定性，后修复）
+
+原判「UBSan 对模拟环境误报」**不成立**。`brk #0x5512` 经 clang18 实测为
+`-fsanitize=bounds/array-bounds -fsanitize-trap` 的编码（对照编译 `brk #0x5512`
+= bounds、`#0x5501` = unreachable、`#0x5503` = div0、`#0x5514` = shift），
+内核确实走到越界路径；但根因是模拟器三条指令/寄存器语义缺陷把内核数据结构或
+控制流带偏。逐个定位并修复后，ACK 引导连续越过两个 UBSan trap 与一个
+stack-protector panic，探针 4 亿指令预算 rc=1 err=0 无陷阱。
+
+| # | 触发点（现场符号化） | UBSan/panic 表象 | 根因（模拟器） | 修复 |
+|---|---|---|---|---|
+| 1 | `__rmqueue_pcplist+0xef8`（brk#0x5512），order=1 mt=3 gfp=0x52018 | `fallbacks[3]={0,0,0}`，`free_area[10].free_list[0]` 空 → bounds trap | `bfxil w11,w9,#14,#1` 连续位域实现错误：旧码按 `(src>>imr)&((1<<(ims+1))-1)` 放到 **bit0**；正确为 `dst[imms:immr]=src[width-1:0]`。`calculate_sizes` 因此把 `allocflags` 算成 0x40018（多 `__GFP_MOVABLE`），`gfp_migratetype()`（include/linux/gfp.h：`(gfp & (__GFP_RECLAIMABLE\|__GFP_MOVABLE))>>3`）把 MOVABLE\|RECLAIMABLE 映射为 MIGRATE_HIGHATOMIC(3) | `core/arm64.c` 位域组 BFM/BFXIL 分支改为 dst 域 `[imms:immr]` 替换源低 width 位 |
+| 2 | `detect_cache_attributes+0x61c`（brk#0x5512），`cache_type_info[]` 下标 type=5 | leaf->type=5 越界（数组 3 项） | CLIDR_EL1 默认值 `0x01000025` 的 ctype1=0b101 为 ARM **保留值**（分离 I/D 应为 0b011）；`populate_cache_leaves` 直接把原始 ctype 写入 leaf->type | `core/arm64.c` 默认值改 `0x01000023`（L1=011 分离、L2=100 统一） |
+| 3 | panic `stack-protector: Kernel stack is corrupted in: kvm_init+0x2c4` | __stack_chk_fail；调用链含 `smp_call_function_single` | 逻辑立即数指令（AND/ORR/EOR）`Rd=31` 语义：clang 实测栈重对齐 `sub x9,sp,#N; and sp,x9,#~0x1f`，Rd=31 写 **SP**；旧实现按 XZR 丢弃写回 → SP 未下移，callee 复用上层帧内存覆盖已存 x29=0，返回后 fp=0 | `core/arm64.c` 逻辑立即数分支：opc!=ANDS 时用 `base_w(rd=31→SP)`；ANDS/TST 仍 XZR |
+
+### 10.2 关键证据（当次命令与日志）
+
+- 符号化与反汇编（ACK Image）：`kernel-ranchu` 为 gzip 封装，先 `gzip.decompress`
+  得裸 Image（31,545,856B）再提取：
+  解压裸 Image 后 `python3 tools/kallsyms_extract.py <raw> build/w13-ack-system.map`
+  （当次 `build/w13-kallsyms-run.log`：`OK N=93914 relbase=0xffffffc008000000`；
+  既有 `build/w12-kallsyms.txt` 同表可复用）；
+  反汇编产物 `build/w13-disasm-rmqueue-real.txt`（修正 VA→Image 偏移：
+  `off = va - 0xffffffc008000000`，实测 `0xffffffc008342778` 处字节 40 a2 2a d4）、
+  `build/w13-disasm-detect-cache.txt`、`build/w13-disasm-calcsize.txt`。
+- clang trap 编码对照：本机 `clang --target=aarch64-linux-gnu -fsanitize=bounds
+  -fsanitize-trap=bounds` 输出 `brk #0x5512`（`/tmp/ub*.c` 实验）。
+- 新探针 `tools/diag_l4b_alloc.c`（复现+取证）：`build/w13-repro-l4b.log`
+  （复现原陷阱 pc=0xffffffc008342778）；`build/w13-calc.log`/`w13-wrwatch.log`
+  （逐拍证实 `bfxil` 写入 allocflags：期望 0x40010、旧实测 0x40018）；
+  `build/w13-canary*.log`（frame canary 槽写入者定位到 smp_call_function_single）；
+  `build/w13-fpz2.log`/`w13-smpframe.log`（`and sp,x9,#mask` 后 SP 未变）。
+- 修复后引导：
+  - `build/w13-aftersp2.log` —— 探针 4e8 步预算 `[run rc=1 err=0
+    pc=ffffffc0082c3ea8]`（trace_rcu_dyntick，正常预算耗尽，无陷阱/无 panic）；
+  - `build/w13-final-boot.log` —— CLI `--max 1200000000` rc=1 err=0，
+    终止 PC=`log_write_mmio+4`（0xffffffc008705744），仍无陷阱；串口可见末行
+    `sched_clock: 32 bits at 24MHz...`（其后 timekeeping/RCU/Timer 校准长段静默）。
+
+### 10.3 双向单测（已入库 tests/test_core.c）
+
+- `test_bfm_bfxil`：BFXIL 单位置位/清零 + 宽字段 BFM + 64 位顶位 + UBFM/SBFM 回归；
+- `test_logical_sp`：`mov x9,sp; and sp,x9,#~0x1f` 写 SP、Rn=31 读零、TST 不写 SP；
+- `test_cache_sysregs` 期望 CLIDR 更新为 0x01000023。
+- `make build/test_core` + 运行 failures=0（`build/w13-test-core4.log`）。
+
+### 10.4 回归（硬性，当次命令与结果）
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| `make check` | RC=0；单元 failures=0（含新单测）、差分 asm/fpvec、编码 53/53、fdt_check、memguard failures=0、`SELFTEST PASS`/`ANDROID BOOTIMG PASS` | `build/w13-make-check.log` |
+| `make diff`（显式复跑） | RC=0；asm 51/51、fpvec 842/842（interp+JIT vs ref，jit_fail=0） | `build/w13-diff.log` |
+| `make android_check`（显式复跑） | RC=0；`SELFTEST PASS` + `ANDROID BOOTIMG PASS` | `build/w13-android-check.log` |
+| `make boottest` | BOOTTEST PASS + PARSE-ONLY PASS | `build/w13-boottest.log` |
+| `python3 tools/stress.py` | 4/4 PASS（smc_selfmod/cache_storm/undef/async） | `build/w13-stress.log` |
+| Debian 真核回归 `python3 tools/boot_run.py --jit 0 --max 3000000000` | rc=1 err=0（预算耗尽）；串口 5 条 `L4-REAL-USERLAND`，含 `/init is running on armemu`；尾部 `Attempted to kill init`（PID1 正常退出语义，非回归） | `build/w13-debian.log` |
+
+对照波12：`make check`/`boottest`/`android_check`/stress 与 Debian 用户态链路一致，无回退。
+
+### 10.5 风险与下一阻塞
+
+- CLIDR/CCSIDR 仅为单 CPU 静态模型，`cache_type_info`/sysfs 拓扑以本次为准；
+  若后续启用多核/热插拔需补 per-CPU cacheinfo。
+- 逻辑立即数 SP 语义仅覆盖 AND/ORR/EOR Rd=31；移位/乘法等 Rd=31 仍为 XZR（正确）。
+- 本波 1.2e9 预算内未再遇到阻塞；下一阻塞需继续加大预算（≥2e9）观测，
+  当前已知最深执行点 `log_write_mmio+4`（printk/ring-buffer MMIO 路径）。

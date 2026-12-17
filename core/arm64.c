@@ -1281,7 +1281,7 @@ emu64 *emu64_new(size_t mem_size) {
     REG("clidr_el1",       0xD5390020u, 0, &e->clidr_el1);
     REG("ccsidr_el1",      0xD5390000u, 0, &e->ccsidr_el1);
     REG("csselr_el1",      0xD53A0000u, 0xD51A0000u, &e->csselr_el1);
-    e->clidr_el1 = 0x01000025ull;   /* L1=101(分离 I+D) | L2=100(统一) | LoC=1 */
+    e->clidr_el1 = 0x01000023ull;   /* L1=011(分离 I+D) | L2=100(统一) | LoC=1 */
     e->ctr_el0 = 0x8444C004ull;     /* Cortex-A72：D/I minLine=64B，PIPT */
     e->csselr_el1 = 0;
     e->ccsidr_el1 = 0x7E01Aull;     /* L1D：64B line，4 路，64 组（32KB） */
@@ -3509,8 +3509,16 @@ static int step(emu64 *e) {
             case 3: res = a & wmask; break;   /* ANDS/TST（置标志） */
         }
         res &= mask;
-        if (opc == 3) set_flags(e, res, 0, 0, is64);
-        if (rd != 31) rd_w(e, rd, res);        /* TST（ANDS Rd=31）不写回 */
+        if (opc == 3) {
+            set_flags(e, res, 0, 0, is64);
+            if (rd != 31) rd_w(e, rd, res);    /* TST：Rd=31 为 XZR，丢弃结果 */
+        } else {
+            /* AND/ORR/EOR（立即数）：Rd=31 是 SP 而非 XZR——clang 栈重对齐
+             * 实测 `sub x9,sp,#N; and sp,x9,#~0x1f`。旧实现按 XZR 丢弃写回，
+             * 令 smp_call_function_single 栈指针未下移、复用/覆盖上层帧的
+             * 已存 x29，返回调用者时 __stack_chk_fail。 */
+            base_w(e, rd, res);
+        }
         e->pc = next; return 0;
     }
 
@@ -3525,7 +3533,7 @@ static int step(emu64 *e) {
         uint64_t m = (w == 64) ? ~0ull : 0xFFFFFFFFull;
         uint64_t src = rd_r(e, rn) & m;
         uint64_t dst = rd_r(e, rd) & m;
-        uint64_t res, msk = (ims == (uint32_t)(w - 1)) ? m : ((1ull << (ims + 1)) - 1);
+        uint64_t res;
         if (ims < imr) {
             /* 插入别名 UBFIZ/SBFIZ/BFI：lsb = w - immr，宽度 = imms+1。
              * clang 实测 ubfiz x1,x1,#5,#7 = UBFM #59,#6（内核 __nr_to_section
@@ -3543,15 +3551,25 @@ static int step(emu64 *e) {
                 res = (dst & ~fm) | (field << lsb);
             }
         } else {
-            /* clang 实测：UBFX #39,#9 编码为 UBFM #39,#47 —— 宽度 = imms-imr+1 */
-            uint64_t extract = (src >> imr) & ((1ull << (ims - imr + 1)) - 1);
-            if (opc == 2) {                               /* UBFM */
-                res = extract;
+            /* 连续位域：宽度 = imms-immr+1。UBFM/SBFM 取源位 [imms:immr]；
+             * BFM/BFXIL 把源的**低位 width 位**放进 dst[imms:immr]
+             * （BFXIL Xd,Xn,#lsb,#width：Xd[lsb+width-1:lsb] = Xn[width-1:0]）。
+             * 旧实现按 (src>>imr)&((1<<(imms+1))-1) 放在 bit0，位域错位且
+             * 域外 dst 位被误清——ACK calculate_sizes 的 bfxil w11,w9,#14,#1
+             * 因此算出 allocflags=0x40018（多 __GFP_MOVABLE），gfp_migratetype
+             * 映射成 MIGRATE_HIGHATOMIC 后落入分配器回退路径触发 UBSan bounds trap。 */
+            uint64_t width = (uint64_t)ims - imr + 1;
+            uint64_t fmask = (width >= 64) ? m : ((1ull << width) - 1);
+            if (opc == 2) {                               /* UBFM：源位右移后零扩展 */
+                res = (src >> imr) & fmask;
             } else if (opc == 0) {                        /* SBFM：按位域最高位符号扩展 */
+                uint64_t sfield = (src >> imr) & fmask;
                 int sbit_pos = ims - imr;
-                res = ((extract >> sbit_pos) & 1) ? (extract | (m ^ ((1ull << (sbit_pos + 1)) - 1))) : extract;
-            } else {                                      /* BFM：按位替换（imms 为绝对位位置） */
-                res = (dst & ~msk) | ((src >> imr) & msk);
+                uint64_t hi = (sbit_pos >= 63) ? m : (m ^ ((1ull << (sbit_pos + 1)) - 1));
+                res = ((sfield >> sbit_pos) & 1) ? (sfield | hi) : sfield;
+            } else {                                      /* BFM/BFXIL：dst 域内替换 */
+                uint64_t dm = (width >= 64) ? m : (fmask << imr);
+                res = (dst & ~dm & m) | ((src & fmask) << imr);
             }
         }
         rd_w(e, rd, res & mask);

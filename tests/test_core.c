@@ -1285,7 +1285,7 @@ static void test_cache_sysregs(void) {
     emit_exit(&p);
     CHECK(emu64_load(e, p.buf, p.n, ENTRY) == 0, "载入 cache MRS 程序");
     CHECK(emu64_run(e, ENTRY, 100) == 0, "MRS CLIDR/CTR/REVIDR/PFR1/ISAR2 执行通过（不再 err=1）");
-    CHECK(emu64_reg(e, 1) == 0x01000025ull, "CLIDR_EL1 = L1分离+L2统一+LoC=1");
+    CHECK(emu64_reg(e, 1) == 0x01000023ull, "CLIDR_EL1 = L1分离(ctype3)+L2统一(ctype4)+LoC=1");
     CHECK(emu64_reg(e, 2) == 0x8444C004ull, "CTR_EL0 = Cortex-A72 实测值");
     CHECK(emu64_reg(e, 3) == 0, "REVIDR_EL1 = 0（基线实现）");
     CHECK(emu64_reg(e, 4) == 0, "ID_AA64PFR1 = 0（无扩展特性）");
@@ -3341,6 +3341,92 @@ static void test_bfi_top(void) {
     emu64_free(e);
 }
 
+static void test_logical_sp(void) {
+    printf("== test_logical_sp\n");
+    /* AND/ORR/EOR（立即数）的 Rd=31 是 SP：clang 栈重对齐实测
+     * `sub x9,sp,#N; and sp,x9,#~0x1f`。旧实现按 XZR 丢弃写回，
+     * smp_call_function_single 栈指针不下移、复用上层帧内存，
+     * 返回时把已存 x29 覆盖为 0 → __stack_chk_fail。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emu64_set_sp(e, 0x12345679ull);
+    emit(&p, 0x910003E9u);                 /* mov x9, sp（ADD imm #0） */
+    emit(&p, 0x927BE93Fu);                 /* and sp, x9, #~0x1f */
+    emit(&p, movz(1, 21, 0x8000, 0));
+    emit(&p, 0x924007E0u);                 /* and x0, xzr, #3：Rn=31 仍读 XZR */
+    emit(&p, str_x(0, 21, 0));
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, 0xF240083Fu);                 /* tst x1,#7：Rd=31 不得写 SP */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r0;
+    memcpy(&r0, emu64_mem(e) + 0x8000, 8);
+    CHECK(emu64_sp(e) == 0x12345660ull, "and sp,x9,#~0x1f 写 SP（栈重对齐）");
+    CHECK(r0 == 0, "and x0,xzr,#3：逻辑立即数 Rn=31 读零寄存器");
+    CHECK(emu64_sp(e) == 0x12345660ull, "tst（ANDS Rd=31）不写 SP");
+    emu64_free(e);
+}
+
+static void test_bfm_bfxil(void) {
+    printf("== test_bfm_bfxil\n");
+    /* BFM/BFXIL 连续位域（imms>=immr）：dst[imms:immr] = src[width-1:0]，
+     * width=imms-immr+1；不得右移源、也不得把字段放在 bit0。
+     * ACK calculate_sizes 的 bfxil w11,w9,#14,#1 即此形态。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x8000, 0));
+    /* 正向：src bit0=0 → dst bit14 清零，域外保留 */
+    emit(&p, movz(1, 0, 0x4000, 0));       /* w0 = 1<<14 */
+    emit(&p, movz(1, 1, 0, 0));            /* w1 = 0 */
+    emit(&p, 0x330E3820u);                 /* bfxil w0,w1,#14,#1 */
+    emit(&p, str_x(0, 21, 0));
+    /* 反向：src bit0=1 → dst bit14 置位 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, 0x330E3820u);                 /* bfxil w0,w1,#14,#1 */
+    emit(&p, str_x(0, 21, 8));
+    /* 宽字段：dst[9:4] = src[5:0]；w0=0xFFFFFFFF,w1=0xFFFFFFC0? 用 movk 装载 */
+    emit(&p, movz(1, 0, 0xFFFF, 0));
+    emit(&p, movk(1, 0, 0xFFFF, 1));
+    emit(&p, movk(1, 0, 0xFFFF, 2));
+    emit(&p, movk(1, 0, 0xFFFF, 3));       /* w0 = 0xFFFFFFFF */
+    emit(&p, movz(1, 1, 0x00C0, 0));
+    emit(&p, movk(1, 1, 0x00FF, 1));       /* w1 = 0xFFC0（低 6 位 = 0） */
+    emit(&p, 0x33042420u);                 /* bfm w0,w1,#4,#9 → 清 dst[9:4] */
+    emit(&p, str_x(0, 21, 16));
+    /* 64 位顶位：bfxil x0,x1,#63,#1 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, 0xB37FFC20u);                 /* bfxil x0,x1,#63,#1 */
+    emit(&p, str_x(0, 21, 24));
+    /* UBFM/SBFM 连续分支不变（回归）：ubfm w0,w1,#4,#9 = (w1>>4)&0x3F */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, movz(1, 1, 0xF01, 0));        /* w1=0xF01 */
+    emit(&p, 0x53042420u);                 /* ubfm w0,w1,#4,#9 */
+    emit(&p, str_x(0, 21, 32));
+    /* sbfx w0,w1,#4,#6：6 位有符号字段，bit9=1 → -32 */
+    emit(&p, movz(1, 0, 0, 0));
+    emit(&p, movz(1, 1, 0x200, 0));
+    emit(&p, 0x13042420u);                 /* sbfx w0,w1,#4,#6 */
+    emit(&p, str_x(0, 21, 40));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t cell;
+    memcpy(&cell, emu64_mem(e) + 0x8000, 8);
+    CHECK(cell == 0, "bfxil w0,w1,#14,#1：src bit0=0 → dst bit14 清零且域外保留");
+    memcpy(&cell, emu64_mem(e) + 0x8008, 8);
+    CHECK(cell == 0x4000, "bfxil w0,w1,#14,#1：src bit0=1 → dst bit14 置位");
+    memcpy(&cell, emu64_mem(e) + 0x8010, 8);
+    CHECK((uint32_t)cell == 0xFFFFFC0F, "bfm w0,w1,#4,#9：dst[9:4]=src[5:0]=0，域外保留");
+    memcpy(&cell, emu64_mem(e) + 0x8018, 8);
+    CHECK(cell == 0x8000000000000000ull, "bfxil x0,x1,#63,#1：顶位置位");
+    memcpy(&cell, emu64_mem(e) + 0x8020, 8);
+    CHECK((uint32_t)cell == ((0xF01u >> 4) & 0x3F), "ubfm w0,w1,#4,#9 回归");
+    memcpy(&cell, emu64_mem(e) + 0x8028, 8);
+    CHECK((uint32_t)cell == 0xFFFFFFE0u, "sbfx w0,w1,#4,#6：负字段符号扩展");
+    emu64_free(e);
+}
+
 static void test_adc_sbc(void) {
     printf("== test_adc_sbc\n");
     emu64 *e = mk();
@@ -4223,6 +4309,8 @@ int main(void) {
     test_regoff64();
     test_adc_sbc();
     test_bfi_top();
+    test_bfm_bfxil();
+    test_logical_sp();
     test_ldtr_sttr();
     test_el0_fault();
     test_wnr();

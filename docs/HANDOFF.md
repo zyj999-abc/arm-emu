@@ -24,6 +24,14 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-17 · **波13：ACK `__rmqueue_pcplist` UBSan trap 收口——三个模拟器语义缺陷**。
+  ① **定性（推翻"误报"假设）**：`brk #0x5512` = clang `-fsanitize=bounds -fsanitize-trap` 编码（本机对照实验），内核确实越界；根因是模拟器把内核带到越界路径。原阻塞 pc=`__rmqueue_pcplist+0xef8`（反汇编 `build/w13-disasm-rmqueue-real.txt`，VA→Image 偏移 `va-0xffffffc008000000`）。
+  ② **缺陷1（BFM/BFXIL 连续位域）**：`bfxil w11,w9,#14,#1` 旧实现 `(src>>imr)&((1<<(ims+1))-1)` 放到 bit0；正确 `dst[imms:immr]=src[width-1:0]`。现场 `calculate_sizes` 期望 allocflags=0x40010、实测 0x40018（多 __GFP_MOVABLE）；gfp_migratetype()（本镜像 include/linux/gfp.h 按位打包）映射成 MIGRATE_HIGHATOMIC(3) → fallbacks 行 {0,0,0} → bounds trap。修复后新_slab gfp=0x12010、mt=2。
+  ③ **缺陷2（CLIDR_EL1 默认值含保留 ctype）**：0x01000025 的 ctype1=0b101 为 ARM 保留（分离 I/D 应为 0b011），`populate_cache_leaves` 写出 leaf->type=5，`detect_cache_attributes` 索引 `cache_type_info[]`（3 项）触发 bounds trap。改默认值 0x01000023。
+  ④ **缺陷3（逻辑立即数 Rd=31=SP）**：clang 栈重对齐 `and sp,x9,#~0x1f`；旧实现按 XZR 丢弃写回 → `smp_call_function_single` SP 不下移、callee 帧覆盖上层已存 x29 → `__stack_chk_fail` panic（现场 frame-canary 槽写入者定位，`build/w13-smpframe.log`）。修复 AND/ORR/EOR Rd=31 写 SP，ANDS/TST 仍 XZR。
+  ⑤ **推进**：修复后探针 4e8 步 `[run rc=1 err=0 pc=ffffffc0082c3ea8]`（trace_rcu_dyntick）；CLI `--max 1.2e9` rc=1 err=0，终止 PC=`log_write_mmio+4`（无陷阱/无 panic），串口可见末行 `sched_clock: 32 bits at 24MHz...`（其后长段静默）。证据 `build/w13-aftersp2.log`、`build/w13-final-boot.log`。
+  ⑥ **单测/回归**：`tests/test_core.c::test_bfm_bfxil`、`test_logical_sp`（双向）+ CLIDR 期望更新，failures=0（`build/w13-test-core4.log`）；`make check` RC=0（`build/w13-make-check.log`），boottest/stress/Debian 真核复跑见 `build/w13-{boottest,stress,debian}.log`。
+  ⑦ **下一阻塞**：1.2e9 预算内未再遇阻塞；最深执行点 `log_write_mmio+4`。下轮需 ≥2e9 预算继续观测 timekeeping/RCU/Timer 校准之后的首个卡点。
 - 2026-12-17 · **波10：virtio-net 设备 + 宿主用户态后端（D1 网络环）**。
   ① **transport（`core/virtio.{h,c}`）**：按 `include/uapi/linux/virtio_mmio.h` 实现 modern(v2) net 槽最小寄存器组（QueueSel/NumMax=256/Num/Ready、Desc=0x080、Avail=0x090、Used=0x0A0、Notify、ISR 读清/ACK、Status、ConfigGeneration、Config）。特征 `VIRTIO_NET_F_MAC(bit5)`+`STATUS(bit16)`+`VIRTIO_F_VERSION_1(bit32)`；FEATURES_OK 校验子集，失败清位并置 FAILED；复位清队列/协商/待注入帧。RX/TX 描述符链拼接，used ring 回写（TX len=0、RX len=写入字节），ISR bit0→GIC48 电平注入。**两处真核纠偏**：MAC 位为 5 而非 0（bit0=CSUM，误发破坏校验和语义）；VERSION_1 下净荷前缀是 12B `virtio_net_hdr_v1`（反汇编 `virtnet_probe` 证实由 features 选择），非 10B。blk/console 槽仍占位（未注册 MMIO，真核报 Wrong magic value，不误触发）。
   ② **后端（`core/virtio_net.c`）**：进程内用户态 NIC/NAT（对宿主仅普通 UDP/TCP socket；无 root/TAP/raw，等价设计 D 的用户态实现）。ARP 代理、ICMP echo 代答（gw）、UDP NAT（32 流）、TCP 中继（出站 + 入站 listen，16 会话；guest 侧最小 TCP 状态机自分配 ISN、双向字节泵）。约定发往 gw `10.0.2.2` 的流量重定向到宿主 loopback；`listen_port` 默认关。开关经 `armemu_machine_cfg` / `virtio_net_cfg`，dbg `net.*`/`netbe.*`。
