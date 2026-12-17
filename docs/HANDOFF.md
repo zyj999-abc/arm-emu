@@ -557,3 +557,31 @@
   RC=0（详见 `docs/android/L4B-STATUS.md` §16.5）；Debian 真核 `--jit 0 --max 2e9`
   见 `build/w19-debian-regress.log`（去时间戳串口与基线逐行一致）。
 - **风险/未建模**：承波18 各项；LD*R 仅 load 族；USHLL 的 Rn==Rd 专门用例未做。
+
+## 13. 波20 L4b 状态（2026-12-18）
+
+- **根因闭环（符号解析失败）【实测】**：`mem_read/mem_write` 只按访问基址翻译一次，
+  随后线性读写 `e->mem[addr+i]`；AArch64 非对齐访问跨 4K 页边界时硬件会逐页拆分，
+  模拟器未拆。文件映射的相邻虚拟页对应物理不连续的 page cache 页，于是 linker 读
+  init `.dynstr` 的 `_ZN7android4base17G…`（`G` 在页尾 0xfff）时把下一虚拟页的
+  `et` 读成物理邻页首两字节 `e0 03`，符号名污染 → `cannot locate symbol` →
+  init `exit_group` → panic `exitcode=0x100`（原停点见 `build/w19-android-full3.log`）。
+- **字节证据**：干净副本 PA=`0x601E3FED`（与文件 0x6fed 逐字节一致）；污染页
+  PA=`0x60201000`（内容与文件页 0x6000 一致、仅跨页部分被邻页污染）；第一读坏偏移
+  = 符号内 +19/+20；写入者 = EL0 8B load PC=`0x7ff7fa49d4`（VA=`0x5555556ffa`），
+  另两条同族 PC=`0x7ff7fa4784`/`0x7ff7fa49d0`（`build/w20-diag1.err`/`w20-diag11.err`）。
+- **修复**：`core/arm64.c` mem_read/mem_write 顶部跨页逐段递归（MMU 开启且
+  `(va&0xfff)+bytes>0x1000`），覆盖解释器/JIT/NEON/原子/DC ZVA；单测
+  `test_cross_page_mem_w20`（读/写按页落盘、邻页哨兵、第二页缺页 FAR/注入）。
+- **linker 通过**：重跑 GSI 无 `CANNOT LINK`/`cannot locate`，串口推进到 libc
+  SIGILL；继续推进式补齐 3 个 ISA 缺口——LD1/ST1 多结构 size 门（`.2d/.1d`）、
+  SHL 立即数、INS/MOV(element)（均含 clang/capstone 编码基准+双向单测）。
+- **新阻塞**：`pmull v16.8h,v16.8b,v3.8b`=0x0E23E210 @0x7febf53cec（加密指令簇，
+  推断 libcrypto/AVB 路径），property 初始化/init 第二段/zygote 未达。
+- **回归**：`make check` RC=0（test_core failures=0、fpvec 941/941）、
+  `make boottest`/`make android_check`/stress RC=0；Debian 真核 `--jit 0 --max 2e9`
+  见 `build/w20-debian-regress.log`（去时间戳串口与基线比对）。
+- **工具**：`tools/diag_w20_sym.c`（停机扫描/跨页直方图/代码窗 dump）；
+  日志 `build/w20-android-full{,2,3,4}.log`、`build/w20-diag*.err`。
+- **风险**：PMULL/PMULL2/AES/SHA 未实现；跨页 store 的部分副作用顺序未做双向用例；
+  INS(element) 仅 Q=1；SLI/SSHR/SRSHR/UMOV/SMOV 未实现；承波19 权限细化未建模。

@@ -5325,6 +5325,279 @@ static void test_simd_mla_w19(void) {
     emu64_free(e);
 }
 
+static void test_cross_page_mem_w20(void) {
+    printf("== test_cross_page_mem_w20\n");
+    /* 波20：非对齐访问跨 4K 页边界必须逐页翻译。构造两个 VA 页映射到
+     * 物理不连续页（VA 0x5000→PA 0x6000，VA 0x6000→PA 0x9000），并在
+     * PA 0x7000（VA 页的物理邻页）放哨兵；旧实现按基址翻译后线性读，
+     * 跨页部分会取到哨兵字节。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x5ffc, 0));        /* x1 = 跨页地址 */
+    emit(&p, ldr_x(2, 1, 0));               /* ldr x2,[x1] 跨页读 */
+    emit(&p, movz(1, 4, 0x4000, 0));        /* scratch */
+    emit(&p, str_x(2, 4, 0));
+    emit(&p, movz(1, 3, 0x0718, 0));
+    emit(&p, movk(1, 3, 0xE5F6, 1));
+    emit(&p, movk(1, 3, 0xC3D4, 2));
+    emit(&p, movk(1, 3, 0xA1B2, 3));       /* x3 = 0xA1B2C3D4E5F60718 */
+    emit(&p, str_x(3, 1, 0));               /* 跨页写 */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;   /* 代码 RW user */
+    l3[(0x4000 >> 12) & 0x1FF] = 0x4000 | 0x40 | 0x1;   /* scratch RW user */
+    l3[(0x5000 >> 12) & 0x1FF] = 0x6000 | 0x40 | 0x1;   /* → PA 0x6000 */
+    l3[(0x6000 >> 12) & 0x1FF] = 0x9000 | 0x40 | 0x1;   /* → PA 0x9000 */
+    /* A 页尾 4 字节 + B 页首 4 字节组成期望值；邻页 0x7000 全哨兵 */
+    e->mem[0x6ffc] = 0x44; e->mem[0x6ffd] = 0x33;
+    e->mem[0x6ffe] = 0x22; e->mem[0x6fff] = 0x11;
+    for (int i = 0; i < 8; i++) e->mem[0x9000 + i] = 0;
+    e->mem[0x9000] = 0x88; e->mem[0x9001] = 0x77;
+    e->mem[0x9002] = 0x66; e->mem[0x9003] = 0x55;
+    memset(e->mem + 0x7000, 0xFF, 16);      /* 物理邻页哨兵 */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    uint64_t got = 0;
+    memcpy(&got, e->mem + 0x4000, 8);
+    CHECK(got == 0x5566778811223344ull,
+          "跨页 8B 读：A 页尾 + B 页首（不得取物理邻页哨兵）");
+    CHECK(e->mem[0x9004] == 0 && e->mem[0x9007] == 0,
+          "跨页 8B 读/写未越出 8 字节窗口");
+    CHECK(e->mem[0x6ffc] == 0x18 && e->mem[0x6fff] == 0xE5 &&
+          e->mem[0x9000] == 0xD4 && e->mem[0x9003] == 0xA1,
+          "跨页 8B 写：按页拆分落两页（A 低半/B 高半）");
+    CHECK(e->mem[0x7000] == 0xFF && e->mem[0x7001] == 0xFF,
+          "跨页写不污染物理邻页");
+    emu64_free(e);
+
+    /* 反向：第二页缺页 → 跨页读必须在第二页注入数据中止（不得静默读邻页） */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 1, 0x5ffc, 0));
+    emit(&p, ldr_x(2, 1, 0));
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;
+    l3[(0x5000 >> 12) & 0x1FF] = 0x6000 | 0x40 | 0x1;   /* 只有 A 页 */
+    memset(e->mem + 0x7000, 0xFF, 16);
+    v = (prog){0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "跨页读到缺页的第二页 → 异常落到 EL1");
+    CHECK(e->far_el1 == 0x6000, "FAR_EL1 = 第二页 VA（0x6000）");
+    CHECK((e->esr_el1 & 0x3f) == 0x24 || ((e->esr_el1 >> 26) & 0x3f) == 0x24,
+          "ESR_EL1 EC=0x24 数据中止");
+    emu64_free(e);
+}
+
+static void test_simd_ld1_multi_w20(void) {
+    printf("== test_simd_ld1_multi_w20\n");
+    /* 波20：LD1/ST1 多结构的 size 位此前被译码门固定为 0，.2d（size=3）与
+     * .1d 落未定义。结构宽度恒等于寄存器宽，这里双向锁 .2d 4-reg 与 .1d。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 10, 0x8000, 0));        /* x10 = src */
+    emit(&p, movz(1, 1, 0x8100, 0));         /* x1 = dst */
+    emit(&p, 0x4C402D52u);                   /* ld1 {v18.2d,v19.2d,v20.2d,v21.2d},[x10] */
+    emit(&p, 0x3C800032u);                   /* stur q18,[x1] */
+    emit(&p, 0x3C810033u);                   /* stur q19,[x1,#16] */
+    emit(&p, 0x3C820034u);                   /* stur q20,[x1,#32] */
+    emit(&p, 0x3C830035u);                   /* stur q21,[x1,#48] */
+    emit(&p, movz(1, 10, 0x8200, 0));
+    emit(&p, 0x4C002D52u);                   /* st1 {v18.2d,v19.2d,v20.2d,v21.2d},[x10] */
+    emit_exit(&p);
+    for (int i = 0; i < 64; i++) e->mem[0x8000 + i] = (uint8_t)(i * 7 + 1);
+    memset(e->mem + 0x8100, 0, 64);
+    memset(e->mem + 0x8200, 0, 64);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, e->mem + 0x8000, 64) == 0,
+          "ld1 .2d 4-reg：四寄存器整宽加载");
+    CHECK(memcmp(e->mem + 0x8200, e->mem + 0x8000, 64) == 0,
+          "st1 .2d 4-reg：整宽写回");
+    emu64_free(e);
+
+    /* Q=0 size=3（.1d）：每寄存器低 8 字节、高 8 字节清零 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 10, 0x8000, 0));
+    emit(&p, movz(1, 1, 0x8100, 0));
+    emit(&p, 0x0C402D56u);                   /* ld1 {v22.1d,v23.1d,v24.1d,v25.1d},[x10] */
+    emit(&p, 0x3C800036u);                   /* stur q22,[x1] */
+    emit(&p, 0x3C810037u);
+    emit(&p, 0x3C820038u);
+    emit(&p, 0x3C830039u);
+    emit_exit(&p);
+    for (int i = 0; i < 64; i++) e->mem[0x8000 + i] = (uint8_t)(i * 5 + 3);
+    memset(e->mem + 0x8100, 0xFF, 64);
+    run_prog(e, &p, 1);
+    int ok = 1;
+    for (int r = 0; r < 4; r++) {
+        if (memcmp(e->mem + 0x8100 + r * 16, e->mem + 0x8000 + r * 8, 8) != 0)
+            ok = 0;
+        for (int k = 8; k < 16; k++)
+            if (e->mem[0x8100 + r * 16 + k] != 0) ok = 0;
+    }
+    CHECK(ok, "ld1 .1d 4-reg：低 8 字节装载、高 8 字节清零");
+    emu64_free(e);
+}
+
+static void test_simd_shl_imm_w20(void) {
+    printf("== test_simd_shl_imm_w20\n");
+    /* 波20：linker 通过后 init 停点 shl v19.2d,v19.2d,#57=0x4F795673。
+     * 正向 .2d #63；反向 Q=0 .8b 高 64 位清零、按 lane 截断。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));        /* src */
+    emit(&p, movz(1, 2, 0x8100, 0));        /* dst */
+    e->mem[0x8000] = 0x01;
+    e->mem[0x8008] = 0x80;                  /* lane1 = 0x8000000000000000 */
+    emit(&p, 0x3DC0002Bu);                  /* ldr q11,[x1] */
+    emit(&p, 0x4F7F556Au);                  /* shl v10.2d,v11.2d,#63 */
+    emit(&p, 0x3D80004Au);                  /* str q10,[x2] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t lo = 0, hi = 0;
+    memcpy(&lo, e->mem + 0x8100, 8);
+    memcpy(&hi, e->mem + 0x8108, 8);
+    CHECK(lo == 0x8000000000000000ull && hi == 0,
+          "shl v10.2d,v11.2d,#63：lane0=1<<63、lane1 移出截断为 0");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x0081, 0));        /* w4 = 0x81 */
+    emit(&p, 0x0E010C85u);                  /* dup v5.8b,w4 */
+    emit(&p, 0x0F0A54A5u);                  /* shl v5.8b,v5.8b,#2 */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800045u);                  /* str q5,[x2]（Rn=2 Rt=5） */
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xFF, 16);
+    run_prog(e, &p, 1);
+    int ok = 1;
+    for (int i = 0; i < 8; i++)
+        if (e->mem[0x8100 + i] != 0x04) ok = 0;   /* 0x81<<2 = 0x204 → 低 8 位 0x04 */
+    for (int i = 8; i < 16; i++)
+        if (e->mem[0x8100 + i] != 0) ok = 0;      /* Q=0 高 64 位清零 */
+    CHECK(ok, "shl v5.8b,v5.8b,#2：按 lane 截断且高 64 位清零");
+    emu64_free(e);
+}
+
+static void test_simd_inse_w20(void) {
+    printf("== test_simd_inse_w20\n");
+    /* 波20：linker 过后 init 停点 mov v4.d[0],v3.d[1]=0x6E084464。
+     * 编码由 clang/capstone 全索引对拍拟合；此处锁 .d/.b/.h/.s 与
+     * 「其余 lane 保持」语义。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));        /* src */
+    emit(&p, movz(1, 2, 0x8100, 0));        /* dst */
+    e->mem[0x8000 + 0] = 0x11; e->mem[0x8008] = 0x22;
+    memset(e->mem + 0x8000, 0x11, 8);
+    memset(e->mem + 0x8008, 0x22, 8);
+    emit(&p, 0x3DC00023u);                  /* ldr q3,[x1] */
+    emit(&p, movz(1, 4, 0x00AA, 0));
+    emit(&p, 0x4E010C84u);                  /* dup v4.16b,w4（全 0xAA） */
+    emit(&p, 0x6E084464u);                  /* mov v4.d[0],v3.d[1] */
+    emit(&p, 0x3D800044u);                  /* str q4,[x2]（Rn=2 Rt=4） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    int ok = 1;
+    for (int i = 0; i < 8; i++)
+        if (e->mem[0x8100 + i] != 0x22) ok = 0;   /* dest lane0 = src lane1 */
+    for (int i = 8; i < 16; i++)
+        if (e->mem[0x8100 + i] != 0xAA) ok = 0;   /* dest lane1 保持 */
+    CHECK(ok, "mov v4.d[0],v3.d[1]：整宽 lane 拷贝、其余 lane 保持");
+    emu64_free(e);
+
+    /* .b/.h/.s：v6 预置 0x5A，从 v5 拷入指定 lane，其余保持 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x005A, 0));
+    emit(&p, 0x4E010C86u);                  /* dup v6.16b,w4 */
+    emit(&p, movz(1, 1, 0x8000, 0));
+    for (int i = 0; i < 16; i++) e->mem[0x8000 + i] = (uint8_t)(0xA0 + i);
+    emit(&p, 0x3DC00025u);                  /* ldr q5,[x1] */
+    emit(&p, 0x6E0F2CA6u);                  /* mov v6.b[7],v5.b[5] */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800046u);                  /* str q6,[x2]（Rn=2 Rt=6） */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint8_t got[16];
+    memcpy(got, e->mem + 0x8100, 16);
+    int okb = got[7] == 0xA5;
+    for (int i = 0; i < 16; i++)
+        if (i != 7 && got[i] != 0x5A) okb = 0;
+    CHECK(okb, "mov v6.b[7],v5.b[5]：字节 lane 拷贝、其余保持");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x005A, 0));
+    emit(&p, 0x4E010C86u);                  /* dup v6.16b,w4 */
+    emit(&p, movz(1, 1, 0x8000, 0));
+    for (int i = 0; i < 16; i++) e->mem[0x8000 + i] = (uint8_t)(0xA0 + i);
+    emit(&p, 0x3DC00025u);                  /* ldr q5,[x1] */
+    emit(&p, 0x6E0E24A6u);                  /* mov v6.h[3],v5.h[2] */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800046u);                  /* str q6,[x2] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    memcpy(got, e->mem + 0x8100, 16);
+    uint16_t h3;
+    memcpy(&h3, got + 6, 2);
+    int okh = h3 == 0xA5A4;
+    for (int i = 0; i < 16; i++)
+        if ((i < 6 || i > 7) && got[i] != 0x5A) okh = 0;
+    if (!okh) { fprintf(stderr, "[dbg h] h3=%x okh=%d",h3,okh); for (int i=0;i<16;i++) fprintf(stderr,"%02x",got[i]); fprintf(stderr,"\n"); }
+    CHECK(h3 == 0xA5A4 && okh, "mov v6.h[3],v5.h[2]：半字 lane 拷贝、其余保持");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x005A, 0));
+    emit(&p, 0x4E010C86u);                  /* dup v6.16b,w4 */
+    emit(&p, movz(1, 1, 0x8000, 0));
+    for (int i = 0; i < 16; i++) e->mem[0x8000 + i] = (uint8_t)(0xA0 + i);
+    emit(&p, 0x3DC00025u);                  /* ldr q5,[x1] */
+    emit(&p, 0x6E1424A6u);                  /* mov v6.s[2],v5.s[1] */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800046u);                  /* str q6,[x2] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    memcpy(got, e->mem + 0x8100, 16);
+    uint32_t s2;
+    memcpy(&s2, got + 8, 4);
+    int oks = s2 == 0xA7A6A5A4u;
+    for (int i = 0; i < 16; i++)
+        if ((i < 8 || i > 11) && got[i] != 0x5A) oks = 0;
+    if (!oks) { fprintf(stderr, "[dbg s] s2=%x oks=%d",s2,oks); for (int i=0;i<16;i++) fprintf(stderr,"%02x",got[i]); fprintf(stderr,"\n"); }
+    CHECK(s2 == 0xA7A6A5A4u && oks, "mov v6.s[2],v5.s[1]：字 lane 拷贝、其余保持");
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -5413,6 +5686,10 @@ int main(void) {
     test_simd_and_bic_imm();
     test_simd_addp();
     test_ldtr_sttr_highva();
+    test_cross_page_mem_w20();
+    test_simd_ld1_multi_w20();
+    test_simd_shl_imm_w20();
+    test_simd_inse_w20();
     test_simd_ushr();
     test_simd_ldst_post();
     printf("----\nfailures = %d\n", failures);

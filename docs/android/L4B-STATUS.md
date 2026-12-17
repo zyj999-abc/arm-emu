@@ -1043,3 +1043,101 @@ build/w19-make-{check3,diff3}.log / w19-boottest.log / w19-android-check2.log / 
   但未做 Rn==Rd 专门用例。
 - 承波18：PSTATE.PAN、APTable/XNTable/PXNTable 继承、AF、指令取指权限、
   指令中止同 EL 向量、高半 EL1+ legacy 回落等仍未建模。
+
+---
+
+## 17. 波20：清除 Android 动态链接符号解析失败（本波）
+
+### 17.1 结论（先定性）
+
+- **根因【实测】**：`mem_read/mem_write` 对**跨 4K 页边界的非对齐访问只翻译基址一次**，
+  随后按线性物理地址连续读写。AArch64 允许非对齐访问，硬件在页边界处自动拆分；
+  当 VMA 相邻虚拟页映射到**物理不连续**的 page cache 页时，模拟器读到邻页字节。
+  Android linker 读取 `/system/bin/init` `.dynstr` 中
+  `_ZN7android4base17GetExecutablePathEv`（`G` 恰在文件页 0x6000 的最后一字节
+  0xfff），后续 `et` 被下一物理页首字节 `e0 03` 覆盖，符号名变成
+  `_ZN7android4base17G\xe0\x03ExecutablePathEv`，哈希比较失败 → `cannot locate
+  symbol` → init `exit_group` → panic `exitcode=0x100`。
+- **修复**：`core/arm64.c` 的 `mem_read/mem_write` 顶部新增跨页拆分（按 4K 逐段
+  递归翻译+权限校验），覆盖解释器、JIT load/store helper、NEON/原子/DC ZVA 全部
+  访存路径；新增双向单测 `test_cross_page_mem_w20`（读/写/第二页缺页）。
+- **linker 已通过**：修复后重跑 GSI，`CANNOT LINK EXECUTABLE` 与
+  `cannot locate symbol` 不再出现，init 进入 libc/libcrypto 执行流，串口推进到
+  `[8.604838] libc: Fatal signal 4 (SIGILL), ILL_ILLOPC`（新阻塞为指令缺口）。
+- **顺带补齐推进链上 3 个 ISA 缺口**（均由 linker 通过后的下一停点实测驱动，
+  含 clang/capstone 编码基准 + 双向单测）：LD1/ST1 多结构任意 size
+  （`.2d/.1d`）、SHL 立即数（`.2d/.8b`）、INS/MOV(element)（`.d/.b/.h/.s`）。
+
+### 17.2 字节对照与第一读坏点（实测）
+
+镜像侧对照（debugfs 只读提取，未改动 `tools/assets/gsi-system.img`）：
+- `init` 文件偏移 0x6fed 起 `_ZN7android4base17GetExecutablePathEv`（37B，
+  0x6fed+0x12=0x7000 即 `et` 位于下一页首两字节）。
+- 模拟器停机后扫描 guest RAM（`build/w20-diag1.err`）：
+  - **干净副本** PA=`0x601E3FED`：`_ZN7android4base17GetExecutablePathEv`
+    （其后为 `_ZNSt3__19to_stringEi`，与文件一致）——映射页本身未被改写；
+  - **污染副本** PA=`0x60201FED`：`...31 37 47 e0 03 ...`；该页 PA
+    `0x60201000` 与文件页 0x6000 逐字节一致，`G`(0x47) 在页尾 0xfff；
+  - 被打印的错误串拷贝 PA=`0x6022D6CF`：`...17 47 e0 03 45 78...`。
+- **第一个读坏偏移**：符号内偏移 **+19**（期望 `0x65 'e'`，实得 `0xe0`），
+  +20（期望 `0x74 't'`，实得 `0x03`）。
+- **写入者**（`[hist]` 跨页直方图，`build/w20-diag11.err`）：EL0 三条 8B 非对齐
+  load 跨页，其中 **PC=`0x7ff7fa49d4`**、VA=`0x5555556ffa`→PA=`0x60201ffa`
+  的加载返回 `61 73 65 31 37 47 e0 03`（末 2 字节来自物理邻页 `0x60202000`），
+  与其后的字节级/8B 循环拼接恰好构成被打印的 `...G\xe0\x03Executable...`；
+  另两条同族停点 PC=`0x7ff7fa4784`/`0x7ff7fa49d0`（VA=`0x5555556ffd`）。
+
+### 17.3 修复与单测
+
+```
+core/arm64.c     # mem_read/mem_write 跨页拆分（波20 根因修复）
+tests/test_core.c# test_cross_page_mem_w20：跨页 8B 读/写按页落盘、物理邻页哨兵不污染、
+                 #   第二页缺页时 FAR=第二页 VA 且注入数据中止
+```
+修复语义：仅当 MMU 开启且 `(va & 0xfff) + bytes > 0x1000` 时逐页递归，故不影响
+MMU-off/内核线性映射路径与既有 hook 计数（DC ZVA 逐 qword 用例仍观测 8 次）。
+
+### 17.4 推进与新阻塞（实测）
+
+修复重跑（`build/w20-android-full.log`）：无 `CANNOT LINK`，SIGILL 取代 panic
+`exitcode=0x100`。继续推进时逐停点补齐并复跑：
+
+| 停点指令（EL0 undef） | 处置 | 单测 |
+|---|---|---|
+| `ld1 {v18.2d,v19.2d,v20.2d,v21.2d},[x10]`=0x4C402D52 | 放开 LD1/ST1 多结构译码门 size=bits11:10 | `test_simd_ld1_multi_w20` |
+| `shl v19.2d,v19.2d,#57`=0x4F795673 | 新增 SHL 立即数（shift=imm-esz） | `test_simd_shl_imm_w20` |
+| `mov v4.d[0],v3.d[1]`=0x6E084464 | 新增 INS/MOV(element)，字段由 clang 全索引拟合 | `test_simd_inse_w20` |
+| `pmull v16.8h,v16.8b,v3.8b`=0x0E23E210 @0x7febf53cec | **本波终点，未实现** | — |
+
+新阻塞定性：PMULL（多项式乘法长整型）属加密指令簇（推断为 libcrypto/AVB 相关
+路径），非动态链接问题；需要进位无关乘法与后续可能的 PMULL2/AES/SHA 族专项。
+
+### 17.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（新增跨页 4 断言 + LD1 2 + SHL 2 + INS 6）；fpvec 941/941；enc/dt/bootimg/memguard 全绿 | `build/w20-make-check7.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w20-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS；ANDROID BOOTIMG PASS | `build/w20-make-check7.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w20-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；去除 printk 时间戳后串口与基线 `build/w17-debian-stock.log` **逐行完全一致**（239/239；5 条 `L4-REAL-USERLAND`；wall 928.97s；比对记录 `build/w20-debian-compare.txt`） | `build/w20-debian-regress.log` |
+
+### 17.6 工具/文件
+
+```
+core/arm64.c            # 跨页拆分 + LD1 size 门 + SHL 立即数 + INS(element)
+tests/test_core.c       # test_cross_page_mem_w20 / test_simd_ld1_multi_w20 /
+                        # test_simd_shl_imm_w20 / test_simd_inse_w20
+tools/diag_w20_sym.c    # 符号污染取证：串口停机、RAM 扫描、跨页访问直方图、代码窗 dump
+build/w20-diag{,1,2,11}.err / build/w20-android-full{,2,3,4}.log / build/w20-diag-sigill{,2,3,4}.err
+```
+
+### 17.7 风险/未建模
+
+- PMULL/PMULL2、AES/SHA/CRC 等加密指令未实现，property/zygote 未达。
+- 跨页拆分按访问顺序逐段执行：store 跨入无权限页时首段可能已落盘（架构对此
+  类非对齐存储的副作用顺序无强约束，Linux 用户态拷贝均为逐字节/逐小段回退，
+  未触及）；未做「跨页 store 部分副作用」双向用例。
+- INS/MOV(element) 仅实现 Q=1（ARM 该形式本就要求 Q=1）；SLI/SSHR/SRSHR 等
+  其余立即数移位、UMOV/SMOV element 仍未实现（本波未触及）。
+- 承波19：PAN/AF/XN 等权限细化未建模。

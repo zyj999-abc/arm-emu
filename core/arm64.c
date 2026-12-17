@@ -1571,6 +1571,28 @@ static void take_sync_data_abort(emu64 *e, uint64_t va, int is_write, int fsc) {
 }
 
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
+    /* 波20：非对齐访问跨 4K 页边界时必须逐页拆分翻译（AArch64 允许非对齐
+     * 访问，硬件在页边界处自动拆分）。旧实现只按基址翻译一次后线性读
+     * e->mem[addr+i]，当 VMA 相邻页在物理上不连续（文件映射的 page
+     * cache 页不保证物理相邻）时会读到邻页字节——Android linker 读
+     * init .dynstr 中的符号名 "...17Get..."（G 恰在页尾）被读成
+     * "...17G\xe0\x03..."，符号解析失败。diag_w20_sym 实测取证。 */
+    if ((e->sctlr_el1 & 1) && bytes > 0 &&
+        (addr & 0xfffull) + bytes > 0x1000) {
+        uint64_t v = 0;
+        int done = 0;
+        while (done < bytes) {
+            int chunk = 0x1000 - (int)((addr + done) & 0xfffull);
+            if (chunk > bytes - done) chunk = bytes - done;
+            uint64_t part = 0;
+            int rc = mem_read(e, addr + done, chunk, &part);
+            if (rc != 0) return rc;
+            if (done < 8) v |= part << (8 * done);   /* 调用方约定 bytes<=8 */
+            done += chunk;
+        }
+        *out = v;
+        return 0;
+    }
     uint64_t va = addr;
     int walked = 0;
     if (e->sctlr_el1 & 1) {
@@ -1612,6 +1634,21 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     return 0;
 }
 static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
+    /* 波20：与 mem_read 对称的跨页拆分；写侧必须逐页校验权限/地址并落盘，
+     * 否则跨页 store 会绕过第二页的 AP[2]/缺页检查（只校验基址页）。 */
+    if ((e->sctlr_el1 & 1) && bytes > 0 &&
+        (addr & 0xfffull) + bytes > 0x1000) {
+        int done = 0;
+        while (done < bytes) {
+            int chunk = 0x1000 - (int)((addr + done) & 0xfffull);
+            if (chunk > bytes - done) chunk = bytes - done;
+            uint64_t part = (done < 8) ? (val >> (8 * done)) : 0;
+            int rc = mem_write(e, addr + done, chunk, part);
+            if (rc != 0) return rc;
+            done += chunk;
+        }
+        return 0;
+    }
     /* r41 限容探针：盯内核线性区间 0xffffc172xxxx 值的全部写入者
      * （定位 execve 后 pt_regs->sp 被写成 0xffffc172f090 的上游源头） */
     if (armemu_diag_on() && (e->el & 3) == 1 &&
@@ -2556,7 +2593,8 @@ static int fp_scalar_exec(emu64 *e, uint32_t w, uint64_t next) {
 typedef enum {
     NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL,
     NF_LONGSHL,                        /* SSHLL/SSHLL2/USHLL/USHLL2（波19） */
-    NF_LDR                             /* LD1R/LD2R/LD3R/LD4R（波19） */
+    NF_LDR,                            /* LD1R/LD2R/LD3R/LD4R（波19） */
+    NF_INSE                            /* INS/MOV(element)（波20） */
 } nf_t;
 
 typedef struct {
@@ -2608,8 +2646,20 @@ static int neon_decode(uint32_t w, ndec *d) {
         d->f = NF_LDR;
         return 0;
     }
-    /* LD1/ST1 多结构（无写回 / 后变址写回） */
-    if ((w & 0xBFBF0C00u) == 0x0C000000u ||
+    /* 波20：INS/MOV(element)——拷贝单个向量 lane 并保留其余 lane。
+     * linker 过后 init 实测 `mov v4.d[0],v3.d[1]`=0x6E084464 落 EL0
+     * undef → SIGILL。clang 全索引编码基准拟合：Q 必须为 1；
+     * k=ctz(Rm) 定元素字节宽 sz=1<<k；dest=Rm>>(k+1)；src=insn>>(11+k)。 */
+    if ((w & 0xBFE08400u) == 0x2E000400u) {
+        d->f = NF_INSE;
+        return 0;
+    }
+    /* LD1/ST1 多结构（无写回 / 后变址写回）。波20：原掩码 0xBFBF0C00 把
+     * bits11:10（size=.8b/.16b/.4h/.8h/.2s/.4s/.1d/.2d）固定为 0，只有
+     * Q=1 size=0 的满宽形式被认领；init 实测 `ld1 {v18.2d,v19.2d,v20.2d,
+     * v21.2d},[x10]`=0x4C402D52（size=3）落 EL0 undef → SIGILL。结构宽度
+     * 恒等于寄存器宽（Q=0 8B / Q=1 16B），neon_ldst1_one 按 per 读取不变。 */
+    if ((w & 0xBFBF0000u) == 0x0C000000u ||
         (w & 0xBF800000u) == 0x0C800000u) {
         d->f = NF_LD1_ST1;
         return 0;
@@ -2870,6 +2920,22 @@ static int neon_longshl_one(emu64 *e, uint32_t insn) {
     return 0;
 }
 
+/* INS/MOV(element)：Vd[dest] = Vn[src]，其余 lane 保持不变。
+ * 字段由 clang/capstone 全索引对拍拟合（见 neon_decode 门注释）。 */
+static int neon_inse_one(emu64 *e, uint32_t insn) {
+    int q = (insn >> 30) & 1;
+    uint32_t rm = (insn >> 16) & 31;
+    if (!q || rm == 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    int k = __builtin_ctz(rm);
+    int sz = 1 << k;                      /* 元素字节宽 1/2/4/8 */
+    int nlanes = 16 / sz;
+    int di = (rm >> (k + 1)) & (nlanes - 1);
+    int si = (insn >> (11 + k)) & (nlanes - 1);
+    uint32_t rn = (insn >> 5) & 31, rd = insn & 31;
+    memcpy(e->fregs[rd] + di * sz, e->fregs[rn] + si * sz, sz);
+    return 0;
+}
+
 /* LD1R/LD2R/LD3R/LD4R：从内存连续读 nstruct 个 esz 元素，各自复制填满
  * 目的寄存器（Q=1 16B / Q=0 8B 且高 64 位清零）。bit23=1 时后变址：
  * Rm=31 用 nstruct*esz 立即数增量，否则加 X[Rm]。 */
@@ -3061,6 +3127,8 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_longshl_one(e, w);
     } else if (d.f == NF_LDR) {
         rc = neon_ldr_repl_one(e, w);
+    } else if (d.f == NF_INSE) {
+        rc = neon_inse_one(e, w);
     } else if (d.f == NF_IVEC) {
         rc = neon_ivec_one(e, w, (int)d.kind);
     } else if (d.f == NF_FVEC) {
@@ -5210,6 +5278,38 @@ static int step(emu64 *e) {
             for (int k = 0; k < lb; k++) tmp[i * lb + k] = (uint8_t)(r >> (8 * k));
         }
         /* D1 修复：tmp 已清零，整寄存器回写（Q=0 高 64 位清零） */
+        memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD SHL（向量左移立即数，bits15:10=010101、U=0）。波20：
+     * linker 符号解析通过后 init 实测 `shl v19.2d,v19.2d,#57`
+     * =0x4F795673 落 EL0 undef → SIGILL kill-init。编码同 USHR 族：
+     * immh:immb(bits22:16) ∈ [esz,2*esz-1]，shift = imm - esz（左移）；
+     * esz 由 imm 最高置位译出；Q=0 无 .1d 形式。SLI（U=1，移位并插入）
+     * 语义不同，仍不认领，避免伪装覆盖。 */
+    DISP_51b: dc_put(insn, 51);
+    if ((insn & 0xBF80FC00u) == 0x0F005400u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        int q = (insn >> 30) & 1;
+        int imm = (insn >> 16) & 0x7F;
+        if (imm == 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int hb = 31 - __builtin_clz((unsigned)imm);
+        int k = hb >= 3 ? hb - 3 : 0;
+        int esz = 8 << k;                        /* 8/16/32/64 */
+        int shift = imm - esz;
+        if (esz == 64 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        if (shift < 1 || shift > esz) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = esz / 8;
+        int nlanes = (q ? 16 : 8) / lb;
+        uint8_t tmp[16]; memset(tmp, 0, 16);
+        uint64_t mask = esz == 64 ? ~0ull : ((1ull << esz) - 1);
+        for (int i = 0; i < nlanes; i++) {
+            uint64_t a = 0;
+            memcpy(&a, e->fregs[rn] + i * lb, lb);
+            uint64_t r = esz == 64 ? (a << shift) : ((a << shift) & mask);
+            for (int j = 0; j < lb; j++) tmp[i * lb + j] = (uint8_t)(r >> (8 * j));
+        }
         memcpy(e->fregs[rd], tmp, 16);
         e->pc = next; return 0;
     }
