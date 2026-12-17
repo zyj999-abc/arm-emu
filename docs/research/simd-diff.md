@@ -58,6 +58,9 @@ python3 tools/simd_gap_probe.py            # 退出码 0；日志 build/simd_gap
 | REV16/REV32/REV64（全合法排列） | simd_rev (12) | PASS | 40/40 | 内核缺失 D10 已修复 |
 | ADD/SUB/MUL（含 .2d、Q=0） | simd_addsubmul (11) | PASS | 40/40 | 内核缺失 D10 已修复 |
 | SHRN2（q=1） | simd_shrn2 (8) | PASS | 40/40 | 波3b 新实现；低 64 位保持 |
+| SSHLL/SSHLL2/USHLL/USHLL2（B/H/S 源→加宽，Q 选源半区） | fpvec_diff case_neon_longshl (36) | PASS | 36/36 | 波19 新实现；目的排列占满 128 位，Q=0 为「2」后缀而非清零位；immh=0 让路 MOVI/MVNI |
+| LD1R/LD2R/LD3R/LD4R（load and replicate，含后变址 imm/reg、Q=0） | fpvec_diff case_neon_ld1r (51) | PASS | 51/51 | 波19 新实现；架构无 ST1R；无写回 Rm!=0 保留编码判非法 |
+| MLA/MLS（vector，B/H/S，Vd 累加器） | fpvec_diff case_neon_mla (12) | PASS | 12/12 | 波19 新实现；`.2d` 未分配编码判非法 |
 
 绿语料仅使用内核已正确实现的编码子集；缺陷触发形式全部移到 gap 探针，避免把已知缺陷混入 `make diff`（不伪装通过）。
 

@@ -593,6 +593,81 @@ def _sshl_ushl(m, w):
     return True
 
 
+def _sshll_ushll(m, w):
+    """波19：SSHLL/SSHLL2/USHLL/USHLL2（long shift left）。
+
+    编码 0 Q U 01111 00 immh:immb 010001 Rn Rd（gate 同 core/neon_decode）。
+    esz 由 immh=bits[22:19] 最高置位定，shift = UInt(immh:immb) - esz；
+    Q=b30 取 Vn 高 64 位（“2” 后缀），U=b29 选无符号/有符号。目的元素宽度
+    2*esz，共 8/esz 个 lane，整 128 位写回（Q 仅选源半区）。
+    immh=0 的编码归 MOVI/MVNI（优先族），此处明确让路。"""
+    if (w & 0x9FC0FC00) != 0x0F00A400:
+        return False
+    if ((w >> 19) & 0xF) == 0:
+        return False
+    q = (w >> 30) & 1
+    u = (w >> 29) & 1
+    rn = (w >> 5) & 31
+    rd = w & 31
+    imm = (w >> 16) & 0x7F
+    hb = imm.bit_length() - 1
+    k = hb - 3 if hb >= 3 else 0
+    eszb = 8 << k                       # 源元素位宽 8 / 16 / 32 bit
+    esz = eszb // 8                     # 源元素字节数 1 / 2 / 4
+    shift = imm - eszb
+    if shift < 0 or shift >= eszb:
+        raise RefError(f"SSHLL/USHLL imm={imm} 非法")
+    dlb = esz * 2                       # 目的元素字节数 2/4/8
+    nlanes = 16 // dlb                  # 8 / 4 / 2
+    dst = bytearray(Z16)
+    mask = (1 << (dlb * 8)) - 1
+    for i in range(nlanes):
+        off = (8 if q else 0) + i * esz
+        src = int.from_bytes(m.fregs[rn][off:off + esz], "little")
+        if u:
+            r = src << shift
+        else:
+            r = _sext(src, eszb) << shift
+        dst[i * dlb:(i + 1) * dlb] = (r & mask).to_bytes(dlb, "little")
+    m.fregs[rd][:] = dst
+    return True
+
+
+def _ld1r(m, w):
+    """波19：LD1R/LD2R/LD3R/LD4R（load and replicate）。
+
+    编码 0 Q 0 01101 wb 1 nstruct(2) Rm/31 size 11 0 Rn Rt；nstruct=1+bit21
+    +2*bit13，esz=1<<size。bit23=1 后变址：Rm=31 用 nstruct*esz 立即数，
+    否则加 X[Rm]；无写回时 Rm 域必须为 0。Q=0 只填低 8B 且高 64 位清零。"""
+    if (w & 0xBF40D000) != 0x0D40C000:
+        return False
+    q = (w >> 30) & 1
+    wb = (w >> 23) & 1
+    rm = (w >> 16) & 0x1F
+    nstruct = 1 + ((w >> 21) & 1) + 2 * ((w >> 13) & 1)
+    esz = 1 << ((w >> 10) & 3)
+    if not wb and rm != 0:
+        raise RefError(f"LD*R 无写回但 Rm={rm}")
+    rn = (w >> 5) & 31
+    rt = w & 31
+    base = _base(m, rn)
+    nbytes = 16 if q else 8
+    nlanes = nbytes // esz
+    for s in range(nstruct):
+        addr = (base + s * esz) & M64
+        val = m._rd(addr, esz)
+        vec = bytearray(Z16)
+        raw = val.to_bytes(esz, "little")
+        for l in range(nlanes):
+            vec[l * esz:(l + 1) * esz] = raw
+        reg = (rt + s) & 31
+        m.fregs[reg][:] = vec[:nbytes] + Z16[nbytes:]
+    if wb:
+        inc = nstruct * esz if rm == 31 else _gpr(m, rm)
+        _base_w(m, rn, (base + inc) & M64)
+    return True
+
+
 def _zip(m, w):
     is2 = None
     if (w & 0xBF20FC00) == 0x0E003800:
@@ -676,12 +751,14 @@ def _addsubmul(m, w):
         op = "sub" if (w >> 29) & 1 else "add"
     elif (w & 0x9F20FC00) == 0x0E209C00:
         op = "mul"
+    elif (w & 0x9F20FC00) == 0x0E209400:
+        op = "mls" if (w >> 29) & 1 else "mla"
     if op is None:
         return False
     q = (w >> 30) & 1
     lb = 1 << ((w >> 22) & 3)
-    if lb == 8 and (op == "mul" or not q):
-        raise RefError(".1d 无 ADD/SUB/MUL 形式（.2d 仅 Q=1）")
+    if lb == 8 and (op in ("mul", "mla", "mls") or not q):
+        raise RefError(".1d 无 ADD/SUB/MUL/MLA/MLS 形式（.2d 仅 Q=1）")
     rn = (w >> 5) & 31
     rm = (w >> 16) & 31
     rd = w & 31
@@ -695,14 +772,19 @@ def _addsubmul(m, w):
             r = a + b
         elif op == "sub":
             r = a - b
-        else:
+        elif op == "mul":
             r = a * b
+        else:
+            acc = _lane(m.fregs[rd], i, lb)
+            p = a * b
+            r = acc + p if op == "mla" else acc - p
         _set_lane(dst, i, lb, r & mask)
     m.fregs[rd][:] = dst
     return True
 
 
-_FAMILY += [_dup, _tbl, _sshl_ushl, _zip, _rev, _addsubmul]
+_FAMILY += [_dup, _tbl, _sshl_ushl, _sshll_ushll, _zip, _rev, _addsubmul]
+_FAMILY += [_ld1r]
 
 # ================================================================ 波7a：标量 FP / 关键 NEON
 # 与 core/arm64.c 的共享语义层独立重写，用于 difftest oracle；编码门与内核

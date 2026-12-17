@@ -246,6 +246,13 @@ def n_mul(sz, q, rd, rn, rm):
     return 0x0E209C00 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
 
 
+def n_longshl(esz, shift, u, q, rd, rn):
+    """SSHLL/USHLL（波19）：imm7 = esz + shift，编码 0 Q U 01111 00 immh:immb
+    010001 Rn Rd。esz∈{8,16,32}，shift∈[0,esz-1]。"""
+    assert 0 <= shift < esz
+    return 0x0F00A400 | (u << 29) | (q << 30) | ((esz + shift) << 16) | (rn << 5) | rd
+
+
 def n_fadd(sz, q, rd, rn, rm):
     return 0x0E20D400 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
 
@@ -629,6 +636,85 @@ def case_neon_ivec():
     return out
 
 
+def case_neon_longshl():
+    """波19：SSHLL/SSHLL2/USHLL/USHLL2 金标准对拍（Unicorn）。
+    源两半区填充不同数据以区分 Q=0/1；每族覆盖 shift=0/1/esz-1。"""
+    out = []
+    lo = bytes([0x01, 0xFF, 0x80, 0x7F, 0x40, 0x20, 0x00, 0x81])
+    hi = bytes([0x02, 0xFE, 0x81, 0x3F, 0xC0, 0x10, 0x7F, 0xAA])
+    src = lo + hi
+    for esz, sfx in ((8, "8h"), (16, "4s"), (32, "2d")):
+        for u, uname in ((1, "ushll"), (0, "sshll")):
+            for q in (0, 1):
+                for shift in (0, 1, esz - 1):
+                    p = P()
+                    p.set_q(2, src)
+                    p.w(n_longshl(esz, shift, u, q, 1, 2))
+                    p.res_q(0, 1)
+                    out.append((f"{uname}{'2' if q else ''}.v{sfx}"
+                                f" sh={shift}", p.finish()))
+    return out
+
+
+def n_ldr(kind, esz, q, rd, rn, wb=0, rm=None):
+    """LD1R/LD2R/LD3R/LD4R（波19）：kind=1..4，esz∈{1,2,4,8}。
+    编码 0 Q 0 01101 wb 1 nstruct(2) Rm/31 size 11 0 Rn Rt。"""
+    assert 1 <= kind <= 4 and esz in (1, 2, 4, 8)
+    w = (0x0D40C000 | (q << 30) | (((kind - 1) & 1) << 21) |
+         ((((kind - 1) >> 1) & 1) << 13) | ((esz.bit_length() - 1) << 10))
+    if wb:
+        w |= (1 << 23) | ((rm if rm is not None else 31) << 16)
+    return w | (rn << 5) | rd
+
+
+def case_neon_ld1r():
+    """波19：LD1R/LD2R/LD3R/LD4R 金标准对拍（Unicorn）。
+    覆盖 kind×size×Q×寻址（无写回/后变址立即数/后变址寄存器）。"""
+    out = []
+    payload = bytes(range(0x10, 0x30))
+    specs = [(1, s) for s in (1, 2, 4, 8)] + \
+            [(k, s) for k in (2, 3, 4) for s in (1, 4, 8)]
+    for kind, esz in specs:
+        for q in ((0, 1) if kind == 1 else (1,)):
+            for mode in ("plain", "postimm", "postreg"):
+                p = P()
+                buf = p.const(payload)
+                p.set_x(1, buf)
+                n = kind * esz
+                p.set_x(2, n)                    # 后变址寄存器增量
+                wb = 0 if mode == "plain" else 1
+                rm = 2 if mode == "postreg" else 31
+                p.w(n_ldr(kind, esz, q, 3, 1, wb, rm))
+                p.set_x(SCR_X, RES)
+                for s in range(kind):
+                    p.res_q(s, (3 + s) & 31)
+                p.res_x(8, 1)                   # 写回后的基址
+                name = f"ld{kind}r.{esz}B q={q} {mode}"
+                out.append((name, p.finish()))
+    return out
+
+
+def n_mla(sz, q, u, rd, rn, rm):
+    """MLA/MLS（vector，波19）：U=1 → MLS（累减），U=0 → MLA（累加）。"""
+    return (0x0E209400 | (u << 29) | (q << 30) | (sz << 22) |
+            (rm << 16) | (rn << 5) | rd)
+
+
+def case_neon_mla():
+    out = []
+    for sz, sfx in ((0, "16b"), (1, "8h"), (2, "4s")):
+        for q in (0, 1):
+            for u, uname in ((0, "mla"), (1, "mls")):
+                p = P()
+                p.set_q(2, bytes([(i * 3 + 1) & 0xFF for i in range(16)]))
+                p.set_q(3, bytes([(i * 5 + 7) & 0xFF for i in range(16)]))
+                p.set_q(1, bytes([(i * 7 + 0x40) & 0xFF for i in range(16)]))
+                p.w(n_mla(sz, q, u, 1, 2, 3))
+                p.res_q(0, 1)
+                out.append((f"{uname}.v{sfx} q={q}", p.finish()))
+    return out
+
+
 def case_neon_fvec():
     out = []
     vals = [F64["one"], F64["mone"], F64["pi"], F64["inf"],
@@ -766,6 +852,9 @@ CASES += case_neon_dup_movi()
 CASES += case_neon_ivec()
 CASES += case_neon_fvec()
 CASES += case_neon_ldst1()
+CASES += case_neon_longshl()
+CASES += case_neon_ld1r()
+CASES += case_neon_mla()
 CASES += case_csel()
 
 

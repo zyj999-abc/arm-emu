@@ -924,3 +924,122 @@ build/w18-android-full{,2,3,4}.log   # Android 引导推进链
 build/w18-diag*.err                  # EL1 中止/PC 环/未定义指令取证
 build/w18-make-{check,diff}.log / w18-boottest.log / w18-stress.log
 ```
+
+---
+
+## 16. 波19：推进式补齐 init 路径 ISA 缺口（USHLL/LD1R/MLA）（本波）
+
+### 16.1 结论（先定性）
+
+- **本波补齐 3 族共 9 条指令**：USHLL/USHLL2/SSHLL/SSHLL2、LD1R/LD2R/LD3R/LD4R、
+  MLA/MLS（vector）。全部接入 `wave7a` 共享语义层（解释器 + JIT 同语义）、
+  `tools/simd_ref.py` 参考模型与 `tools/fpvec_diff.py` Unicorn(QEMU) 金标准对拍。
+- **init 推进到新位置**：连续越过波18 遗留的 `ushll`、随后的 `ld1r`、`mla` 三处停点，
+  本波最终引导 **全程无 `[undef]`、无 SIGILL**（`ARMEMU_DIAG=1` 日志统计），
+  运行 `rc=1 err=0 cycles=899,999,528`（预算耗尽，非模拟器 fatal）。
+  init 已进入 `/system/bin/init` 的动态链接阶段，因 linker 无法解析
+  `android::base::GetExecutablePath` 符号而 `exit_group` → kernel panic
+  `exitcode=0x00000100`（见 §16.3）。**这是非指令类阻塞（用户态动态链接/库依赖），
+  非 ISA 缺口**。
+- **SQSHLL/SQSHLL2 不存在**：AArch64 无「饱和左移加宽」指令——左移加宽不会溢出，
+  饱和无意义。实证：ARM ARM 索引页 `sqshll_advsimd.html` 返回 404；capstone 5.0.7
+  无该 mnemonic；clang18 拒绝 `sqshll`/`sqshll2` 汇编。故不实现，不伪装覆盖。
+
+### 16.2 新增指令清单（编码族 / file:line / 用例数）
+
+| 指令族 | 编码族（clang18 基准） | core 译码/实现 | refmodel | fpvec | test_core |
+|---|---|---|---|---|---|
+| USHLL/USHLL2/SSHLL/SSHLL2 | `0 Q U 01111 00 immh:immb 010001 Rn Rd`；imm7=esz+shift（esz=8/16/32）；Q=b30 选源半区，U=b29 选符号 | `core/arm64.c:2597` / `:2836` | `tools/simd_ref.py:596` | 36 | `tests/test_core.c:5076`（13 断言） |
+| LD1R/LD2R/LD3R/LD4R | `0 Q 0 01101 wb 1 nstruct(2) Rm/31 size 11 0 Rn Rt`；nstruct=1+b21+2*b13，size=b11:10 | `core/arm64.c:2607` / `:2876` | `tools/simd_ref.py:636` | 51 | `tests/test_core.c:5176`（7 断言） |
+| MLA/MLS（vector） | `0 Q U 01110 size 1 Rm 100101 Rn Rd`；U=b29（0=MLA 累加 / 1=MLS 累减），仅 B/H/S | `core/arm64.c:2630` / `:2902`（kind 3/4） | `tools/simd_ref.py:748` | 12 | `tests/test_core.c:5247`（5 断言） |
+
+要点：
+- USHLL 目的排列 `.8H/.4S/.2D` 占满 128 位，**整寄存器写回**；Q 是「2」后缀
+  （选 Vn 高 64 位源），不是高位清零位——与既有 SIMD 的 Q=0 清零约定不同，已在
+  实现注释与单测中显式验证。immh=0 编码空间归 MOVI/MVNI，译码门必须置于 MOVI 门
+  之后（`0x2F00A443`=MVNI 用例防止误吞）。
+- LD*R 无写回形式下 bits[20:16] 为保留域（Rm!=0 → 非法，Unicorn/capstone 判未定义）；
+  后变址立即数编码固定 `Rm=31`，增量 = nstruct*esz；寄存器形式加 X[Rm]。
+- MLA/MLS 的 Vd 同时是累加器；`.2d` 未分配，门命中后按 size 校验报非法。
+
+### 16.3 推进（Android init 实测，当次日志）
+
+命令（`build/w19-android-full3.log`）：
+```
+ARMEMU_DIAG=1 python3 tools/boot_android_run.py --boot build/android/boot.img \
+  --vendor-boot build/android/vendor_boot-blk2.img --init-boot build/android/init_boot-blk.img \
+  --disk tools/assets/gsi-system.img --max 900000000 --out build/w19-android-full3.log
+```
+运行摘要：`{"rc":1,"cycles":899999528,"err":0,...,"serial_sha256":"df64359b..."}`，
+wall 384.5s。串口关键行（越过 clear_user 之后）：
+```
+[7.406357] init: init first stage started!
+[7.484262] virtio_blk virtio1: [vda] 4023080 512-byte logical blocks (2.06 GB/1.92 GiB)
+[7.638302] EXT4-fs (vda): mounted filesystem without journal. Quota mode: none.
+[8.191714] CANNOT LINK EXECUTABLE "
+[8.191791] /system/bin/init
+[8.192359] ": cannot locate symbol "_ZN7android4base17G?ExecutablePathEv" referenced by "/system/bin/init"...
+[8.193618] linker: CANNOT LINK EXECUTABLE "/system/bin/init": cannot locate symbol ...
+[8.194459] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000100
+```
+推进链（当次 `ARMEMU_DIAG=1` 的 `[undef N] pc=... insn=...` 与串口 SIGILL fault addr 交叉取证）：
+| 停点编码 | 反汇编 | pc | 处置 |
+|---|---|---|---|
+| 0x2F08A421 | `ushll v1.8h,v1.8b,#0` | 0x7ff7ef720c（波18，`build/w18-diag-sigill4.err`） | 本波补齐 USHLL/SSHLL |
+| 0x4DDFC923 | `ld1r {v3.4s},[x9],#4` | 0x7ff7ef7298（`build/w19-android-full.log`：SIGILL fault addr=0x7ff7ef7298） | 本波补齐 LD1R 族 |
+| 0x4EA59462 | `mla v2.4s,v3.4s,v5.4s` | 0x7ff7ef72a4（`build/w19-android-full2.log` + `build/w19-android-diag2.err`） | 本波补齐 MLA/MLS |
+
+`build/w19-android-diag3.err` 全程无 `[undef]`；`rc=1 err=0` 表示预算耗尽、
+无模拟器 fatal（`err=0`），与波18「SIGILL kill-init」有本质区别。
+
+### 16.4 非指令类阻塞（定性，本波不实现）
+
+- **现象**：内核已 `execve("/system/bin/init")` 成功，linker64 在重定位阶段报告
+  `cannot locate symbol "_ZN7android4base17G?ExecutablePathEv"`（符号名打印含异常字节），
+  随后 init 调 `exit_group`（exitcode=0x100），内核 panic。
+- **磁盘镜像核验（事实）**：`debugfs` 解出 `/system/bin/init` 与
+  `/system/lib64/libbase.so`：init `.dynstr` 含完整正确符号串
+  `_ZN7android4base17GetExecutablePathEv`，`DT_NEEDED` 首项为 `libbase.so`；
+  libbase.so `.dynsym` 该符号为 `GLOBAL FUNC`（st_info=0x12、st_shndx=14、
+  st_value=0x22420）。即**镜像侧符号存在**。
+- **定性**：阻塞在**用户态动态链接/库解析域**，不是指令译码缺口（全程 `[undef]`
+  计数为 0）。但打印名含异常字节（`G` 后非法 UTF-8 替换符 + `0x03`），提示 linker
+  读到的字符串可能已被污染——两种可能：①模拟器在用户态链接路径上的访存/执行仍有
+  未覆盖瑕疵（某 load/MMU 场景）；②linker namespace/版本策略解析失败后打印异常。
+  **本波不强行实现 linker/服务/IPC，标记为需下波专项定位的非译码阻塞**，不伪装为
+  「纯环境问题」。
+- 建议后续：对该符号地址加写监视复现污染点，或用 readelf/nm 核对
+  init/linker/libbase 的 DT_VERNEED 与 linker namespace 配置。
+
+### 16.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（新增 25 断言全绿）；test_virtio failures=0；asm 51/51；fpvec 941/941；enc 53/53；fdt PASS；SELFTEST/ANDROID BOOTIMG PASS；memguard failures=0（RC 捕获：`build/w19-check.rc`=0） | `build/w19-make-check3.log` |
+| `make diff` | 0 | asm 51/51（jit_fail=0）；fpvec **941/941**（interp+JIT vs ref；较波18 842 增加 99） | `build/w19-make-diff3.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w19-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS；ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | `build/w19-android-check2.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w19-stress2.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；5 条 `L4-REAL-USERLAND`；去除 printk 时间戳后串口与基线 `build/w17-debian-stock.log` **逐行完全一致**（239/239 行，`build/w19-debian-regress.log`；wall 906.9s） | `build/w19-debian-regress.log` |
+
+### 16.6 本波工具/文件
+
+```
+core/arm64.c            # NF_LONGSHL/NF_LDR 译码+实现；neon_ivec_one 扩 MLA/MLS(kind3/4)
+tests/test_core.c       # test_simd_longshl_w19 / test_simd_ld1r_w19 / test_simd_mla_w19
+tools/simd_ref.py       # _sshll_ushll / _ld1r / _addsubmul(MLA/MLS)
+tools/fpvec_diff.py     # case_neon_longshl / case_neon_ld1r / case_neon_mla（Unicorn 金标准）
+docs/android/L4B-STATUS.md # 本节
+build/w19-android-full{,2,3}.log + w19-android-diag{2,3}.err  # 推进/取证链（final3 无 undef）
+build/w19-make-{check3,diff3}.log / w19-boottest.log / w19-android-check2.log / w19-stress2.log
+```
+
+### 16.7 风险/未建模（如实列出）
+
+- 用户态动态链接符号解析失败（§16.4）为本波终点，属性/service/zygote 尚未到达。
+- LD1R/LD2R/LD3R/LD4R 仅实现 load 族（架构无 ST1R）；未做 fault 注入边界（越界
+  访存按既有 mem_read 中止路径处理）。
+- USHLL 族 `shift=esz-1`、源/目的寄存器重叠（Rn==Rd）已按 lane 独立读取语义实现，
+  但未做 Rn==Rd 专门用例。
+- 承波18：PSTATE.PAN、APTable/XNTable/PXNTable 继承、AF、指令取指权限、
+  指令中止同 EL 向量、高半 EL1+ legacy 回落等仍未建模。

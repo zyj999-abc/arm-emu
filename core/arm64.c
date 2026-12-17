@@ -2554,7 +2554,9 @@ static int fp_scalar_exec(emu64 *e, uint32_t w, uint64_t next) {
 
 /* ---- 波7a NEON / CSEL：与既有解释器同语义，JIT 亦复用 ---- */
 typedef enum {
-    NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL
+    NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL,
+    NF_LONGSHL,                        /* SSHLL/SSHLL2/USHLL/USHLL2（波19） */
+    NF_LDR                             /* LD1R/LD2R/LD3R/LD4R（波19） */
 } nf_t;
 
 typedef struct {
@@ -2586,6 +2588,26 @@ static int neon_decode(uint32_t w, ndec *d) {
         d->f = NF_MOVI;
         return 0;
     }
+    /* 波19：SSHLL/SSHLL2/USHLL/USHLL2（long shift left；init 实测
+     * ushll v1.8h,v1.8b,#0=0x2F08A421）。编码 0 Q U 01111 00 immh:immb
+     * 010001 Rn Rd：Q=b30（“2” 后缀，取 Vn 高 64 位）、U=b29（1=无符号/
+     * 0=有符号）、immh=bits[22:19]（非 0；为 0 时本编码空间归 MOVI/MVNI，
+     * 已被上一扇门消费）。必须置于 MOVI 门之后，避免 immh=0 被误吞。
+     * 目的排列 .8H/.4S/.2D 占满 128 位；Q 只选源半区，不存在高位清零语义。 */
+    if ((w & 0x9FC0FC00u) == 0x0F00A400u && ((w >> 19) & 0xF) != 0) {
+        d->f = NF_LONGSHL;
+        return 0;
+    }
+    /* 波19：LD1R/LD2R/LD3R/LD4R（load one structural element and replicate；
+     * init 实测 ld1r {v3.4s},[x9],#4=0x4DDFC923）。编码 0 Q 0 01101
+     * wb 1 nstruct(2) Rm/31 size 11 0 Rn Rt：nstruct=1+bit21+2*bit13，
+     * bit23=写回（1=后变址），bits20:16=Rm（全 1 = 立即数后变址，增量
+     * nstruct*esz；否则 X[m]），size=bits11:10。Q=b30 定 8B/16B 数据宽度。
+     * 无对应 ST1R 指令。 */
+    if ((w & 0xBF40D000u) == 0x0D40C000u) {
+        d->f = NF_LDR;
+        return 0;
+    }
     /* LD1/ST1 多结构（无写回 / 后变址写回） */
     if ((w & 0xBFBF0C00u) == 0x0C000000u ||
         (w & 0xBF800000u) == 0x0C800000u) {
@@ -2603,6 +2625,13 @@ static int neon_decode(uint32_t w, ndec *d) {
     if ((w & 0xBF20FC00u) == 0x0E208400u) { d->f = NF_IVEC; d->kind = 0; return 0; }
     if ((w & 0xBF20FC00u) == 0x2E208400u) { d->f = NF_IVEC; d->kind = 1; return 0; }
     if ((w & 0xBF20FC00u) == 0x0E209C00u) { d->f = NF_IVEC; d->kind = 2; return 0; }
+    /* 波19：MLA/MLS（vector，init 实测 mla v2.4s,v3.4s,v5.4s=0x4EA59462）。
+     * U=b29：0=MLA（累加）、1=MLS（累减）；size=b23:22（仅 B/H/S，无 .2d）。 */
+    if ((w & 0x9F20FC00u) == 0x0E209400u) {
+        d->f = NF_IVEC;
+        d->kind = ((w >> 29) & 1) ? 4 : 3;
+        return 0;
+    }
     /* FP 向量（3-same 与 2-reg-misc #0） */
     if ((w & 0xBFA0FC00u) == 0x0E20D400u) { d->f = NF_FVEC; d->kind = 0; return 0; }
     if ((w & 0xBFA0FC00u) == 0x0EA0D400u) { d->f = NF_FVEC; d->kind = 1; return 0; }
@@ -2801,11 +2830,87 @@ static int neon_ldst_single_one(emu64 *e, uint32_t insn) {
     return L ? 0 : 2;
 }
 
+/* SSHLL/SSHLL2/USHLL/USHLL2：源元素零/符号扩展到 2*esz 后左移
+ * shift（0..esz-1），结果截断写入目的 lane。esz 由 immh 最高置位定：
+ * 0001→8、001x→16、01xx→32；shift = UInt(immh:immb) - esz。 */
+static int neon_longshl_one(emu64 *e, uint32_t insn) {
+    uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+    int q = (insn >> 30) & 1;          /* “2” 后缀：取 Vn 高 64 位 */
+    int u = (insn >> 29) & 1;          /* 1=USHLL 无符号；0=SSHLL 有符号 */
+    int imm = (insn >> 16) & 0x7F;     /* immh:immb（gate 保证 bit22=0） */
+    int hb = 31 - __builtin_clz((unsigned)imm);
+    int k = hb >= 3 ? hb - 3 : 0;
+    int eszb = 8 << k;                 /* 源元素位宽 8 / 16 / 32 bit */
+    int esz = eszb / 8;                /* 源元素字节数 1 / 2 / 4 */
+    int shift = imm - eszb;
+    if (shift < 0 || shift >= eszb) {  /* 防御：非法保留编码不得误接受 */
+        e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
+        return -1;
+    }
+    int dlb = esz * 2;                 /* 目的元素字节数 2/4/8 */
+    int nlanes = 16 / dlb;             /* 8 / 4 / 2 */
+    uint8_t tmp[16];
+    memset(tmp, 0, 16);
+    for (int i = 0; i < nlanes; i++) {
+        int off = (q ? 8 : 0) + i * esz;
+        uint64_t a = 0;
+        memcpy(&a, e->fregs[rn] + off, esz);
+        uint64_t r;
+        if (u) {                       /* 零扩展后左移 */
+            r = a << shift;
+        } else {                       /* 符号扩展后算术左移（等价截断） */
+            int64_t s = (int64_t)(esz == 1 ? (int8_t)a :
+                         esz == 2 ? (int16_t)a :
+                         esz == 4 ? (int32_t)a : (int64_t)a);
+            r = (uint64_t)(s << shift);
+        }
+        memcpy(tmp + i * dlb, &r, dlb);    /* 小端截断到目的宽度 */
+    }
+    memcpy(e->fregs[rd], tmp, 16);     /* 整寄存器写回 */
+    return 0;
+}
+
+/* LD1R/LD2R/LD3R/LD4R：从内存连续读 nstruct 个 esz 元素，各自复制填满
+ * 目的寄存器（Q=1 16B / Q=0 8B 且高 64 位清零）。bit23=1 时后变址：
+ * Rm=31 用 nstruct*esz 立即数增量，否则加 X[Rm]。 */
+static int neon_ldr_repl_one(emu64 *e, uint32_t insn) {
+    int q = (insn >> 30) & 1;
+    int wb = (insn >> 23) & 1;
+    int rm = (insn >> 16) & 0x1F;
+    int nstruct = 1 + ((insn >> 21) & 1) + 2 * ((insn >> 13) & 1);
+    int esz = 1 << ((insn >> 10) & 3);
+    if (!wb && rm != 0) {                 /* 无写回时 Rm 域保留必须为 0 */
+        e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
+        return -1;
+    }
+    uint32_t rt = insn & 31, rn = (insn >> 5) & 31;
+    uint64_t base = base_r(e, rn);
+    int nbytes = q ? 16 : 8;
+    int nlanes = nbytes / esz;
+    for (int s = 0; s < nstruct; s++) {
+        uint64_t addr = base + (uint64_t)s * esz;
+        uint64_t v = 0;
+        if (mem_read(e, addr, esz, &v) != 0) return -1;
+        uint8_t vec[16];
+        memset(vec, 0, 16);
+        for (int l = 0; l < nlanes; l++)
+            memcpy(vec + l * esz, &v, esz);
+        uint32_t reg = (rt + s) & 31;
+        memset(e->fregs[reg], 0, 16);
+        memcpy(e->fregs[reg], vec, nbytes);
+    }
+    if (wb) {
+        uint64_t inc = (rm == 31) ? (uint64_t)nstruct * esz : e->x[rm];
+        base_w(e, rn, base + inc);
+    }
+    return 0;
+}
+
 static int neon_ivec_one(emu64 *e, uint32_t insn, int kind) {
     int q = (insn >> 30) & 1;
     uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
     int lb = 1 << ((insn >> 22) & 3);
-    if (lb == 8 && (kind == 2 || !q)) {
+    if (lb == 8 && (kind >= 3 || kind == 2 || !q)) {
         e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
         return -1;
     }
@@ -2813,10 +2918,17 @@ static int neon_ivec_one(emu64 *e, uint32_t insn, int kind) {
     uint8_t tmp[16];
     memset(tmp, 0, 16);
     for (int i = 0; i < nlanes; i++) {
-        uint64_t a = 0, b = 0;
+        uint64_t a = 0, b = 0, acc = 0;
         memcpy(&a, e->fregs[rn] + i * lb, lb);
         memcpy(&b, e->fregs[rm] + i * lb, lb);
-        uint64_t r = kind == 2 ? a * b : kind == 1 ? a - b : a + b;
+        uint64_t r;
+        if (kind >= 3) {              /* MLA/MLS：Vd 为累加器 */
+            memcpy(&acc, e->fregs[rd] + i * lb, lb);
+            uint64_t p = a * b;
+            r = (kind == 3) ? acc + p : acc - p;
+        } else {
+            r = kind == 2 ? a * b : kind == 1 ? a - b : a + b;
+        }
         memcpy(tmp + i * lb, &r, lb);
     }
     memset(e->fregs[rd], 0, 16);
@@ -2945,6 +3057,10 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_ldst_single_one(e, w);
         stored = (rc == 2);
         if (rc == 2) rc = 0;
+    } else if (d.f == NF_LONGSHL) {
+        rc = neon_longshl_one(e, w);
+    } else if (d.f == NF_LDR) {
+        rc = neon_ldr_repl_one(e, w);
     } else if (d.f == NF_IVEC) {
         rc = neon_ivec_one(e, w, (int)d.kind);
     } else if (d.f == NF_FVEC) {

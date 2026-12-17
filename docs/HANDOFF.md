@@ -528,3 +528,32 @@
   取指 XN/PXN；高半 EL1+ 仍保留 legacy 回落；单结构 LD1/ST1 后变址形式未覆盖。
 - **工具**：`tools/diag_w17_fault.c` 增故障 MMU 现场 dump；诊断日志
   `build/w18-diag*.err`、引导链 `build/w18-android-full{,2,3,4}.log`。
+
+## 12. 波19 L4b 状态（2026-12-18）
+
+- **推进式补齐 3 族 ISA 缺口**（全部经 Unicorn(QEMU) 金标准 + clang18 编码基准 +
+  双向单测）：①`USHLL/USHLL2/SSHLL/SSHLL2`（long shift left，init 实测停点
+  `ushll v1.8h,v1.8b,#0`=0x2F08A421）；②`LD1R/LD2R/LD3R/LD4R`（load and replicate，
+  停点 `ld1r {v3.4s},[x9],#4`=0x4DDFC923）；③`MLA/MLS`（vector，停点
+  `mla v2.4s,v3.4s,v5.4s`=0x4EA59462）。实现位于 `core/arm64.c` wave7a 共享语义层
+  （解释器+JIT 同语义），参考模型 `tools/simd_ref.py` 同步。
+- **init 新位置（实测串口行）**：`/system/bin/init` 已进入动态链接阶段，linker 报
+  `CANNOT LINK EXECUTABLE "/system/bin/init": cannot locate symbol
+  "_ZN7android4base17G?ExecutablePathEv"` → init `exit_group` → panic
+  `exitcode=0x00000100`（`build/w19-android-full3.log`）。全程 **`[undef]` 计数 0、
+  无 SIGILL**；运行 `rc=1 err=0 cycles=899,999,528`（预算耗尽，非模拟器 fatal）。
+- **第一个非指令类阻塞**：用户态动态链接符号解析失败——linker 报
+  `cannot locate symbol "_ZN7android4base17G?ExecutablePathEv"`（打印名含异常字节）。
+  磁盘镜像核验：init `.dynstr` 符号串完整、`DT_NEEDED` 首项 `libbase.so`，且 libbase
+  `.dynsym` 导出该符号（GLOBAL FUNC），故非「缺库」；但打印名污染提示模拟器用户态
+  访存/执行仍可能有未覆盖瑕疵或 linker 版本策略问题。全程 `[undef]`=0，非新增译码
+  缺口；本波不强行实现 linker/服务/IPC，标记待下波专项定位。
+- **未实现（实证排除）**：`SQSHLL/SQSHLL2` 在 AArch64 不存在（左移加宽不会溢出，
+  饱和无意义；ARM ARM 页 404、capstone/clang 均无该指令），不伪装覆盖。
+- **用例数**：fpvec 新增 99（36 long-shift + 51 LD*R + 12 MLA/MLS），
+  `make diff` 941/941；test_core 新增 25 断言（longshl 13 / LD*R 7 / MLA 5），
+  failures=0。
+- **回归**：`make check`/`make diff`/`make boottest`/`make android_check`/stress
+  RC=0（详见 `docs/android/L4B-STATUS.md` §16.5）；Debian 真核 `--jit 0 --max 2e9`
+  见 `build/w19-debian-regress.log`（去时间戳串口与基线逐行一致）。
+- **风险/未建模**：承波18 各项；LD*R 仅 load 族；USHLL 的 Rn==Rd 专门用例未做。

@@ -5073,6 +5073,258 @@ static void test_simd_ldst_single_w18(void) {
     emu64_free(e);
 }
 
+static void test_simd_longshl_w19(void) {
+    printf("== test_simd_longshl_w19\n");
+    /* 波19：SSHLL/SSHLL2/USHLL/USHLL2。init 实测 ushll v1.8h,v1.8b,#0
+     * =0x2F08A421（本测试用 rn=2）。编码 0 Q U 01111 00 immh:immb
+     * 010001 Rn Rd；imm7=esz+shift，Q=b30 选源半区、U=b29 选符号。
+     * 期望值全部由 Unicorn(QEMU) 逐条金标准生成，非手写。 */
+    static const uint8_t src[16] = {
+        0x01, 0xFF, 0x80, 0x7F, 0x40, 0x20, 0x00, 0x81,
+        0x02, 0xFE, 0x81, 0x3F, 0xC0, 0x10, 0x7F, 0xAA
+    };
+    static const uint8_t exp1[16] = {   /* ushll v1.8h,v2.8b,#0 */
+        0x01, 0x00, 0xFF, 0x00, 0x80, 0x00, 0x7F, 0x00,
+        0x40, 0x00, 0x20, 0x00, 0x00, 0x00, 0x81, 0x00 };
+    static const uint8_t exp3[16] = {   /* ushll v3.8h,v2.8b,#3 */
+        0x08, 0x00, 0xF8, 0x07, 0x00, 0x04, 0xF8, 0x03,
+        0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x08, 0x04 };
+    static const uint8_t exp4[16] = {   /* sshll v4.8h,v2.8b,#3 */
+        0x08, 0x00, 0xF8, 0xFF, 0x00, 0xFC, 0xF8, 0x03,
+        0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x08, 0xFC };
+    static const uint8_t exp5[16] = {   /* ushll2 v5.8h,v2.16b,#3 */
+        0x10, 0x00, 0xF0, 0x07, 0x08, 0x04, 0xF8, 0x01,
+        0x00, 0x06, 0x80, 0x00, 0xF8, 0x03, 0x50, 0x05 };
+    static const uint8_t exp6[16] = {   /* sshll2 v6.8h,v2.16b,#7 */
+        0x00, 0x01, 0x00, 0xFF, 0x80, 0xC0, 0x80, 0x1F,
+        0x00, 0xE0, 0x00, 0x08, 0x80, 0x3F, 0x00, 0xD5 };
+    static const uint8_t exp7[16] = {   /* ushll v7.4s,v2.4h,#5 */
+        0x20, 0xE0, 0x1F, 0x00, 0x00, 0xF0, 0x0F, 0x00,
+        0x00, 0x08, 0x04, 0x00, 0x00, 0x20, 0x10, 0x00 };
+    static const uint8_t exp8[16] = {   /* sshll v8.4s,v2.4h,#15 */
+        0x00, 0x80, 0x80, 0xFF, 0x00, 0x00, 0xC0, 0x3F,
+        0x00, 0x00, 0x20, 0x10, 0x00, 0x00, 0x80, 0xC0 };
+    static const uint8_t exp9[16] = {   /* ushll v9.2d,v2.2s,#9 */
+        0x00, 0x02, 0xFE, 0x01, 0xFF, 0x00, 0x00, 0x00,
+        0x00, 0x80, 0x40, 0x00, 0x02, 0x01, 0x00, 0x00 };
+    static const uint8_t exp10[16] = {  /* sshll v10.2d,v2.2s,#31 */
+        0x00, 0x00, 0x00, 0x80, 0x80, 0x7F, 0xC0, 0x3F,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x10, 0x80, 0xC0 };
+    emu64 *e = mk();
+    for (int r = 1; r <= 10; r++) memset(e->fregs[r], 0xEE, 16);
+    memcpy(e->fregs[2], src, 16);   /* 源在目的预置之后写入，避免被 0xEE 覆盖 */
+    prog p = {0};
+    emit(&p, 0x2F08A441u);
+    emit(&p, 0x2F0BA443u);
+    emit(&p, 0x0F0BA444u);
+    emit(&p, 0x6F0BA445u);
+    emit(&p, 0x4F0FA446u);
+    emit(&p, 0x2F15A447u);
+    emit(&p, 0x0F1FA448u);
+    emit(&p, 0x2F29A449u);
+    emit(&p, 0x0F3FA44Au);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->fregs[1], exp1, 16) == 0, "ushll v1.8h,v2.8b,#0");
+    CHECK(memcmp(e->fregs[3], exp3, 16) == 0, "ushll v3.8h,v2.8b,#3");
+    CHECK(memcmp(e->fregs[4], exp4, 16) == 0,
+          "sshll v4.8h,v2.8b,#3（符号扩展 -1<<3=0xFFF8）");
+    CHECK(memcmp(e->fregs[5], exp5, 16) == 0,
+          "ushll2 v5.8h,v2.16b,#3（取高 64 位源）");
+    CHECK(memcmp(e->fregs[6], exp6, 16) == 0,
+          "sshll2 v6.8h,v2.16b,#7（边界 shift=esz-1）");
+    CHECK(memcmp(e->fregs[7], exp7, 16) == 0, "ushll v7.4s,v2.4h,#5");
+    CHECK(memcmp(e->fregs[8], exp8, 16) == 0,
+          "sshll v8.4s,v2.4h,#15（边界）");
+    CHECK(memcmp(e->fregs[9], exp9, 16) == 0, "ushll v9.2d,v2.2s,#9");
+    CHECK(memcmp(e->fregs[10], exp10, 16) == 0,
+          "sshll v10.2d,v2.2s,#31（边界 shift=esz-1）");
+    /* 目的寄存器整 128 位写回：无 0xEE 残留 */
+    int no_residue = 1;
+    for (int r = 1; r <= 10; r++)
+        for (int i = 0; i < 16; i++) no_residue &= (e->fregs[r][i] != 0xEE);
+    CHECK(no_residue, "目的排列 .8H/.4S/.2D 占满 128 位，整寄存器写回");
+    emu64_free(e);
+
+    /* immh=0（bits[22:19]=0）必须让路给 MOVI/MVNI，不得当成长移位执行：
+     * 0x2F00A443 = MVNI v3.4h,#2,lsl #8（Unicorn 对拍）。 */
+    e = mk();
+    prog q = {0}; emit(&q, 0x2F00A443u); emit_exit(&q);
+    run_prog(e, &q, 1);
+    static const uint8_t exp_mvni[16] = {
+        0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD, 0xFF, 0xFD,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    CHECK(memcmp(e->fregs[3], exp_mvni, 16) == 0,
+          "immh=0 编码为 MVNI（门序正确，未被长移位误吞）");
+    emu64_free(e);
+
+    /* 非法保留编码：bit23=1（RESERVED）与 bit22=1（immh=1xxx RESERVED）
+     * 必须报非法指令；Unicorn/capstone 均判未定义。 */
+    const uint32_t bad[2] = { 0x2F8BA443u,   /* bit23=1 */
+                              0x2F4BA443u }; /* bit22=1（immh≥8） */
+    for (int k = 0; k < 2; k++) {
+        e = mk();
+        prog r = {0}; emit(&r, bad[k]);
+        if (emu64_load(e, r.buf, r.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        int rc = emu64_run(e, ENTRY, 100);
+        char msg[64]; snprintf(msg, sizeof msg, "保留编码 %#010x 报非法指令", bad[k]);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN, msg);
+        emu64_free(e);
+    }
+}
+
+static void test_simd_ld1r_w19(void) {
+    printf("== test_simd_ld1r_w19\n");
+    /* 波19：LD1R/LD2R/LD3R/LD4R。init 实测 ld1r {v3.4s},[x9],#4
+     * =0x4DDFC923（本测试用 rt=1）。编码/期望值由 clang + Unicorn(QEMU)
+     * 逐条生成；覆盖 4 种结构数、B/S/D 宽度、Q=0/1、三种寻址与后变址。 */
+    static const uint8_t exp1[16] = {
+        0x10,0x11,0x12,0x13,0x10,0x11,0x12,0x13,
+        0x10,0x11,0x12,0x13,0x10,0x11,0x12,0x13 };
+    static const uint8_t exp2[16] = {
+        0x14,0x15,0x16,0x17,0x14,0x15,0x16,0x17,
+        0x14,0x15,0x16,0x17,0x14,0x15,0x16,0x17 };
+    static const uint8_t exp3[16] = {
+        0x18,0x19,0x1A,0x1B,0x18,0x19,0x1A,0x1B,
+        0x18,0x19,0x1A,0x1B,0x18,0x19,0x1A,0x1B };
+    static const uint8_t exp4[16] = {
+        0x1C,0x1C,0x1C,0x1C,0x1C,0x1C,0x1C,0x1C,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+    static const uint8_t exp5[16] = {
+        0x1C,0x1D,0x1E,0x1F,0x20,0x21,0x22,0x23,
+        0x1C,0x1D,0x1E,0x1F,0x20,0x21,0x22,0x23 };
+    static const uint8_t exp6[16] = {
+        0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,
+        0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B };
+    static const uint8_t exp7[16] = {
+        0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32,0x33,
+        0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32,0x33 };
+    static const uint8_t exp8[16] = {
+        0x34,0x35,0x36,0x37,0x38,0x39,0x3A,0x3B,
+        0x34,0x35,0x36,0x37,0x38,0x39,0x3A,0x3B };
+    static const uint8_t exp9[16] = {
+        0x3C,0x3D,0x3E,0x3F,0x40,0x41,0x42,0x43,
+        0x3C,0x3D,0x3E,0x3F,0x40,0x41,0x42,0x43 };
+    emu64 *e = mk();
+    for (int i = 0; i < 64; i++) e->mem[0x8000 + i] = (uint8_t)(0x10 + i);
+    prog p = {0};
+    emit(&p, movz(1, 9, 0x8000, 0));        /* x9 = 基址 */
+    emit(&p, movz(1, 10, 8, 0));            /* x10 = 后变址寄存器增量 */
+    emit(&p, 0x4DDFC921u);                  /* ld1r {v1.4s},[x9],#4 */
+    emit(&p, 0x4DEAC922u);                  /* ld2r {v2.4s,v3.4s},[x9],x10 */
+    emit(&p, 0x0D40C124u);                  /* ld1r {v4.8b},[x9]（Q=0） */
+    emit(&p, 0x4DFFED25u);                  /* ld4r {v5.1d..v8.1d},[x9],#32 */
+    emit(&p, 0x4DCACD29u);                  /* ld1r {v9.2d},[x9],x10 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->fregs[1], exp1, 16) == 0, "ld1r {v1.4s},[x9],#4 复制 4B 元素");
+    CHECK(memcmp(e->fregs[2], exp2, 16) == 0 &&
+          memcmp(e->fregs[3], exp3, 16) == 0,
+          "ld2r {v2.4s,v3.4s},[x9],x10 两个结构各自复制");
+    CHECK(memcmp(e->fregs[4], exp4, 16) == 0,
+          "ld1r {v4.8b} Q=0：低 8B 复制、高 64 位清零");
+    CHECK(memcmp(e->fregs[5], exp5, 16) == 0 &&
+          memcmp(e->fregs[6], exp6, 16) == 0 &&
+          memcmp(e->fregs[7], exp7, 16) == 0 &&
+          memcmp(e->fregs[8], exp8, 16) == 0,
+          "ld4r {v5.1d..v8.1d},[x9],#32 四个 8B 结构复制");
+    CHECK(memcmp(e->fregs[9], exp9, 16) == 0,
+          "ld1r {v9.2d},[x9],x10 8B 元素复制到两个 lane");
+    CHECK(e->x[9] == 0x8034ull,
+          "后变址累加正确：0x8000+4+8+32+8 = 0x8034");
+    emu64_free(e);
+
+    /* 无写回但 Rm!=0 为保留编码，必须报非法（Unicorn/capstone 判未定义） */
+    e = mk();
+    prog q = {0}; emit(&q, 0x4D40C921u);    /* ld1r {v1.4s},[x9],x1（无 wb 却带 Rm） */
+    if (emu64_load(e, q.buf, q.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "LD*R 无写回但 Rm!=0 报非法指令");
+    emu64_free(e);
+}
+
+static void test_simd_mla_w19(void) {
+    printf("== test_simd_mla_w19\n");
+    /* 波19：MLA/MLS（vector；init 实测 mla v2.4s,v3.4s,v5.4s=0x4EA59462）。
+     * U=b29 选累加/累减，size=B/H/S（无 .2d）。期望值由 Unicorn 生成。 */
+    static const uint8_t vn[16] = {
+        0x01,0x04,0x07,0x0A,0x0D,0x10,0x13,0x16,
+        0x19,0x1C,0x1F,0x22,0x25,0x28,0x2B,0x2E };
+    static const uint8_t vm[16] = {
+        0x07,0x0C,0x11,0x16,0x1B,0x20,0x25,0x2A,
+        0x2F,0x34,0x39,0x3E,0x43,0x48,0x4D,0x52 };
+    static const uint8_t va[16] = {
+        0x40,0x47,0x4E,0x55,0x5C,0x63,0x6A,0x71,
+        0x78,0x7F,0x86,0x8D,0x94,0x9B,0xA2,0xA9 };
+    static const uint8_t exp_mla_s[16] = {
+        0x47,0x6F,0xC0,0x49,0xBB,0xB4,0x4F,0x9B,
+        0x0F,0xBC,0x82,0x72,0x43,0x85,0x59,0xCF };
+    static const uint8_t exp_mls_s[16] = {
+        0x39,0x1F,0xDC,0x60,0xFD,0x11,0x85,0x47,
+        0xE1,0x42,0x8A,0xA8,0xE5,0xB1,0xEB,0x83 };
+    static const uint8_t exp_mla_h[16] = {
+        0x47,0x6F,0xC5,0x99,0xBB,0xB4,0x29,0xC0,
+        0x0F,0xBC,0x6D,0xA8,0x43,0x85,0x91,0x52 };
+    static const uint8_t exp_mls_b_q0[16] = {
+        0x39,0x17,0xD7,0x79,0xFD,0x63,0xAB,0xD5,
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+    emu64 *e = mk();
+    prog p = {0};
+    memcpy(e->fregs[2], vn, 16);
+    memcpy(e->fregs[3], vm, 16);
+    memcpy(e->fregs[1], va, 16);
+    emit(&p, 0x4EA39441u);                  /* mla v1.4s,v2.4s,v3.4s */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->fregs[1], exp_mla_s, 16) == 0, "mla v1.4s,v2.4s,v3.4s");
+    emu64_free(e);
+
+    e = mk();
+    prog q = {0};
+    memcpy(e->fregs[2], vn, 16);
+    memcpy(e->fregs[3], vm, 16);
+    memcpy(e->fregs[1], va, 16);
+    emit(&q, 0x6EA39441u);                  /* mls v1.4s,v2.4s,v3.4s */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(memcmp(e->fregs[1], exp_mls_s, 16) == 0, "mls v1.4s,v2.4s,v3.4s（累减）");
+    emu64_free(e);
+
+    e = mk();
+    prog r = {0};
+    memcpy(e->fregs[2], vn, 16);
+    memcpy(e->fregs[3], vm, 16);
+    memcpy(e->fregs[1], va, 16);
+    emit(&r, 0x4E639441u);                  /* mla v1.8h,v2.8h,v3.8h */
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    CHECK(memcmp(e->fregs[1], exp_mla_h, 16) == 0, "mla v1.8h,v2.8h,v3.8h");
+    emu64_free(e);
+
+    e = mk();
+    prog s = {0};
+    memcpy(e->fregs[2], vn, 16);
+    memcpy(e->fregs[3], vm, 16);
+    memcpy(e->fregs[1], va, 16);
+    memset(e->fregs[1] + 8, 0xEE, 8);
+    emit(&s, 0x2E239441u);                  /* mls v1.8b,v2.8b,v3.8b（Q=0） */
+    emit_exit(&s);
+    run_prog(e, &s, 1);
+    CHECK(memcmp(e->fregs[1], exp_mls_b_q0, 16) == 0,
+          "mls v1.8b Q=0：低 8B 结果、高 64 位清零");
+    emu64_free(e);
+
+    /* .2d MLA 为未分配编码，必须报非法 */
+    e = mk();
+    prog t = {0}; emit(&t, 0x4EE39441u);
+    if (emu64_load(e, t.buf, t.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "mla .2d 未分配编码报非法指令");
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -5108,6 +5360,9 @@ int main(void) {
     test_irq_eret_bank_w16();
     test_simd_logical_w16();
     test_simd_ldst_single_w18();
+    test_simd_longshl_w19();
+    test_simd_ld1r_w19();
+    test_simd_mla_w19();
     test_ro_sysregs();
     test_l32b_boot_insns();
     test_illegal();
