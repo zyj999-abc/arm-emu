@@ -4635,38 +4635,62 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- AdvSIMD BIC（3-same logical，size=01 区分 AND/BIC/EOR/ORR）---（r49：
-     * busybox init 实测 bic v2.16b,v7.16b,v0.16b=0x4E601CE2 capstone 对拍）。
-     * 编码 0Q001110 01 Rm 000111 Rn Rd：Vd = Vn & ~Vm；Q=0 高 64 位保持 --- */
-    DISP_44: dc_put(insn, 44);
-    if ((insn & 0x9FE0FC00u) == 0x0E601C00u) {
-        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
-        int q = (insn >> 30) & 1;
-        /* D1 修复：Q=0 时高 64 位清零，不得保留 */
-        int n = q ? 16 : 8;
-        uint8_t tmp[16];
-        memset(tmp, 0, 16);
-        for (int i = 0; i < n; i++)
-            tmp[i] = (uint8_t)(e->fregs[rn][i] & ~e->fregs[rm][i]);
-        memcpy(e->fregs[rd], tmp, 16);
+    /* --- AdvSIMD ADDP 标量形式（Dd = Vn.2d lane0+lane1）---
+     * 波16：init!__murmur2_or_cityhash 的 `addp d0,v0.2d`(0x5EF1B800)/
+     * `addp d1,v3.2d`(0x5EF1B860) 未实现 → EL0 SIGILL → InitFatalReboot。
+     * 与向量族区分在 U(bit29)=1、size=11；Rm 字段为固定 11000（保留）。
+     * 结果写 Vd 低 8 字节，高 64 位清零（ARM 语义：D 尺寸写的上半清零）。 */
+    if ((insn & 0xBFE0FC00u) == 0x1EE0B800u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        uint64_t a, b, sum;
+        memcpy(&a, e->fregs[rn], 8);
+        memcpy(&b, e->fregs[rn] + 8, 8);
+        sum = a + b;
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], &sum, 8);
         e->pc = next; return 0;
     }
 
-    /* --- AdvSIMD AND（3-same logical，size=01；r50 D14：busybox applet 实测
-     * and v1.16b,v1.16b,v0.16b=0x4E201C21）。Vd=Vn&Vm；Q=0 高 64 位清零。
-     * 与 BIC 同族（opcode bits15:10=000111），size 区分 AND(00)/BIC(01)。 --- */
-    DISP_45: dc_put(insn, 45);
-    if ((insn & 0x9FE0FC00u) == 0x0E201C00u) {
+    /* --- AdvSIMD 逻辑 3-same（AND/BIC/ORR/ORN/EOR；字节 lane .8b/.16b）---
+     * r49/r50 已有 AND/BIC（busybox）；波16 补 ORR/EOR/ORN：init!__murmur2_or_cityhash
+     * 的 `orr v2.16b,v2.16b,v16.16b`(0x4EB01C42) 未实现 → EL0 SIGILL →
+     * InitFatalReboot → reboot("bootloader")（build/w16-undef.err）。
+     * 编码 0 Q U 01110 0 opc(2) 1 Rm 000111 10 Rn Rd：
+     *   U=0：opc 00=AND 01=BIC 10=ORR 11=ORN；U=1：EOR(opc=00)。
+     * 关键：掩码必须包含 bit29(U) 与 bits23:22(opc)——旧 AND/BIC 掩码
+     * 0x9FE0FC00 忽略 U，会把 EOR 误判为 AND（潜在缺陷一并修正）。
+     * clang 编码基准（tests/simd_logical_w16.S）：
+     *   and=0x4E201C00 orr=0x4EA01C00 eor=0x6E201C00 bic=0x4E601C00 orn=0x4EE01C00。
+     * Q=0 时高 64 位清零。 */
+    DISP_44: dc_put(insn, 44);
+    if ((insn & 0xBFE0FC00u) == 0x0E601C00u ||  /* BIC */
+        (insn & 0xBFE0FC00u) == 0x0E201C00u ||  /* AND */
+        (insn & 0xBFE0FC00u) == 0x0EA01C00u ||  /* ORR */
+        (insn & 0xBFE0FC00u) == 0x0EE01C00u ||  /* ORN */
+        (insn & 0xBFE0FC00u) == 0x2E201C00u) {  /* EOR */
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
+        uint32_t masked = insn & 0xBFE0FC00u;
+        int op_and = masked == 0x0E201C00u;
+        int op_bic = masked == 0x0E601C00u;
+        int op_orr = masked == 0x0EA01C00u;
+        int op_orn = masked == 0x0EE01C00u;
         int n = q ? 16 : 8;
         uint8_t tmp[16];
         memset(tmp, 0, 16);
-        for (int i = 0; i < n; i++)
-            tmp[i] = (uint8_t)(e->fregs[rn][i] & e->fregs[rm][i]);
+        for (int i = 0; i < n; i++) {
+            uint8_t a = e->fregs[rn][i], b = e->fregs[rm][i], v;
+            if (op_and)      v = a & b;
+            else if (op_bic) v = a & ~b;
+            else if (op_orr) v = a | b;
+            else if (op_orn) v = a | ~b;
+            else             v = a ^ b;          /* EOR */
+            tmp[i] = v;
+        }
         memcpy(e->fregs[rd], tmp, 16);
         e->pc = next; return 0;
     }
+    DISP_45: dc_put(insn, 45);
 
     /* --- AdvSIMD TBL/TBX（表查找，r50：busybox init 实测
      * tbl v0.16b,{v4.16b,v5.16b},v1.16b=0x4E012080 clang 汇编 8 条对拍）。
@@ -5391,8 +5415,15 @@ static void take_exception(emu64 *e, int is_irq) {
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
                   | (uint64_t)spsr_m_of(cur);
-    e->elr_el[cur] = e->pc;
-    e->spsr_el[cur] = spsr;
+    /* 波16 根因修复：IRQ/FIQ 进入目标 EL1，返回地址与 PSTATE 必须存入
+     * **目标 EL** 的 ELR_EL1/SPSR_EL1（架构只有每 EL 一个 ELR，不存在
+     * ELR_EL0）。旧码按来源 EL 写 elr_el[0]/spsr_el[0]，而内核 eret
+     * （在 EL1 执行）读 elr_el[1]/spsr_el[1]，拿到的是上一次同步异常
+     * （如 EL0 缺页重试）残留的陈旧 ELR → eret 落回用户态指令中段，
+     * 跳过函数序言、寄存器残留，最终 SIGSEGV（init!memset 内
+     * x3 残留 0x10、stp [x3,#0x20]=0x20 触发 far=0x20 致命中止）。 */
+    e->elr_el[1] = e->pc;
+    e->spsr_el[1] = spsr;
     /* 目标 EL 与当前相同 -> 使用 VBAR + 向量偏移；否则从目标 EL 的 VBAR 起步 */
     uint64_t base;
     /* 目标 EL 固定 EL1；向量偏移按「来源 EL」选择：

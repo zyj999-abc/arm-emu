@@ -551,3 +551,148 @@ build/w15-probe-after*.log、build/w15-final-probe.err  # 修复后引导（无 
 build/w15-abortring.err     # 全部 EL0 abort 环形记录（SIGSEGV 定位）
 build/w15-test-core.log     # 单元测试
 ```
+
+---
+
+## 13. 波16：清除 init 第一阶段 SIGSEGV——IRQ/FIQ 异常进入 ELR/SPSR 银行错误（本波）
+
+### 13.1 定性（先结论）
+
+波15 的 `InitFatalReboot: signal 11` **不是** tagged 指针/TBI、页表遍历或长度污染，
+而是 **`take_exception()`（IRQ/FIQ 注入）把返回地址/PSTATE 写入了来源 EL 的银行**：
+EL0 用户态来 IRQ 时写 `elr_el[0]/spsr_el[0]`，而内核在 EL1 执行 `eret` 读
+`elr_el[1]/spsr_el[1]`，拿到上一次同步异常（EL0 缺页重试）残留的陈旧 ELR，
+落回用户态指令**中段**（跳过函数序言、寄存器残留），最终触发致命数据中止。
+
+| 项 | 实测值 |
+|---|---|
+| 波15 记录的 fatal | `elr=0x4a9c9c`（init!memset `stur q0,[x4,#-0x10]`），`far=0x10`、fsc=5、wnr=1 |
+| 本波复现 fatal | `elr=0x4a9d28`（同函数 zva 回退路径 `stp q0,q0,[x3,#0x20]`），`far=0x20`、fsc=5、wnr=1；cyc=415,952,806 |
+| fatal memset 实参 | `x0=0x020007de6ff5540`、`x1=0`、`x2=0x40`（**完全正常**）；`add x4,x0,x2=0x020007de6ff5580` 亦正确 |
+| 真正异常点 | cyc=415,938,127 用户态 IRQ 进入（`pc=VBAR+0x48c`，EL0→EL1）；内核处理约 14,672 步后于 cyc=415,952,799 执行 `eret`，**目标=陈旧 `elr_el[1]=0x4a9cc8`**（memset 中段） |
+| 后果 | 跳过 `0x4a9cc0/cc4` 的 `and x3,x0,#~0xf`，`x3` 残留 0x10 → `sub x2,x4,x3`/`sub x3,x3,#0x10`/`stp [x3,#0x20]` 写 VA 0x20 → SIGSEGV |
+
+### 13.2 取证链（全部当次日志）
+
+探针 `tools/diag_w16_init.c`（每步快照 + x0/x2/x4 变化链 + memset 入口实参环 +
+异常边界窗口追踪）与 `tools/diag_w16_reboot.c`（重启系统调用溯源）：
+
+- `build/w16-fatal.err`：fatal 现场 `[fatal] x0=... x2=... x3=0 x4=...`；`[usteps]`
+  还原同一 memset 调用（入口实参正常）以及随后 `eret` 从 0x4a9cc8 重入；
+  `[chg-x4@fatal] 命中 pc_after=4a9c4c insn=8b020004`（add 计算正确）。
+- `build/w16-reboot.err`（修复前无关，用于新阻塞）：`[uart cyc=422793169] ... 'bootloader'`；
+  SVC 记录 `[svc 34] cyc=422701659 elr=4ab860 x8=0x8e(142) x0=0xfee1dead
+  x1=0x28121969 x2=0xa1b2c3d4(RESTART2) x3=0x5101d9("bootloader")`；
+  符号化调用链 `libbase syscall ← android::init::RebootSystem ← InitFatalReboot`。
+- 关键反证：fatal 前一条用户指令流中，0x4a9c94/0x4a9cb0 路径正常执行并 `ret`
+  （u18696..u1883，cyc=415,938,1xx），随后 PC 经内核 eret 跳回 0x4a9cc8（u1885），
+  两条路径之间无 `bl memset` 入口（MS 环无新记录）——证明是**异常返回目标错误**而非调用参数错误。
+
+### 13.3 推进中顺带修复的两个真实 SIMD 缺口（core/arm64.c）
+
+越过 SIGSEGV 后 init 继续执行，在 `android::init::FirstStageMain` 前的
+`std::__murmur2_or_cityhash` 连续触发两条未实现编码（均由 EL0 undef 注入
+SIGILL → `InitFatalReboot` → `reboot("bootloader")`，探针 `build/w16-undef*.err`）：
+
+| # | 缺陷 | 现场 | 修复 |
+|---|---|---|---|
+| 1 | AdvSIMD 逻辑 3-same 仅实现 AND/BIC；缺 ORR/EOR/ORN。且旧掩码 0x9FE0FC00 **忽略 bit29(U)**，会把 EOR 误判成 AND（潜在错误） | `elr=0x31df04 insn=0x4EB01C42` = `orr v2.16b,v2.16b,v16.16b` | 统一按 `0xBFE0FC00` 掩码区分 U/bit23:22：AND/BIC/ORR/ORN/EOR，Q=0 高 64 位清零；clang 编码基准 `tests/simd_logical_w16.S` |
+| 2 | ADDP 标量形式 `addp Dd,Vn.2d` 未实现（向量族只覆盖 U=0） | `elr=0x31df1c insn=0x5EF1B800`、`0x31df20 insn=0x5EF1B861`（ADD 后紧接） | 新增分支 `mask 0xBFE0FC00==0x1EE0B800`；Dd=lane0+lane1，写低 8B、上半清零；编码基准 `tests/addp_scalar_w16.S` |
+
+双向单测 `tests/test_core.c::test_simd_logical_w16`（7 项，含 init 实测编码 0x4EB01C42、
+EOR 不得误判为 AND、ADDP d0,v3.2d）。
+
+### 13.3b SIGSEGV 根因修复（core/arm64.c）
+
+`take_exception()` 改为写**目标 EL（EL1）**银行：
+
+```c
+e->elr_el[1] = e->pc;      /* 旧：e->elr_el[cur]（cur=0 时写到不存在的 ELR_EL0 语义槽） */
+e->spsr_el[1] = spsr;      /* 旧：e->spsr_el[cur] */
+```
+
+架构依据：异常进入目标 EL 时保存 PSTATE/返回地址到目标 EL 的 SPSR/ELR；AArch64 每 EL
+一个 ELR，不存在「EL0 的 ELR」。其余入口（sync abort/undef/SError/debug）本就写
+`elr_el[1]/spsr_el[1]`，本修复使四条路径一致。EL2 boot 阶段不受影响（回归 Debian/ACK 全绿）。
+
+双向单测 `tests/test_core.c::test_irq_eret_bank_w16`（8 项）：EL0 来 IRQ/FIQ 时
+handler 经 `mrs elr_el1/spsr_el1` 读到的必须是**被打断指令+4**与被打断现场
+（M=EL0t、NZCV/DAIF 保留），`eret` 后精确回到该 PC。
+负向对照：用修复前实现编译同一测试，8 项全部 FAIL（`build/w16-neg.log`），修复后 0 失败。
+
+### 13.4 推进（实测串口行，官方三件套）
+
+命令：`./build/armemu androidboot build/android/boot.img --vendor-boot build/android/vendor_boot.img
+--init-boot build/android/init_boot.img --max 480000000`（rc=1 err=0，预算耗尽，无 SIGSEGV）
+日志 `build/w16-android-boot.json`（串口另存 `build/w16-android-serial.txt`）：
+
+```
+[    6.754229][    T1] init: init first stage started!
+[    6.765234][    T1] init: Loading module /lib/modules/virtio_blk.ko with args ''
+[    6.784139][    T1] init: Loaded kernel module /lib/modules/virtio_blk.ko
+[    6.785076][    T1] init: Loading module /lib/modules/virtio_console.ko with args ''
+[    6.807439][    T1] init: Loaded kernel module /lib/modules/virtio_console.ko
+[    6.808378][    T1] init: Loading module /lib/modules/virtio_dma_buf.ko with args ''
+[    6.813411][    T1] init: Loaded kernel module /lib/modules/virtio_dma_buf.ko
+[    6.814373][    T1] init: Loading module /lib/modules/virtio_mmio.ko with args ''
+[    6.828155][    T1] virtio-mmio a000200.virtio-blk: Wrong magic value 0x00000000!
+[    6.829068][    T1] virtio-mmio a000400.virtio-console: Wrong magic value 0x00000000!
+[    6.830517][    T1] init: Loaded kernel module /lib/modules/virtio_mmio.ko
+[    6.831976][    T1] init: Loading module /lib/modules/virtio_pci_modern_dev.ko with args ''
+[    6.959055][    T1] reboot: Restarting system with command 'bootloader'
+[    6.959427][    T1] Reboot failed -- System halted
+```
+
+即：SIGSEGV 消失；init 完成 virtio 模块加载并推进到 FirstStageMount，
+因无可用系统分区主动 fatal 重启；尚未出现 `/system` 挂载、property 初始化或早期 service/zygote 日志。
+
+### 13.5 下一阻塞（确定性，已定性为环境缺口而非模拟器缺陷）
+
+- **现象**：模块加载完成后 init 主动重启到 bootloader（非内核 panic；rc/err 正常）。
+- **实测链路**：`reboot(0xfee1dead,0x28121969,LINUX_REBOOT_CMD_RESTART2,"bootloader")`
+  发起于 cyc=422,701,659；调用链符号化 = `libbase syscall` ←
+  `android::init::RebootSystem(...)` ← `InitFatalReboot(int)`。
+- **根因文本（实测捕获）**：`FirstStageMain` 在 LOG(FATAL) 时经
+  `InitAborter(const char*)` 调 `abort()`（信号 signum=6=SIGABRT），消息为：
+  **`"Failed to mount required partitions early ..."`**
+  （证据 `build/w16-abort4.err`：`[init-abort] msg_ptr=b400007de6ff5cd0` +
+  `[init-abort] msg="Failed to mount required partitions early ..."`；
+  fp 回溯 `FirstStageMain(0x30a89c) → LogMessage::~LogMessage → SetAborter lambda → InitAborter → abort`）。
+- **定性**：这是 **init 对缺失系统分区的正常 fatal 行为**，不是模拟器缺陷——
+  DTB 声明 `virtio-blk@0xa000200`/`virtio-console@0xa000400`，机器模型仅实现
+  net 槽 `@0xa000000`（`core/machine.c`），真核报 `Wrong magic value 0x00000000`，
+  且 generic ramdisk 无 `/system/bin/init` 与 fstab。
+- **下一波方案（二选一）**：①实现 virtio-blk/console MMIO 槽（`core/virtio.c` 已有
+  modern transport，可扩 blk queue）；②构建含 fstab+`/system` 的 initramfs/挂载方案。
+  不得改镜像内容掩盖缺陷。
+
+### 13.6 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make cli` | 0 | libarmemu.so + build/armemu | `build/w16r-cli.log` |
+| `make check` | 0 | 单元 failures=0（含 test_irq_eret_bank_w16 8/8、test_simd_logical_w16 7/7）；差分 asm 51/51、fpvec 842/842；enc 53/53；fdt_check/memguard PASS；SELFTEST/ANDROID BOOTIMG PASS | `build/w16r-check.log` |
+| `make diff` | 0 | asm 51/51、fpvec 842/842（interp+JIT vs ref，jit_fail=0） | `build/w16r-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w16r-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w16r-android.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（smc_selfmod/cache_storm/exc_undef_el0/exc_async） | `build/w16r-stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；serial_sha256=`08a299a2…0702ca3`（与修复前逐字节一致）；5 条 `L4-REAL-USERLAND`（含 `/init is running on arm-emu`）；尾部为预期 kill-init panic；wall 589s | `build/w16-debian-regress.log` |
+| 负向对照（修复前实现） | — | `test_irq_eret_bank_w16` 8 项全部 FAIL | `build/w16-neg.log` |
+
+汇总：`build/w16r-summary.txt`。
+
+### 13.7 本波工具/文件
+
+```
+core/arm64.c            # take_exception 写目标 EL1 的 ELR_EL1/SPSR_EL1；SIMD 逻辑 3-same 五 ops；ADDP 标量
+tests/test_core.c       # test_irq_eret_bank_w16（8 项）+ test_simd_logical_w16（7 项）
+tests/simd_logical_w16.S / tests/addp_scalar_w16.S  # clang 编码基准
+tools/diag_w16_init.c   # SIGSEGV 取证：全步快照/寄存器变化链/memset 实参环/异常边界窗口
+tools/diag_w16_reboot.c # 重启 syscall/fatal-signal/InitAborter 消息/fp 回溯溯源
+build/w16-fatal*.err    # SIGSEGV 现场与指令流证据（修复前）
+build/w16-undef*.err    # SIMD 缺口（ORR/ADDP）EL0 undef 证据
+build/w16-abort4.err    # "Failed to mount required partitions early ..." 捕获 + fp 回溯
+build/w16-android-boot.json / build/w16-android-serial.txt  # 修复后引导串口
+build/w16r-*.log        # 最终回归
+build/w16-neg.log       # 修复前负向对照
+```

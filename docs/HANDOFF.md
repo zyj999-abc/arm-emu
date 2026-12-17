@@ -2,7 +2,16 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-17（**波10：virtio-net 设备 + 宿主用户态后端**：net 槽 `0x0A00_0000` virtio-mmio v2 transport 落地（Feature=MAC(bit5)|STATUS(bit16)|VERSION_1(bit32)，净荷前缀 12B `virtio_net_hdr_v1`；Desc/Avail/Used=0x080/0x090/0x0A0——纠正旧稿 Avail 0x088/Used 0x090）；`core/virtio_net.c` 进程内 SLIRP 式 NIC/NAT（ARP 代理/ICMP echo 代答/UDP NAT/TCP 中继，gw_ip→127.0.0.1 重定向；普通 host socket、无 root/TAP/raw）；真核实测 ARP+UDP+TCP 双向：guest `UDP: recv n=25`、`TCP: connect 10.0.2.2:8080 OK`/`recv n=132`（HTTP 全文），日志 `build/w10-boot-net.log`、宿主侧 `build/w10-{udp,http}.log`，复现 `tools/net-demo.sh`。顺带修复 GICC PMR 优先级比较反向（真核 SPI 中断全丢）与 `timer_irq.asm` 旧 SP804 基址；`make check` RC=0（差分 51/51 + fpvec 842）、`make boottest` RC=0。前一轮 **2026-12-16（波9：设备模型 M9 基础改造收口（DEV-01/03/05）**：SP804 迁至 `0x0A00_4000`（IRQ 36/37 不变，真核 clocksource 探测正常）；DRAM 契约统一 1GiB（真核 `Memory: 97312K/1048576K`，后备 `0x8400_0000` mmap NORESERVE 惰性分配）；mkdtb 扩展 reserved-memory/virtio×3/fb，fdt_check 正反 20 节点全 PASS；fb 寄存器骨架 + simpledrm 实测注册 fb0（扫描区实测修正为 `0x5F00_0000`+no-map）；`make check`/`make boottest`/`stress.py` 全绿、真实 boot 3e9 JIT 关/开归一化串口一致（1.08×）。前一轮 **2026-12-14（波7d：MMU/真实内核路径 JIT 生效（VA→PA）**：`jit_fetch_pa()` 在 SCTLR.M=1 时走真实 `mmu_walk_core()` 四级页表解析 PA，TB 键带 TTBR0/TTBR1；写入与映射变更采用延迟合并失效（置脏+复位直链槽+`jit_seq`），维护指令按语义精确化。3e9 实测 hits **912.47M/2323.5M**（对照波7c 420），同轮 **1.07×**（368.89s vs 395.25s），串口归一化逐字节一致；`make check`/`make boottest`/`tools/stress.py` 全绿（日志 `build/wave7d-*`）。前一轮 **波7c：JIT 长跑稳定性 + SMC/异常压力 + 真实 boot 端到端验收**：SMC 自改写/4096 次维护风暴、EL0 UDF 与异步 IRQ 注入均与 JIT 交织双跑逐块等价；long_mix 3 轮关/开 cycles 恒等、≈2.0×；真实 busybox boot 归一化串口逐字节一致，JIT 端到端 ≈0.97×（MMU 开后回退解释器），`make check`/`make diff`/`make boottest` 全绿，日志 `build/wave7c-*.log`。前一轮 **波6：块级 TCG JIT——模板发射 + 直接块链接 + SMC 失效**。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）；`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致（日志 `build/bench-wave6-*.log`、`build/diff_jit.log`）。前一轮 **波5：JIT 原型 A——度量基线 + 线程化解释 + JIT 基础设施**）。新增可复现基准 `tools/programs/bench_int.asm`/`bench_mem.asm` + `tools/bench_runner.c` + `tools/bench.py`（多轮中位数、日志入 build/）；step() 改造为「解码结果缓存 + computed-goto」线程化（链首标签 + 命中直达，语义逐条等价），热路径小工具 always_inline、MMU-off 取指内联，紧整数 75.6→131.5M insn/s、访存 50.1→88.6M（同会话交替 1.73×/1.94×）；同时落地 JIT 骨架：codebuf（mmap RW → mprotect RX W^X 两步）、字节发射 API、TB lookup 切换点与统计、运行期开关 `ARMEMU_JIT`/`emu64_set_jit`（默认关）；可选最小 TCG 未做，留波6。`make check` RC=0 / 差分 51/51、`make boottest` RC=0；设计见 `docs/design/jit.md`。详见第 4 节）
+> 最近更新：2026-12-17（**波16：清除 init 第一阶段 SIGSEGV**——根因是 IRQ/FIQ 异常进入时
+> `take_exception()` 把 ELR/SPSR 写入来源 EL 银行（`elr_el[0]/spsr_el[0]`），内核在 EL1 `eret`
+> 读到陈旧 `elr_el[1]`，落回用户指令中段（init!memset 跳过序言、x3 残留致 far=0x20 致命中止）；
+> 修复为写目标 EL1 银行，双向单测 8 项（修复前负向对照 8 项全 FAIL）；推进中顺带补齐 AdvSIMD 逻辑
+> 3-same ORR/EOR/ORN（旧掩码会把 EOR 误判成 AND）与 ADDP 标量 `addp Dd,Vn.2d`。SIGSEGV 消失后
+> init 越过两次 SIGILL、完成 virtio 模块加载，最终因 FirstStageMain LOG(FATAL)
+> `"Failed to mount required partitions early ..."`（无 virtio-blk/fstab，环境缺口）触发
+> InitFatalReboot→`reboot(...,"bootloader")`；make cli/check/diff/boottest/android_check/stress
+> 全 RC=0、Debian 真核 err=0 且串口 sha 逐字节一致（详见第 4/10 节）。
+> 前一轮 **2026-12-17（波10：virtio-net 设备 + 宿主用户态后端**：net 槽 `0x0A00_0000` virtio-mmio v2 transport 落地（Feature=MAC(bit5)|STATUS(bit16)|VERSION_1(bit32)，净荷前缀 12B `virtio_net_hdr_v1`；Desc/Avail/Used=0x080/0x090/0x0A0——纠正旧稿 Avail 0x088/Used 0x090）；`core/virtio_net.c` 进程内 SLIRP 式 NIC/NAT（ARP 代理/ICMP echo 代答/UDP NAT/TCP 中继，gw_ip→127.0.0.1 重定向；普通 host socket、无 root/TAP/raw）；真核实测 ARP+UDP+TCP 双向：guest `UDP: recv n=25`、`TCP: connect 10.0.2.2:8080 OK`/`recv n=132`（HTTP 全文），日志 `build/w10-boot-net.log`、宿主侧 `build/w10-{udp,http}.log`，复现 `tools/net-demo.sh`。顺带修复 GICC PMR 优先级比较反向（真核 SPI 中断全丢）与 `timer_irq.asm` 旧 SP804 基址；`make check` RC=0（差分 51/51 + fpvec 842）、`make boottest` RC=0。前一轮 **2026-12-16（波9：设备模型 M9 基础改造收口（DEV-01/03/05）**：SP804 迁至 `0x0A00_4000`（IRQ 36/37 不变，真核 clocksource 探测正常）；DRAM 契约统一 1GiB（真核 `Memory: 97312K/1048576K`，后备 `0x8400_0000` mmap NORESERVE 惰性分配）；mkdtb 扩展 reserved-memory/virtio×3/fb，fdt_check 正反 20 节点全 PASS；fb 寄存器骨架 + simpledrm 实测注册 fb0（扫描区实测修正为 `0x5F00_0000`+no-map）；`make check`/`make boottest`/`stress.py` 全绿、真实 boot 3e9 JIT 关/开归一化串口一致（1.08×）。前一轮 **2026-12-14（波7d：MMU/真实内核路径 JIT 生效（VA→PA）**：`jit_fetch_pa()` 在 SCTLR.M=1 时走真实 `mmu_walk_core()` 四级页表解析 PA，TB 键带 TTBR0/TTBR1；写入与映射变更采用延迟合并失效（置脏+复位直链槽+`jit_seq`），维护指令按语义精确化。3e9 实测 hits **912.47M/2323.5M**（对照波7c 420），同轮 **1.07×**（368.89s vs 395.25s），串口归一化逐字节一致；`make check`/`make boottest`/`tools/stress.py` 全绿（日志 `build/wave7d-*`）。前一轮 **波7c：JIT 长跑稳定性 + SMC/异常压力 + 真实 boot 端到端验收**：SMC 自改写/4096 次维护风暴、EL0 UDF 与异步 IRQ 注入均与 JIT 交织双跑逐块等价；long_mix 3 轮关/开 cycles 恒等、≈2.0×；真实 busybox boot 归一化串口逐字节一致，JIT 端到端 ≈0.97×（MMU 开后回退解释器），`make check`/`make diff`/`make boottest` 全绿，日志 `build/wave7c-*.log`。前一轮 **波6：块级 TCG JIT——模板发射 + 直接块链接 + SMC 失效**。紧整数 7 轮中位 **1218.7M insn/s**（线程化 124.6M，9.78×；纯解释 75.9M，16.1×），阈值 ≥300M 达标；访存 231.2M（2.71×）；`make check`/`make diff`/`make boottest` 全绿，`ARMEMU_JIT=1` 差分 **51/51**，fib/test_boot 串口逐字节一致（日志 `build/bench-wave6-*.log`、`build/diff_jit.log`）。前一轮 **波5：JIT 原型 A——度量基线 + 线程化解释 + JIT 基础设施**）。新增可复现基准 `tools/programs/bench_int.asm`/`bench_mem.asm` + `tools/bench_runner.c` + `tools/bench.py`（多轮中位数、日志入 build/）；step() 改造为「解码结果缓存 + computed-goto」线程化（链首标签 + 命中直达，语义逐条等价），热路径小工具 always_inline、MMU-off 取指内联，紧整数 75.6→131.5M insn/s、访存 50.1→88.6M（同会话交替 1.73×/1.94×）；同时落地 JIT 骨架：codebuf（mmap RW → mprotect RX W^X 两步）、字节发射 API、TB lookup 切换点与统计、运行期开关 `ARMEMU_JIT`/`emu64_set_jit`（默认关）；可选最小 TCG 未做，留波6。`make check` RC=0 / 差分 51/51、`make boottest` RC=0；设计见 `docs/design/jit.md`。详见第 4 节）
 
 ## 1. 总目标（用户原意，不可收窄）
 在 x86_64 Linux 上运行一台**从 0 自研的 ARM64 模拟器**，复现真机从加电到 App 的全链路计算行为：
@@ -24,6 +33,30 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-17 · **波16：清除 init 第一阶段 SIGSEGV——IRQ/FIQ 进入 ELR/SPSR 银行错误**。
+  ① **根因（实证闭环）**：EL0 用户态来 IRQ 时 `take_exception()` 按**来源 EL** 写
+  `elr_el[0]/spsr_el[0]`；内核在 EL1 执行 `eret` 读 `elr_el[1]/spsr_el[1]`，拿到上一次
+  同步异常残留的陈旧 ELR，落回用户指令中段。现场：fatal memset 实参正常
+  （`x0=0x020007de6ff5540, x2=0x40`），但 cyc=415,952,799 的 `eret` 目标为陈旧
+  `0x4a9cc8`（init!memset 中段，跳过 `x3=x0&~0xf`，`x3` 残留 0x10）→ `stp [x3,#0x20]=0x20`
+  → far=0x20 SIGSEGV。排除 TBI/tagged pointer、页表遍历、权限与长度污染（地址变换域不含顶字节，add 计算正确）。
+  ② **修复**：`core/arm64.c::take_exception` 写目标 EL1 银行；双向单测
+  `tests/test_core.c::test_irq_eret_bank_w16`（8 项），修复前负向对照 8 项全 FAIL。
+  ③ **推进**：SIGSEGV 消失；顺带补两个真实 SIMD 缺口——AdvSIMD 逻辑 3-same ORR/EOR/ORN
+  （旧 AND/BIC 掩码忽略 bit29(U)，会把 EOR 误判为 AND）与 ADDP 标量 `addp Dd,Vn.2d`；
+  init 越过 `std::__murmur2_or_cityhash` 的两次 SIGILL，完成 virtio_blk/console/dma_buf/mmio
+  模块加载并到达 FirstStageMount。
+  ④ **下一阻塞（环境缺口，非模拟器缺陷）**：`FirstStageMain` LOG(FATAL)
+  **`"Failed to mount required partitions early ..."`** → `InitAborter` → `abort()`
+  → InitFatalReboot → `reboot(...,RESTART2,"bootloader")`（消息与 fp 回溯实测：
+  `build/w16-abort4.err`）。根因：DTB 声明 virtio-blk@0xa000200/virtio-console@0xa000400，
+  机器模型仅实现 net 槽 @0xa000000；generic ramdisk 无 fstab//system/bin/init。下一波建议
+  实现 virtio-blk MMIO 槽或构建可挂载的 initramfs/system 方案。
+  ⑤ **回归**：make cli/check/diff/boottest/android_check/stress 全 RC=0（单元 failures=0，含
+  test_irq_eret_bank_w16 8 项 + test_simd_logical_w16 7 项；asm 51/51、fpvec 842/842）；
+  Debian 真核 `--max 2e9` rc=1 err=0、serial_sha256 与修复前逐字节一致、5 条
+  L4-REAL-USERLAND（`build/w16-debian-regress.log`）。
+  证据：`build/w16-fatal*.err`、`build/w16-reboot*.err`、`build/w16-android-serial.txt`、`build/w16r-*.log`。
 - 2026-12-17 · **波13：ACK `__rmqueue_pcplist` UBSan trap 收口——三个模拟器语义缺陷**。
   ① **定性（推翻"误报"假设）**：`brk #0x5512` = clang `-fsanitize=bounds -fsanitize-trap` 编码（本机对照实验），内核确实越界；根因是模拟器把内核带到越界路径。原阻塞 pc=`__rmqueue_pcplist+0xef8`（反汇编 `build/w13-disasm-rmqueue-real.txt`，VA→Image 偏移 `va-0xffffffc008000000`）。
   ② **缺陷1（BFM/BFXIL 连续位域）**：`bfxil w11,w9,#14,#1` 旧实现 `(src>>imr)&((1<<(ims+1))-1)` 放到 bit0；正确 `dst[imms:immr]=src[width-1:0]`。现场 `calculate_sizes` 期望 allocflags=0x40010、实测 0x40018（多 __GFP_MOVABLE）；gfp_migratetype()（本镜像 include/linux/gfp.h 按位打包）映射成 MIGRATE_HIGHATOMIC(3) → fallbacks 行 {0,0,0} → bounds trap。修复后新_slab gfp=0x12010、mt=2。
@@ -419,3 +452,42 @@
   证据 `build/w15-abortring.err`、`build/w15-disasm-init-zva.txt`。
 - **回归**：`make check`/`diff`/`boottest`/`android_check`/stress 全 RC=0（日志 `build/w15r-*.log`，汇总 `build/w15r-summary.txt`）；Debian 真核 `--max 2e9` `err=0`、4 条 `L4-REAL-USERLAND`（含 `/init is running on arm-emu`，`build/w15-debian-regress.log`）；单元 `failures=0`（`build/w15-test-core.log`）。
 - **工具**：`tools/diag_w15_fault.c`（EL0 fault 取证探针）。
+
+## 10. 波16 L4b 状态（2026-12-17）
+
+- **定性（实证闭环）**：SIGSEGV 根因是 **`take_exception()`（IRQ/FIQ）ELR/SPSR 银行错误**。
+  EL0 来中断时旧码写 `elr_el[0]/spsr_el[0]`（架构无 ELR_EL0），内核在 EL1 执行 `eret`
+  读 `elr_el[1]/spsr_el[1]`，拿到上一次同步异常残留的陈旧 ELR。实测：cyc=415,938,127
+  用户态 IRQ（VBAR+0x48c）→ cyc=415,952,799 `eret` 目标=陈旧 `0x4a9cc8`
+  （init!memset 中段；跳过 `x3=x0&~0xf`，残留 0x10）→ `stp [x3,#0x20]=0x20`
+  数据中止（far=0x20）→ SIGSEGV。**排除** TBI/tagged pointer、页表遍历、权限、长度污染
+  （fatal memset 实参 x0=0x020007de6ff5540/x2=0x40 正常，add 结果正确）。
+  证据：`build/w16-fatal.err`（`[usteps]`/`[chg-*@fatal]`）、`build/w16-reboot.err`。
+- **修复**：`core/arm64.c::take_exception` 写 `e->elr_el[1]/e->spsr_el[1]=[目标 EL1 现场]`；
+  双向单测 `tests/test_core.c::test_irq_eret_bank_w16`（IRQ+FIQ 共 8 项）；
+  负向对照（旧实现编译同测）8 项全 FAIL（`build/w16-neg.log`）。
+- **顺带修复两个真实 SIMD 缺口**：①逻辑 3-same 只实现 AND/BIC，缺 ORR/EOR/ORN，
+  且旧掩码忽略 bit29(U) 会把 EOR 误判为 AND——统一为 U/opc 精确译码
+  （编码基准 `tests/simd_logical_w16.S`，含 init 实测指令 0x4EB01C42=`orr v2.16b,...`）；
+  ②ADDP 标量形式 `addp Dd,Vn.2d`（0x5EF1B800）未实现——新增分支。单测
+  `test_simd_logical_w16` 7 项。证据 `build/w16-undef*.err`、`build/w16-abort4.err`。
+- **推进**：官方三件套 `--max 4.8e8` rc=1 err=0，串口越过 `init first stage started` 与
+  `Freeing unused kernel memory`，加载 virtio_blk/virtio_console/virtio_dma_buf/virtio_mmio
+  内核模块；随后 `reboot: Restarting system with command 'bootloader'` /
+  `Reboot failed -- System halted`。日志 `build/w16-android-boot.json`、
+  `build/w16-android-serial.txt`。未达 /system 挂载 / property / zygote。
+- **下一阻塞（环境缺口，非模拟器缺陷）**：信号号实测 signum=6=SIGABRT，来自
+  `FirstStageMain` 的 LOG(FATAL)：**`"Failed to mount required partitions early ..."`**
+  （`build/w16-abort4.err` 捕获 `InitAborter` 的 msg_ptr 并读出文本；fp 回溯
+  `FirstStageMain(0x30a89c)→LogMessage::~LogMessage→SetAborter lambda→InitAborter→abort`），
+  随后 InitFatalReboot → `reboot(...,RESTART2,"bootloader")`。根因：DTB 声明
+  virtio-blk@0xa000200/virtio-console@0xa000400，机器模型仅实现 net@0xa000000；
+  generic ramdisk 无 fstab//system/bin/init。下一波建议实现 virtio-blk MMIO 槽，
+  或构建含 fstab 的可挂载 initramfs/system 方案。
+- **回归**：make cli/check/diff/boottest/android_check/stress 全 RC=0（单元 failures=0，
+  含 test_irq_eret_bank_w16 8 项 + test_simd_logical_w16 7 项；asm 51/51、fpvec 842/842、
+  memguard/fdt PASS；`build/w16r-*.log`）；Debian 真核 `boot_run.py --jit 0 --max 2e9`
+  rc=1 err=0、cycles=1,999,999,790、serial_sha256 与修复前一致、5 条 `L4-REAL-USERLAND`
+  （`build/w16-debian-regress.log`）。
+- **工具**：`tools/diag_w16_init.c`（每步快照 + 寄存器变化链 + memset 实参环 +
+  异常边界窗口）；`tools/diag_w16_reboot.c`（SVC/UART 周期 + 重启信号溯源）。

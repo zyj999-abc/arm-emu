@@ -4609,6 +4609,133 @@ static void test_irq_vector_lower_el_w14(void) {
     emu64_free(e);
 }
 
+/* 波16：异步异常（IRQ/FIQ）进入目标 EL1 时，ELR_EL1/SPSR_EL1 必须是
+ * **被打断现场**。旧实现按来源 EL 写 elr_el[0]/spsr_el[0]，内核在 EL1
+ * 执行 eret 时读到陈旧 elr_el[1]（上一次 EL0 缺页重试地址），落回用户态
+ * 指令中段——init!memset 跳过序言，x3 残留致 stp [x3,#0x20]=0x20 致命
+ * SIGSEGV（build/w16-fatal*.err）。双向验证：handler 读 ELR/SPSR 落内存，
+ * eret 后必须精确回到被打断指令的下一条；SPSR 保存被打断现场（M=EL0t）。 */
+static void test_irq_eret_bank_w16(void) {
+    printf("== test_irq_eret_bank_w16\n");
+    static const uint64_t kData = 0x8000ull;
+    for (int phase = 0; phase < 2; phase++) {          /* 0=IRQ, 1=FIQ */
+        emu64 *e = mk();
+        prog user = {0};
+        emit(&user, 0xD503201Fu);                      /* nop（被打断点） */
+        emit(&user, 0x14000000u);                      /* b .（原地循环） */
+        emu64_load(e, user.buf, user.n, ENTRY);
+
+        prog h = {0};
+        emit(&h, 0xD5384020u);                         /* mrs x0, elr_el1 */
+        emit(&h, 0xD5384001u);                         /* mrs x1, spsr_el1 */
+        emit(&h, movz(1, 2, (uint32_t)kData, 0));      /* movz x2, #0x8000 */
+        emit(&h, str_x(0, 2, 0));                      /* str x0, [x2] */
+        emit(&h, str_x(1, 2, 8));                      /* str x1, [x2, #8] */
+        emit(&h, 0xD69F03E0u);                         /* eret */
+        uint64_t vec = phase == 0 ? 0x5480ull : 0x5400ull;
+        emu64_load(e, h.buf, h.n, vec);
+
+        e->el = 0; e->vbar_el1 = 0x5000; e->daif = 0;
+        e->nzcv = 0xA;                                  /* 故意留标志，验证 SPSR 保存 */
+        if (phase == 0) e->irq_pending = 1; else e->fiq_pending = 1;
+        uint64_t rc = emu64_run(e, ENTRY, 200);
+        uint64_t saved_elr = 0, saved_spsr = 0;
+        for (int i = 0; i < 8; i++) {
+            saved_elr |= (uint64_t)e->mem[kData + i] << (8 * i);
+            saved_spsr |= (uint64_t)e->mem[kData + 8 + i] << (8 * i);
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s：handler 读 ELR_EL1=被打断指令+4",
+                 phase == 0 ? "IRQ" : "FIQ");
+        CHECK(saved_elr == (uint64_t)ENTRY + 4, msg);
+        snprintf(msg, sizeof msg, "%s：ELR_EL1 写入目标 EL1 bank（非来源 EL0）",
+                 phase == 0 ? "IRQ" : "FIQ");
+        CHECK(e->elr_el[1] == (uint64_t)ENTRY + 4, msg);
+        /* SPSR 保存的是被打断现场（EL0t，M=0b0000）+ NZCV/DAIF */
+        snprintf(msg, sizeof msg, "%s：SPSR_EL1.M=EL0t 且保存 NZCV/DAIF",
+                 phase == 0 ? "IRQ" : "FIQ");
+        CHECK((saved_spsr & 0xF) == 0x0 && ((saved_spsr >> 28) & 0xF) == 0xA &&
+              ((saved_spsr >> 6) & 0xF) == 0x0, msg);
+        snprintf(msg, sizeof msg, "%s：eret 精确回到 ENTRY+4（EL0）",
+                 phase == 0 ? "IRQ" : "FIQ");
+        CHECK(rc != (uint64_t)-1 && e->pc == (uint64_t)ENTRY + 4 && (e->el & 3) == 0,
+              msg);
+        emu64_free(e);
+    }
+}
+
+/* 波16：AdvSIMD 逻辑 3-same（AND/BIC/ORR/ORN/EOR）。编码基准由 clang
+ * （tests/simd_logical_w16.S / tests/addp_scalar_w16.S）对拍；
+ * 其中 ORR v2.16b,v2.16b,v16.16b=0x4EB01C42
+ * 正是 init!__murmur2_or_cityhash 触发 SIGILL 的指令。 */
+static void test_simd_logical_w16(void) {
+    printf("== test_simd_logical_w16\n");
+    {
+        emu64 *e = mk();
+        for (int i = 0; i < 16; i++) { e->fregs[2][i] = 0xF0; e->fregs[16][i] = 0x0F; }
+        prog p = {0}; emit(&p, 0x4EB01C42u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[2][0] == 0xFF && e->fregs[2][15] == 0xFF,
+              "ORR v2.16b,v2.16b,v16.16b（init 实测编码）");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        memset(e->fregs[4], 0xAA, 16); memset(e->fregs[5], 0x3C, 16);
+        prog p = {0}; emit(&p, 0x6E251C83u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[3][0] == 0x96 && e->fregs[3][15] == 0x96,
+              "EOR v3.16b,v4.16b,v5.16b（不得被误判为 AND）");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        memset(e->fregs[1], 0xF0, 16); memset(e->fregs[2], 0x3C, 16);
+        prog p = {0}; emit(&p, 0x4E221C20u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[0][0] == 0x30 && e->fregs[0][15] == 0x30,
+              "AND v0.16b,v1.16b,v2.16b");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        memset(e->fregs[7], 0xFF, 16); memset(e->fregs[8], 0x0F, 16);
+        prog p = {0}; emit(&p, 0x4E681CE6u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[6][0] == 0xF0 && e->fregs[6][15] == 0xF0,
+              "BIC v6.16b,v7.16b,v8.16b");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        memset(e->fregs[10], 0xC0, 16); memset(e->fregs[11], 0x30, 16);
+        prog p = {0}; emit(&p, 0x4EEB1D49u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[9][0] == 0xCF && e->fregs[9][15] == 0xCF,
+              "ORN v9.16b,v10.16b,v11.16b");
+        emu64_free(e);
+    }
+    {
+        /* ADDP 标量：addp d0,v3.2d = lane0+lane1（波16 init 实测编码） */
+        emu64 *e = mk();
+        uint64_t a = 0x0123456789ABCDEFull, b = 0x1111111111111111ull;
+        memcpy(e->fregs[3], &a, 8);
+        memcpy(e->fregs[3] + 8, &b, 8);
+        prog p = {0}; emit(&p, 0x5EF1B860u); emit_exit(&p); run_prog(e, &p, 1);
+        uint64_t got = 0;
+        memcpy(&got, e->fregs[0], 8);
+        CHECK(got == a + b && e->fregs[0][8] == 0 && e->fregs[0][15] == 0,
+              "ADDP d0,v3.2d = lane0+lane1，高 64 位清零");
+        emu64_free(e);
+    }
+    {
+        /* Q=0（.8b）：只写低 8 字节，高 64 位清零 */
+        emu64 *e = mk();
+        memset(e->fregs[16], 0xAA, 16); memset(e->fregs[17], 0x55, 16);
+        memset(e->fregs[15], 0xCC, 16);
+        prog p = {0}; emit(&p, 0x0EB11E0Fu); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[15][0] == 0xFF && e->fregs[15][7] == 0xFF &&
+              e->fregs[15][8] == 0 && e->fregs[15][15] == 0,
+              "ORR v15.8b,v16.8b,v17.8b 高 64 位清零");
+        emu64_free(e);
+    }
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -4641,6 +4768,8 @@ int main(void) {
     test_sp804_t1_layout_w14();
     test_simd_across_w14();
     test_irq_vector_lower_el_w14();
+    test_irq_eret_bank_w16();
+    test_simd_logical_w16();
     test_ro_sysregs();
     test_l32b_boot_insns();
     test_illegal();
