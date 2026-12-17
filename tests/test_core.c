@@ -2160,7 +2160,7 @@ static void test_ldtr_sttr_highva(void) {
     emit(&p, 0xF84008A6u);                  /* ldtr x6,[x5] */
     emit(&p, 0xF80108A4u);                  /* sttr x4,[x5,#16] */
     emit(&p, 0xF84108A7u);                  /* ldtr x7,[x5,#16] */
-    emit(&p, 0x38000824u);                  /* sttrb w4,[x5]（写低字节） */
+    emit(&p, 0x380008A4u);                  /* sttrb w4,[x5]（写低字节；原 0x...824 Rn=1 误写 VA0，波17 纠正） */
     emit(&p, 0x784008A9u);                  /* ldtrh w9,[x5]（读半字） */
     emit_exit(&p);
     e->sctlr_el1 |= 1;
@@ -4732,6 +4732,28 @@ static void test_simd_logical_w16(void) {
         CHECK(e->fregs[15][0] == 0xFF && e->fregs[15][7] == 0xFF &&
               e->fregs[15][8] == 0 && e->fregs[15][15] == 0,
               "ORR v15.8b,v16.8b,v17.8b 高 64 位清零");
+        emu64_free(e);
+    }
+    {
+        /* 波17 init 实测：movi d0,#0xffffffff = 0x2F00E5E0（标量 64 位
+         * 立即数，imm8 bit i → 字节 i 全 0xFF；clang 基准
+         * tests/movi_scalar_w17.S）。修复前该编码落入 EL0 undef。 */
+        emu64 *e = mk();
+        memset(e->fregs[0], 0xAA, 16);
+        prog p = {0}; emit(&p, 0x2F00E5E0u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[0][0] == 0xFF && e->fregs[0][3] == 0xFF &&
+              e->fregs[0][4] == 0x00 && e->fregs[0][7] == 0x00 &&
+              e->fregs[0][15] == 0x00,
+              "MOVI d0,#0xffffffff（init 实测编码）低 4B=FF 高位清零");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        memset(e->fregs[1], 0xAA, 16);
+        prog p = {0}; emit(&p, 0x2F00E401u); emit_exit(&p); run_prog(e, &p, 1);
+        int all_zero = 1;
+        for (int i = 0; i < 16; i++) all_zero &= (e->fregs[1][i] == 0);
+        CHECK(all_zero, "MOVI d1,#0 = 0x2F00E401 全零");
         emu64_free(e);
     }
 }

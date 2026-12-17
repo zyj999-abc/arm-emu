@@ -1,6 +1,6 @@
 # M9 设备模型改造设计（devices）
 
-> 版本：v1.2（2026-12-17，波10：virtio-mmio transport + 宿主用户态 NIC/NAT 后端实测落地）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport + virtio-net、DTB 生成器扩展、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
+> 版本：v1.3（2026-12-17，波17：virtio-blk 槽 + 宿主 raw image 后端；Android /system 经 ext4 挂载成功）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport（net+blk）、DTB fstab 注入、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
 > 实现状态见 §0.1（实测地址映射）与各节「实现状态」标注；未实现项一律写「占位未实现」。
 > 定位：v1 仅设计；**v1.1 起 D0（DEV-01/03/05）已实施并实测收口**；**v1.2 起 virtio-net transport + 宿主后端（D1 网络环）已实施并实测收口**，接口草案中为签名级、已落地的标注实现状态。
 > 标注：**【事实】**＝本地代码/调研一手；**【推断】**＝本设计分析；**【未核验】**＝需在实现期实测核对。
@@ -30,7 +30,8 @@
 | GICC | `0x0801_0000` | `0x1000` | — | ✅ 已实现（未回退） |
 | PL011 UART0 | `0x0900_0000` | `0x1000` | SPI1 → 全局 33 | ✅ 已实现（未回退） |
 | VIRT_MMIO slot0 | `0x0A00_0000` | `0x200` | SPI16 → 全局 48 | ✅ **virtio-net transport + 宿主 NIC 后端已实现（波10 §2.6）** |
-| VIRT_MMIO slot1/2 | `0x0A00_0200`/`0400` | `0x200`×2 | SPI17/18 → 全局 49/50 | ⚠️ 仅 DTB 声明占位，未注册 MMIO（读后备内存零 → 驱动报 Wrong magic value） |
+| VIRT_MMIO slot1 | `0x0A00_0200` | `0x200` | SPI17 → 全局 49 | ✅ **virtio-blk transport + 宿主 raw image 后端已实现（波17 §2.7）** |
+| VIRT_MMIO slot2 | `0x0A00_0400` | `0x200` | SPI18 → 全局 50 | ⚠️ 仅 DTB 声明占位，未注册 MMIO（console 仍未实现） |
 | SP804 t0/t1 | `0x0A00_4000` / `+0x100` | `0x100`×2 | SPI4/SPI5 → 全局 36/37 | ✅ 已实现（DEV-01 迁址完成） |
 | framebuffer 寄存器窗 | `0x0A00_5000` | `0x40` | 无 IRQ 接线（预留 SPI20=52） | ✅ 骨架已实现（只读字段+PANESTART+VSYNC W1C） |
 | framebuffer 扫描区 | `0x5F00_0000` | `0x708000`（双缓冲） | DRAM 内 guest 物理内存，`no-map` reserved-memory 排除出 System RAM | ✅ simpledrm 已注册 `/dev/fb0`（见下） |
@@ -86,7 +87,7 @@
 
 ## 2. virtio-mmio transport 设计
 
-> **实现状态（波9 D0）**：⚠️ **占位未实现**。DTB 侧已生成 slot0/1/2（net/blk/console）节点（`compatible=virtio,mmio`、reg `0x200`、hwirq=SPI16+n、`dma-coherent`），但 `core/virtio.c`、MMIO 设备模型与用户态 NIC 后端均未实现；guest 若探测这些节点将无设备响应。
+> **实现状态**：slot0=✅ net（波10）；slot1=✅ blk（波17）；slot2=⚠️ console 仍仅 DTB 声明占位，未注册 MMIO（guest 报 `Wrong magic value`）。DTB 节点均为 `compatible=virtio,mmio`、reg `0x200`、hwirq=SPI16+n、`dma-coherent`。
 
 ### 2.1 设备发现（DT 节点）
 
@@ -184,11 +185,36 @@ virtio-mmio **modern 模式（version 2）** 寄存器布局（MagicValue=0x7472
 - 不支持：ICMP 出网（ping 外网）、IP 分片重组、广播/组播、DNS/DHCP 代理、外部网络 NAT 伪装源 IP（宿主 socket 用容器源地址，回程靠 socket 五元组而非 IP 改写）。
 - TYPER 维持旧值：实测将 ITLinesNumber 改为真实线数会触发一个与本波无关的内核早期崩溃（PID1 SIGSEGV，待后续定位）；PMR 修复后真核 SPI 中断已可正常投递。
 
+### 2.7 波17 virtio-blk 实现状态与真核实测（v1.3）
+
+> **已实现**：slot1 `0x0A00_0200` virtio-mmio modern(v2) 单请求队列；REQ_READ(0)/WRITE(1)/FLUSH(4)，GET_ID/未知类型返回 UNSUPP(2)。后端为宿主 raw image（`pread/pwrite` 定位读写，fd 由 CLI `--disk`/`armemu_machine_blk_attach` 绑定；未绑定时 capacity=0、请求 IOERR）。console 槽仍未实现。
+
+**代码**
+- `core/virtio.{h,c}`：transport 泛化为 `dev_id`+`num_queues`+`config_len`；net 保持 RX/TX 双队列，blk 使用 queue0。新增 `virtio_mmio_blk_new()`/`virtio_mmio_blk_set_backend()` 与 `blk_process_avail/blk_submit`（描述符链展开上限 256、单请求数据上限 8MiB）。blk Feature=`SEG_MAX(bit2)|BLK_SIZE(bit6)|FLUSH(bit9)|VERSION_1(bit32)`；config 32B：capacity u64 LE（512B 扇区）、size_max/seg_max=128、blk_size=512。**config 读按访问宽度小端拼装**（`virtio_mmio vm_get_config` 用 readl 读 blk_size，只回首字节会读到 0 → 内核 `invalid block size: 0x0` 探针失败，波17 实测修复）。
+- `machine.{h,c}`：默认创建 blk transport（IRQ SPI17=49），`armemu_machine_map_ok()` 纳入 slot1；dbg `blk.*`（capacity/blk_reads/writes/flush/errors/bytes）。
+- `cli/main.go`：`boot`/`androidboot` 新增 `--disk <raw image>`；打开失败直接报错退出。
+
+**单元测试**：`tests/test_virtio.c::test_virtio_blk_read_write`（25 项）：寄存器识别/Feature、capacity/blk_size（含 4B 小端读回归）、IN 单描述符、IN 跨 2 描述符拼接、OUT 落盘与回读三重一致、FLUSH status=OK、未知类型 UNSUPP、IRQ49 回调 pending、错误计数。
+
+**真核实测**
+- Android ACK 6.1 GSI：`virtio_blk virtio1: [vda] 4023080 512-byte logical blocks (2.06 GB/1.92 GiB)`（= GSI system.img 精确容量），随后 `EXT4-fs (vda): mounted filesystem without journal.`；日志 `build/w17-android-full.log`。
+- Debian 6.1.0-50：`insmod virtio_mmio.ko rc=0`、`[vda] 16384 512-byte logical blocks (8.39 MB/8.00 MiB)`（= 测试镜像 8MiB）；读写一致性见 L4B-STATUS §14。
+- 注：Debian 官方 `virtio_blk.ko` 带 `__versions` CRC 与签名 trailer，本机 `build/Image` 报 `Unknown symbol memmove`/`Key was rejected by service`；验证用 initramfs 工具剥离这两个段后加载（不改设备模型；详见 `tools/mk_debian_blk_initrd.py` 注释）。
+
+**并发/缓存一致性**：后端仅用 `pread/pwrite`（位置 I/O，同一 fd 多线程安全）；每次请求与宿主页缓存直同步，guest DMA 先拷贝到临时 buffer 再落盘/回灌，无额外用户态 cache。
+
+**未实现/边界（如实）**
+- 未 advertise DISCARD/WRITE_ZEROES/SIZE_MAX；未处理 GET_ID(8) 之外的扩展请求（返回 UNSUPP）。
+- 未做 cache flush 指令语义（guest 侧 dma-coherent，DT 声明一致）；设备不主动下刷，FLUSH 走 `fdatasync`。
+- 无快照/增量镜像、无 io_uring/AIO 后端、无多队列。
+- console 槽（SPI18）仍占位。
+
 ---
 
 ## 3. DTB 生成器扩展（tools/mkdtb.py）
 
 > **实现状态（波9）**：✅ 已实现。新增 `--sp804-base`、`--cma-size`、`--dma-buf-heap`、`--mem-node`、`--disable-virtio`、`--disable-fb`；默认输出 reserved-memory（CMA+dma-buf）、virtio×3、framebuffer、SP804@0x0A00_4000、memory 1GiB。保留手写逐字节 FDT，不依赖 dtc；生成期断言地址冲突。`fdt_check.py` 正向/反向校验已接入 `make check`。
+> **波17 扩展**：`--fstab-entry NAME,DEV,MNT,TYPE,MNTFLAGS,FSFLAGS`（可重复）生成 `/firmware/android/fstab`（compatible=`android,fstab`），属性 `dev/type/mnt_point/mnt_flags/fsmgr_flags|fs_mgr_flags`，供 Android init FirstStageMount 从 DT 读取 required partitions；Android 验证命令：`python3 tools/mkdtb.py -o build/android/board-blk.dtb --mem-mb 1024 --fstab-entry system,/dev/block/vda,/system,ext4,ro,first_stage_mount`。
 
 保持现有逐字节手写 FDT 风格（不引入 dtc）。新增参数与节点：
 

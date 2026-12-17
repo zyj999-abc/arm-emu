@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""boot_android_run.py — Android 引导全量串口取证（等价 cli/androidboot，但不限 8KB）
+
+cli/main.go 的 C shim 为保留早期日志只截尾部 8KB；本工具用同一 libarmemu ABI
+采集完整输出到日志，便于定位 FirstStageMount 之后的内核/init 行。
+
+用法:
+  python3 tools/boot_android_run.py \
+      --boot build/android/boot.img --vendor-boot build/android/vendor_boot-blk.img \
+      --init-boot build/android/init_boot-blk.img --disk tools/assets/gsi-system.img \
+      --max 900000000 --out build/w17-android-blk-full.log
+"""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, ".."))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--boot", required=True)
+    ap.add_argument("--vendor-boot", default="")
+    ap.add_argument("--init-boot", default="")
+    ap.add_argument("--dtb", default="")
+    ap.add_argument("--disk", default="")
+    ap.add_argument("--max", type=lambda x: int(x, 0), default=900_000_000)
+    ap.add_argument("--jit", type=int, default=0)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--lib", default="")
+    a = ap.parse_args()
+
+    libpath = a.lib if a.lib else os.path.join(ROOT, "build", "libarmemu.so")
+    lib = ctypes.CDLL(libpath)
+    lib.emu64_new.restype = ctypes.c_void_p
+    lib.emu64_new.argtypes = [ctypes.c_size_t]
+    lib.armemu_machine_default.restype = ctypes.c_void_p
+    lib.armemu_machine_default.argtypes = [ctypes.c_void_p]
+    lib.armemu_machine_blk_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.armemu_machine_blk_attach.restype = ctypes.c_int
+    lib.armemu_boot_android_setup.restype = ctypes.c_int
+    lib.armemu_boot_android_setup.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
+    lib.emu64_set_jit.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.emu64_run.restype = ctypes.c_int
+    lib.emu64_run.argtypes = [ctypes.c_void_p, ctypes.c_uint64,
+                              ctypes.c_uint64]
+    lib.emu64_cycles.restype = ctypes.c_uint64
+    lib.emu64_cycles.argtypes = [ctypes.c_void_p]
+    lib.emu64_pc.restype = ctypes.c_uint64
+    lib.emu64_pc.argtypes = [ctypes.c_void_p]
+    lib.emu64_last_error.restype = ctypes.c_int
+    lib.emu64_last_error.argtypes = [ctypes.c_void_p]
+
+    OUT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
+    outs = []
+    out_fn = OUT_FN(lambda s, u: outs.append(s.decode(errors="replace")))
+    lib.emu64_on_output.argtypes = [ctypes.c_void_p, OUT_FN, ctypes.c_void_p]
+
+    def rd(p):
+        return open(os.path.join(ROOT, p), "rb").read() if p else b""
+
+    boot, vb, ib, dtb, disk = map(rd, (a.boot, a.vendor_boot, a.init_boot,
+                                       a.dtb, a.disk))
+    memsize = 0x40000000 + (1 << 30) + (64 << 20)
+    e = lib.emu64_new(memsize)
+    if not e:
+        raise SystemExit("emu64_new failed")
+    m = lib.armemu_machine_default(e)
+    if disk:
+        rc = lib.armemu_machine_blk_attach(m, a.disk.encode())
+        if rc != 0:
+            raise SystemExit("blk attach failed: %s" % a.disk)
+
+    cboot = ctypes.create_string_buffer(boot, len(boot))
+    cvb = ctypes.create_string_buffer(vb, len(vb)) if vb else None
+    cib = ctypes.create_string_buffer(ib, len(ib)) if ib else None
+    cdtb = ctypes.create_string_buffer(dtb, len(dtb)) if dtb else None
+    entry = ctypes.c_uint64()
+    rc_setup = lib.armemu_boot_android_setup(
+        e, cboot, len(boot), cvb, len(vb), cib, len(ib), cdtb, len(dtb),
+        ctypes.byref(entry))
+    if rc_setup != 0:
+        raise SystemExit("android setup failed: %d" % rc_setup)
+
+    lib.emu64_on_output(e, out_fn, None)
+    lib.emu64_set_jit(e, a.jit)
+    t0 = time.monotonic()
+    rc = lib.emu64_run(e, entry.value, a.max)
+    wall = time.monotonic() - t0
+    serial = "".join(outs)
+    summary = {
+        "rc": rc, "cycles": lib.emu64_cycles(e), "pc": lib.emu64_pc(e),
+        "err": lib.emu64_last_error(e), "entry": entry.value,
+        "wall_s": round(wall, 3),
+        "serial_bytes": len(serial.encode()),
+        "serial_sha256": hashlib.sha256(serial.encode()).hexdigest(),
+        "disk": a.disk,
+    }
+    with open(os.path.join(ROOT, a.out), "w") as f:
+        f.write(json.dumps(summary, ensure_ascii=False) + "\n")
+        f.write(serial)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

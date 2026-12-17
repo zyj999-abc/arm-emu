@@ -2479,8 +2479,11 @@ static int neon_decode(uint32_t w, ndec *d) {
     }
     /* MOVI/MVNI/ORR/BIC 立即数，沿用既有解释器门；cmode=0xF 是
      * FMOV（向量立即数），不在此覆盖范围，交回原分派。 */
-    if ((((w >> 24) & 0xFF) == 0x0F || ((w >> 24) & 0xFF) == 0x4F ||
-         ((w >> 24) & 0xFF) == 0x6F) &&
+    /* 波17：补 top-byte 0x2F（标量 MOVI Dd / cmode=0xE，init 实测
+     * movi d0,#0xffffffff = 0x2F00E5E0；clang 基准 tests/movi_scalar_w17.S）。
+     * Q=0 的 8B 形式编码同为 0x2F…（movi v0.8b/#0 = 0x2F00E400）。 */
+    if ((((w >> 24) & 0xFF) == 0x0F || ((w >> 24) & 0xFF) == 0x2F ||
+         ((w >> 24) & 0xFF) == 0x4F || ((w >> 24) & 0xFF) == 0x6F) &&
         ((w >> 10) & 1) == 1 && ((w >> 19) & 7) == 0 &&
         ((w >> 12) & 0xF) != 0xF) {
         d->f = NF_MOVI;

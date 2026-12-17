@@ -133,13 +133,22 @@ static void stephook(void *user) {
     static int prev_el = -1;
     if ((E->esr_el1 >> 26) == 0 && (E->el & 3) == 1 && prev_el == 0 &&
         E->elr_el[1] < 0x80000000ull) {
+        uint64_t uva = E->elr_el[1], upa = 0;
+        uint32_t uinsn = 0;
+        if (w16_va2pa(E, uva, &upa) == 0 && upa + 4 <= E->memsz) {
+            uinsn = (uint32_t)E->mem[upa] |
+                    ((uint32_t)E->mem[upa + 1] << 8) |
+                    ((uint32_t)E->mem[upa + 2] << 16) |
+                    ((uint32_t)E->mem[upa + 3] << 24);
+        }
         fprintf(stderr,
-                "[undef-el0] cyc=%llu elr=%llx esr=%llx insn=%08llx "
-                "x0=%llx x1=%llx x2=%llx\n",
+                "[undef-el0] cyc=%llu elr=%llx esr=%llx insn_iss=%08llx "
+                "insn_mem=%08x x0=%llx x1=%llx x2=%llx\n",
                 (unsigned long long)E->cycles,
                 (unsigned long long)E->elr_el[1],
                 (unsigned long long)E->esr_el1,
                 (unsigned long long)(E->esr_el1 & 0x1FFFFFF),
+                uinsn,
                 (unsigned long long)E->x[0], (unsigned long long)E->x[1],
                 (unsigned long long)E->x[2]);
         unsigned nn = g_ring_n < 48 ? g_ring_n : 48;
@@ -211,7 +220,13 @@ int main(int argc, char **argv) {
     emu64 *e = emu64_new(memsz); E = e; g_e = e;
     uint64_t entry;
     if (armemu_boot_android_setup(e, boot, bs, vb, vs, ib, is, NULL, 0, &entry) != 0) return 1;
-    armemu_machine_default(e);
+    armemu_machine *m = armemu_machine_default(e);
+    /* 波17：可选第 5 参 raw image，作为 virtio-blk 后端（--disk） */
+    if (argc > 5 && argv[5][0] &&
+        armemu_machine_blk_attach(m, argv[5]) != 0) {
+        fprintf(stderr, "blk attach failed: %s\n", argv[5]);
+        return 2;
+    }
     g_ser = fopen("build/w16-reboot-serial.txt", "w");
     emu64_on_output(e, uart_out, NULL);
     g_prev_step = e->step_hook; g_prev_step_user = e->step_hook_user;

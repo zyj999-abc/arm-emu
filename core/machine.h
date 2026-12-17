@@ -38,6 +38,10 @@ typedef struct {
      * base==0 时取默认；virtio_net_off 非 0 显式禁用（仅测试隔离用）。 */
     uint64_t virtio_net_base;
     int      virtio_net_off;
+    /* 波17 virtio-blk：槽1 transport @默认 0x0A00_0200（0x200），IRQ SPI17=49。
+     * 镜像文件不在此结构（经 armemu_machine_blk_attach 绑定，避免 cfg 持有指针生命周期）。 */
+    uint64_t virtio_blk_base;
+    int      virtio_blk_off;
 } armemu_machine_cfg;
 
 typedef struct armemu_machine armemu_machine;
@@ -78,5 +82,9 @@ int  armemu_machine_dbg(armemu_machine *m, const char *name, uint64_t *out);
 
 /* 波10：绑定/解绑 net 后端与 transport（后端创建后调用；测试也可用） */
 void armemu_machine_net_attach(armemu_machine *m, virtio_net_backend *be);
+
+/* 波17：为 virtio-blk 绑定宿主 raw image 后端；成功返回 0，失败 -1。
+ * 设备本身在 machine_new 时创建（DTB 已声明该槽）。 */
+int  armemu_machine_blk_attach(armemu_machine *m, const char *path);
 
 #endif

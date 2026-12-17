@@ -2,7 +2,8 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-17（**波16：清除 init 第一阶段 SIGSEGV**——根因是 IRQ/FIQ 异常进入时
+> 最近更新：2026-12-17（**波17：virtio-blk 设备 + Android /system 挂载**——slot1 `0x0A00_0200` virtio-mmio modern transport 落地 REQ_READ/WRITE/FLUSH，后端为宿主 raw image（pread/pwrite）；真核 ACK GSI 识别 `[vda] 4023080×512B` 并经 DT fstab/ramdisk fstab 挂载 GSI system.img（`EXT4-fs (vda): mounted filesystem without journal.`），波16 的 `Failed to mount required partitions early` 消失；Debian 真核同样识别 `[vda] 16384×512B`。顺带修复 AdvSIMD 标量 `movi d0,#imm`（0x2F 组，init 实测）与 cpio newc 对齐缺陷。下一阻塞：挂载后内核 `__arch_clear_user` 遍历失败未注入数据中止，模拟器恒等回落把用户 VA 当 PA → fatal err=3（详见 L4B-STATUS §14）。回归 make check/diff/boottest/android_check/stress RC=0、Debian 无盘基线 serial sha 逐字节一致。
+> 前一轮 **2026-12-17（波16：清除 init 第一阶段 SIGSEGV**——根因是 IRQ/FIQ 异常进入时
 > `take_exception()` 把 ELR/SPSR 写入来源 EL 银行（`elr_el[0]/spsr_el[0]`），内核在 EL1 `eret`
 > 读到陈旧 `elr_el[1]`，落回用户指令中段（init!memset 跳过序言、x3 残留致 far=0x20 致命中止）；
 > 修复为写目标 EL1 银行，双向单测 8 项（修复前负向对照 8 项全 FAIL）；推进中顺带补齐 AdvSIMD 逻辑
@@ -33,6 +34,12 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-17 · **波17：virtio-blk 设备 + Android /system 挂载**。
+  ① **设备**：`core/virtio.c` transport 泛化（dev_id/num_queues/config_len），新增 blk（槽1 `0x0A00_0200`，IRQ49）：REQ_READ(0)/WRITE(1)/FLUSH(4)，config=capacity u64/size_max/seg_max/blk_size，后端宿主 raw image（pread/pwrite）；CLI `--disk`，machine `blk.*` dbg/`armemu_machine_blk_attach`。修复 config 按访问宽度小端拼装（真核 `invalid block size: 0x0` 根因）。单测 25 项全过（`tests/test_virtio.c::test_virtio_blk_read_write`）。
+  ② **Android**：DT `--fstab-entry` + ramdisk 追加 fstab（`tools/android/add_fstab.py`/`ramdisk.py::cpio_flatten`，修复 cpio_pack 110B 对齐缺陷与字符设备重建问题）→ GSI `[vda] 4023080×512B`、`EXT4-fs (vda): mounted filesystem without journal.`；波16 fatal `Failed to mount required partitions early` 消失。日志 `build/w17-android-full.log`（rc=-1 err=3 cycles=469,526,259 fault_addr=0x55557f60d8）。
+  ③ **Debian 真核**：`virtio_mmio rc=0`、`[vda] 16384×512B`（8MiB 测试盘）、`/proc/partitions` `254:0`、mknod 后 `dd` **WRITE-READ CONSISTENCY PASS + RESTORE PASS**；镜像 sha 前后一致（`build/w17-debian-blk.log`）。
+  ④ **下一阻塞**：`__arch_clear_user` 遍历失败 → 恒等回落 VA 当 PA → fatal MEM_FAULT；EL1 注入中止的尝试导致 init 早期 Oops/SIGILL，已回退（L4B-STATUS §14.5），留待专项。
+  ⑤ **回归**：make check/diff/boottest/android_check/stress 全 RC=0（asm 51/51、fpvec 842/842、enc 53/53、memguard/fdt PASS）；Debian 无盘基线 `boot_run.py --max 2e9` serial_sha256 逐字节一致（`build/w17-final-regress.log`、`build/w17-debian-stock.log`）。
 - 2026-12-17 · **波16：清除 init 第一阶段 SIGSEGV——IRQ/FIQ 进入 ELR/SPSR 银行错误**。
   ① **根因（实证闭环）**：EL0 用户态来 IRQ 时 `take_exception()` 按**来源 EL** 写
   `elr_el[0]/spsr_el[0]`；内核在 EL1 执行 `eret` 读 `elr_el[1]/spsr_el[1]`，拿到上一次

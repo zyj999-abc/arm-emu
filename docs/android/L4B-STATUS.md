@@ -15,6 +15,7 @@
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
 | L4b-3 init/早期用户态 | **PARTIAL（波14）** | 内核已启动 `Run /init`、`random: crng init done`、`init: init first stage started!`；随后 EL0 数据访存 MEM_FAULT（详见 §11） |
 | L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
+| L4b-4 virtio-blk + /system 挂载 | **PASS（波17，见 §14）** | slot1 `0x0A00_0200` virtio-blk 真核识别：Android GSI `[vda] 4023080×512B` 且 `EXT4-fs (vda): mounted filesystem`（FirstStageMount fatal 消失）；Debian `[vda] 16384×512B`。下一阻塞：clear_user 遍历失败未注入数据中止 → err=3 |
 
 本波顺带修复了两个真实模拟器缺陷（见 §5）：32 位 ADD/SUB 进位标志、ACK/GKI 高位内核 VA 回落映射。
 
@@ -695,4 +696,119 @@ build/w16-abort4.err    # "Failed to mount required partitions early ..." 捕获
 build/w16-android-boot.json / build/w16-android-serial.txt  # 修复后引导串口
 build/w16r-*.log        # 最终回归
 build/w16-neg.log       # 修复前负向对照
+```
+
+---
+
+## 14. 波17：virtio-blk 设备 + Android /system 挂载（本波）
+
+### 14.1 结论（先定性）
+
+- **virtio-blk 槽落地**：`core/virtio.c` 在既有 modern(v2) transport 上泛化出 blk 设备（槽1 `0x0A00_0200`，IRQ SPI17=49），实现 REQ_READ(0)/WRITE(1)/FLUSH(4)；后端为宿主 raw image，经 CLI `--disk`/`armemu_machine_blk_attach()` 绑定。
+- **Android FirstStageMount fatal 消失**：DT fstab（`--fstab-entry`）+ ramdisk fstab（追加 cpio 段）指向 `/dev/block/vda`，GSI `system.img` 作为整盘 ext4 挂载成功（`EXT4-fs (vda): mounted filesystem without journal.`）。
+- **新阻塞（模拟器缺陷，非环境缺口）**：挂载后内核 `__arch_clear_user` 访问用户 VA `0x5555_7f60d8` 遍历失败，模拟器走恒等回落把 VA 当 PA，报 fatal `err=3`（MEM_FAULT）而非注入数据中止。见 §14.5。
+
+### 14.2 设备实现要点（core/virtio.{h,c}、machine.{h,c}）
+
+- transport 泛化：`dev_id`（1=net/2=blk）、`num_queues`（2/1）、`config_len`（8/32）；net 行为逐字节不变。
+- blk Feature advertise：`SEG_MAX(bit2)|BLK_SIZE(bit6)|FLUSH(bit9)|VERSION_1(bit32)`；config 布局 `capacity u64 LE@0`（512B 扇区）、`size_max=seg_max=128`、`blk_size=512`。
+- 请求链：header16B(可读)+数据段(IN=WRITE 标志/OUT=非 WRITE)+status1B(WRITE)；描述符链上限 256、单请求数据 ≤8MiB；状态 OK/IOERR/UNSUPP。
+- 后端：`pread/pwrite` 定位读写（位置 I/O，线程安全；每次请求直落宿主页缓存，无用户态 cache）；FLUSH=`fdatasync`；无镜像时 capacity=0、请求 IOERR。
+- **实测修复**：`vm_get_config` 按访问宽度小端拼装（旧实现只回首字节）——真核报 `virtio_blk: invalid block size: 0x0` 探针失败的根因。
+- 单测 `tests/test_virtio.c::test_virtio_blk_read_write`（25 项，含 4B config 读回归、跨描述符拼接、OUT 回读三重一致、FLUSH、UNSUPP 反向用例）。
+
+### 14.3 Android 块设备/挂载实验（证据）
+
+命令（日志 `build/w17-android-full.log`）：
+```
+python3 tools/boot_android_run.py --boot build/android/boot.img \
+  --vendor-boot build/android/vendor_boot-blk2.img --init-boot build/android/init_boot-blk.img \
+  --disk tools/assets/gsi-system.img --max 900000000 --out build/w17-android-full.log
+```
+串口关键行（ACK `6.1.23-android14-4-00257`）：
+```
+[    7.481882] virtio_blk virtio1: 1/0/0 default/read/poll queues
+[    7.484784] virtio_blk virtio1: [vda] 4023080 512-byte logical blocks (2.06 GB/1.92 GiB)
+[    7.638877] EXT4-fs (vda): mounted filesystem without journal. Quota mode: none.
+```
+- `[vda]` 容量 = GSI `system.img`（2,059,816,960 B = 4,023,080×512）精确一致。
+- 与波16 相比：`Failed to mount required partitions early` 不再出现，`/system` 已挂载（第一个越过该 fatal 的正向证据）。
+- 运行摘要：`rc=-1 err=3 cycles=469,526,259 fault_addr=0x55557f60d8`（见 §14.5）。
+
+### 14.4 fstab / bootconfig 方案与镜像改动说明
+
+- **DT fstab（首选）**：`tools/mkdtb.py --fstab-entry system,/dev/block/vda,/system,ext4,ro,first_stage_mount` → `/firmware/android/fstab`（compatible=`android,fstab`，属性 dev/type/mnt_point/mnt_flags/fsmgr_flags|fs_mgr_flags），随 vendor_boot 打包（`vendor_boot-blk2.img`）。
+- **ramdisk fstab（叠加）**：`tools/android/add_fstab.py` 以「规范化单归档」方式追加 `/first_stage_ramdisk/fstab.armemu`、`/fstab.armemu`、`/etc/fstab.armemu`；bootconfig 追加 `androidboot.fstab_suffix=armemu`。
+- **镜像改动**：原 `build/android/init_boot.img` 备份为 `build/w17-init_boot.orig.img`；重建 `build/android/init_boot-blk.img`（仅新增 fstab/诊断脚本/busybox，不改 init 本体）。
+- **工具修正**：`tools/android/ramdisk.py::cpio_pack` newc 名字对齐漏算 110B 头导致后续头错位（真核 `Initramfs unpacking failed: broken padding`）；新增 `cpio_flatten()` 原样保留既有条目（含字符设备 rdev 语义），避免目录重建把 `/dev/console` 写成普通文件。
+- **system.img 不被修改**：以磁盘挂载（只读挂载），运行前后 sha256 不变（见 §14.7）。
+
+### 14.5 下一阻塞（确定性，已定位到模拟器语义）
+
+- 现场（探针 `tools/diag_w17_fault.c` + 全量日志）：`cycles=469,526,259 pc=__arch_clear_user+0x10`（`build/w13-ack-system.map` 符号化）、`fault_addr=0x5555_7f60d8`、`err=3`（ARMEMU_ERR_MEM_FAULT）。
+- 调用链：内核 `clear_user`/`set_brk` 路径访问未映射用户页，`mem_read/mem_write` 在 MMU 开启且遍历失败时走 `mmu_boot_translate()` 恒等回落（VA 当 PA）→ 越界 fatal；正确行为应注入数据中止（`__arch_clear_user` 依赖 exception table fixup）。
+- **尝试与负向结果（如实）**：将 EL1/TTBR0 半区遍历失败改为注入中止后，init 启动早期反而崩（先 EC=0x24 触发病害表错乱 Oops；改 EC=0x25 后 init 立即 SIGILL）。为避免回退既有 Android/Debian 路径，最终**回退该注入改动**，保持 EL0-only 注入；本阻塞留待下一波专门处理（需同时核对 exception-table/ELR/FSC 与 copy_from_user 语义）。
+
+### 14.6 Debian 真核 virtio-blk 验证（证据）
+
+命令（自检 initramfs：`tools/mk_debian_blk_initrd.py` 生成，日志 `build/w17-debian-blk.log`）：
+```
+./build/armemu boot build/Image --dtb build/board.dtb \
+  --initrd build/w17-debian-blk.cpio.gz --disk build/w17-debian-disk.img --max 2000000000
+```
+串口关键行（Debian `6.1.0-50-arm64 #1 Debian 6.1.176-1`，摘要 rc=1 err=0、预算耗尽）：
+```
+W17-BLK: start (pid 1)
+W17-BLK: mmio rc=0
+[    16.094498] virtio_blk virtio1: 1/0/0 default/read/poll queues
+[    16.099558] virtio_blk virtio1: [vda] 16384 512-byte logical blocks (8.39 MB/8.00 MiB)
+W17-BLK: blk rc=0
+W17-BLK: /proc/partitions:
+major minor  #blocks  name
+
+ 254        0       8192 vda
+W17-BLK: vda mknod rc=0
+1+0 records in
+1+0 records out
+W17-BLK: WRITE-READ CONSISTENCY PASS
+1+0 records in
+1+0 records out
+W17-BLK: RESTORE PASS
+W17-BLK: done
+```
+- **识别**：`[vda] 16384 512-byte logical blocks` = 测试镜像 8 MiB（16,384×512）精确一致；`/proc/partitions` 显示 `254 0 8192 vda`，mknod 后 `/dev/vda` 可用。
+- **读写一致性 PASS**：`dd` 读 sector1 原值 → 写 512B 模式 → 回读 `cmp` 相等；随后恢复原扇区并再次 `cmp` PASS（RESTORE PASS）。镜像运行前后 sha256 均为 `67930bd5…abdc31`。
+- 边界：脚本早期版本用 `/dev/urandom`/`/proc/devices` 时，本模拟器用户态路径会触发 init SIGBUS（另一独立核心缺陷）；最终改用 `/init` 前 512B 作确定性模式，不再触发。
+
+### 14.7 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；test_virtio failures=0；asm 51/51；fpvec 842/842；enc 53/53；fdt_check 正向 20 节点 PASS；SELFTEST/ANDROID BOOTIMG PASS；memguard failures=0 | `build/w17-final-regress.log` |
+| `make diff` | 0 | asm 51/51、fpvec 842/842（jit_fail=0） | 同上 |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | 同上 |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | 同上 |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | 同上 |
+| Debian blk 真核 `--max 2e9` | rc=1 err=0（预算耗尽） | `[vda] 16384×512B`；`/proc/partitions` 254:0；WRITE-READ CONSISTENCY PASS + RESTORE PASS；镜像 sha 前后一致 | `build/w17-debian-blk.log` |
+| Debian 无盘基线 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；serial_sha256=`08a299a2…0702ca3`，与波16 基线 `build/w16-debian-regress.log` **完全相同** | `build/w17-debian-stock.log` |
+
+- GSI `tools/assets/gsi-system.img` sha256=`98fc0b02…c6433d`（提取后/挂载实验后不变）。
+- Debian 测试盘 `build/w17-debian-disk.img` sha256=`67930bd5…abdc31`（写入并恢复后不变）。
+
+### 14.8 本波工具/文件
+
+```
+core/virtio.{h,c}          # transport 泛化 + virtio-blk（IN/OUT/FLUSH、config、pread/pwrite 后端）
+core/machine.{h,c}         # blk transport 创建/接线/map_ok/dbg/armemu_machine_blk_attach
+cli/main.go                # boot/androidboot --disk
+tests/test_virtio.c        # test_virtio_blk_read_write（25 项）
+tools/mkdtb.py             # --fstab-entry → /firmware/android/fstab
+tools/android/add_fstab.py # 追加 ramdisk fstab（cpio_flatten，保设备节点）
+tools/android/ramdisk.py   # cpio_pack 对齐修复 + cpio_flatten
+tools/boot_android_run.py  # Android 引导全量串口取证（不限 8KB）
+tools/diag_w17_fault.c     # 挂载后 err=3 现场（pc/fault_addr/PC 环）
+tools/mk_debian_blk_initrd.py  # Debian 自检 initramfs（剥模块 __versions/签名）
+build/w17-android-full.log # Android 挂载/ext4/err=3 全量串口
+build/w17-debian-blk.log  # Debian virtio_blk 识别与自检
+build/w17-final-regress.log   # 回归全套
 ```

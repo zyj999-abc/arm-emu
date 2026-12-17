@@ -282,10 +282,23 @@ static void test_transport(void) {
     uint16_t lstatus = (uint16_t)mmio_rd(e, VNET_BASE + VM_REG_CONFIG + 6);
     CHECK((lstatus & 1) == 1, "config link status = LINK_UP");
 
-    /* 反向：blk 槽（0x0A00_0200）保持占位——不命中任何 MMIO 区域，
-     * 读后备内存应为 0（不是 virtio magic，驱动不会探测） */
-    CHECK(find_region(e, VNET_BLK_BASE) < 0, "blk 槽未注册 MMIO（占位）");
-    CHECK(e->mem[VNET_BLK_BASE] == 0, "blk 槽读后备内存 = 0（不误触发）");
+    /* 波17：blk 槽（0x0A00_0200）已注册 virtio-mmio 设备（DeviceID=2）；
+     * machine 默认无镜像后端（capacity=0），读写用例见 test_virtio_blk。 */
+    CHECK(find_region(e, VNET_BLK_BASE) >= 0, "blk 槽 0x0A00_0200 已注册 MMIO");
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_MAGIC_VALUE) == 0x74726976ull,
+          "blk MagicValue = 0x74726976 (\"virt\")");
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_VERSION) == 2, "blk Version = 2 (modern)");
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_DEVICE_ID) == 2, "blk DeviceID = 2 (block)");
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_VENDOR_ID) == 0x554D4551ull,
+          "blk VendorID = \"QEMU\"");
+    mmio_wr(e, VNET_BLK_BASE + VM_REG_DEVICE_FEATURES_SEL, 0);
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_DEVICE_FEATURES) == 0x244ull,
+          "blk DeviceFeatures[0] = SEG_MAX(bit2)|BLK_SIZE(bit6)|FLUSH(bit9)");
+    mmio_wr(e, VNET_BLK_BASE + VM_REG_DEVICE_FEATURES_SEL, 1);
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_DEVICE_FEATURES) == 1ull,
+          "blk DeviceFeatures[1] = VIRTIO_F_VERSION_1(bit32)");
+    CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_QUEUE_NUM_MAX) == 256,
+          "blk QueueNumMax = 256");
 
     /* ---- 协商 ---- */
     mmio_wr(e, VNET_BASE + VM_REG_STATUS, 0);
@@ -644,12 +657,207 @@ static void test_backend_tcp_loopback(void) {
     emu64_free(e);
 }
 
+/* ---------------- 5. virtio-blk（波17） ---------------- */
+#define BLK_BASE   0x0A000200ull
+#define BLKIMG     "build/w17-blk-test.img"
+#define BLK_IMG_SZ (2u << 20)
+#define BLK_NSEC   (BLK_IMG_SZ / 512u)
+/* desc 表 32×16B = 0x200，环地址须避开其覆盖区（0x80000..0x80200） */
+#define BLK_DESC_PA  0x80000ull
+#define BLK_AVAIL_PA 0x80300ull
+#define BLK_USED_PA  0x80400ull
+#define BLK_HDR_PA   0x81000ull
+#define BLK_DATA_PA  0x82000ull
+
+static int blk_irq_pend;
+static void blk_irq_cb(void *user, int irq, int level) {
+    (void)user; (void)irq;
+    blk_irq_pend = level;
+}
+static void blk_wr_le32(emu64 *e, uint64_t pa, uint32_t v) {
+    for (int i = 0; i < 4; i++) e->mem[pa + i] = (uint8_t)(v >> (8 * i));
+}
+static void blk_wr_le64(emu64 *e, uint64_t pa, uint64_t v) {
+    for (int i = 0; i < 8; i++) e->mem[pa + i] = (uint8_t)(v >> (8 * i));
+}
+static void blk_hdr_set(emu64 *e, uint32_t type, uint64_t sector) {
+    blk_wr_le32(e, BLK_HDR_PA, type);
+    blk_wr_le32(e, BLK_HDR_PA + 4, 0);
+    blk_wr_le64(e, BLK_HDR_PA + 8, sector);
+}
+static void blk_vq_setup(emu64 *e) {
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_SEL, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_NUM, 32);   /* 描述符索引到 20，需 >8 */
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_DESC_LOW, (uint32_t)BLK_DESC_PA);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_DESC_HIGH, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_AVAIL_LOW, (uint32_t)BLK_AVAIL_PA);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_AVAIL_HIGH, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_USED_LOW, (uint32_t)BLK_USED_PA);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_USED_HIGH, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_READY, 1);
+}
+static void blk_negotiate(emu64 *e) {
+    mmio_wr(e, BLK_BASE + VM_REG_STATUS, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_STATUS,
+            VM_STATUS_ACKNOWLEDGE | VM_STATUS_DRIVER);
+    mmio_wr(e, BLK_BASE + VM_REG_DRIVER_FEATURES_SEL, 0);
+    mmio_wr(e, BLK_BASE + VM_REG_DRIVER_FEATURES,
+            (1u << VBLK_F_SEG_MAX) | (1u << VBLK_F_BLK_SIZE) |
+            (1u << VBLK_F_FLUSH));
+    mmio_wr(e, BLK_BASE + VM_REG_DRIVER_FEATURES_SEL, 1);
+    mmio_wr(e, BLK_BASE + VM_REG_DRIVER_FEATURES, 1);
+    mmio_wr(e, BLK_BASE + VM_REG_STATUS, VM_STATUS_FEATURES_OK);
+    mmio_wr(e, BLK_BASE + VM_REG_STATUS, VM_STATUS_DRIVER_OK);
+}
+static void blk_avail_push(emu64 *e, uint16_t head) {
+    uint16_t idx = mem_r16(e, BLK_AVAIL_PA + 2);
+    mem_w16(e, BLK_AVAIL_PA + 4 + 2 * (idx % 32), head);
+    mem_w16(e, BLK_AVAIL_PA + 2, idx + 1);
+}
+
+/* 标准三段链：header(16B,可读) + data(dlen,dir) + status(1B,WRITE) */
+static void blk_req(emu64 *e, uint16_t h, uint32_t type, uint64_t sector,
+                    uint32_t dlen, int data_write) {
+    blk_hdr_set(e, type, sector);
+    desc_set(e, BLK_DESC_PA, h, BLK_HDR_PA, 16, VRING_DESC_F_NEXT_, h + 1);
+    desc_set(e, BLK_DESC_PA, h + 1, BLK_DATA_PA, dlen,
+             (data_write ? VRING_DESC_F_WRITE_ : 0) | VRING_DESC_F_NEXT_, h + 2);
+    desc_set(e, BLK_DESC_PA, h + 2, BLK_DATA_PA + dlen, 1,
+             VRING_DESC_F_WRITE_, 0);
+    blk_avail_push(e, h);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_NOTIFY, 0);
+}
+/* header + status（flush / 非法类型用例） */
+static void blk_req_nodata(emu64 *e, uint16_t h, uint32_t type) {
+    blk_hdr_set(e, type, 0);
+    desc_set(e, BLK_DESC_PA, h, BLK_HDR_PA, 16, VRING_DESC_F_NEXT_, h + 1);
+    desc_set(e, BLK_DESC_PA, h + 1, BLK_DATA_PA, 1, VRING_DESC_F_WRITE_, 0);
+    blk_avail_push(e, h);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_NOTIFY, 0);
+}
+
+static uint8_t blk_pat(uint64_t off) {
+    return (uint8_t)(off * 31 + (off >> 9) * 17);
+}
+
+static void test_virtio_blk(void) {
+    printf("== test_virtio_blk_read_write\n");
+    uint64_t v = 0;
+    unlink(BLKIMG);
+    int fd = open(BLKIMG, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0, "准备 blk 测试镜像");
+    uint8_t sec[512];
+    for (uint32_t s = 0; s < BLK_NSEC; s++) {
+        for (int i = 0; i < 512; i++)
+            sec[i] = blk_pat((uint64_t)s * 512 + i);
+        ssize_t w = pwrite(fd, sec, 512, (off_t)s * 512);
+        if (w != 512) { CHECK(0, "镜像填充 pwrite"); break; }
+    }
+    close(fd);
+
+    emu64 *e = mk(256u << 20);
+    virtio_mmio *bdev = virtio_mmio_blk_new(e, BLK_BASE, 49, blk_irq_cb,
+                                            NULL, BLKIMG);
+    CHECK(bdev != NULL, "virtio-mmio blk_new");
+    CHECK(virtio_mmio_dbg(bdev, "capacity", &v) == 0 && v == BLK_NSEC,
+          "config capacity = 文件扇区数");
+    CHECK(virtio_mmio_dbg(bdev, "blk_size", &v) == 0 && v == 512,
+          "config blk_size = 512");
+    /* 真核实测 virtio_mmio vm_get_config 按 4B readl 读 blk_size，
+     * 旧实现只回首字节 → 内核报 "invalid block size: 0x0"（波17 修复） */
+    CHECK(mmio_rd(e, BLK_BASE + VM_REG_CONFIG + 20) == 512,
+          "config blk_size 4B 小端读取 = 512");
+    CHECK(mmio_rd(e, BLK_BASE + VM_REG_CONFIG + 24) == 0,
+          "config 保留区读 0（不越界脏值）");
+    blk_negotiate(e);
+    blk_vq_setup(e);
+    CHECK(virtio_mmio_dbg(bdev, "q0.ready", &v) == 0 && v == 1, "blk 队列 ready");
+
+    uint8_t expect[512];
+
+    /* 1) IN：读 sector 7，单数据描述符 */
+    mem_set(e, BLK_DATA_PA, 0xAA, 512 + 1);
+    blk_req(e, 0, VBLK_T_IN, 7, 512, 1);
+    uint32_t uid = 0, ulen = 0;
+    used_get(e, BLK_USED_PA, 0, &uid, &ulen);
+    CHECK(uid == 0 && ulen == 512, "IN used.id=0、len=512");
+    int rfd = open(BLKIMG, O_RDONLY);
+    CHECK(rfd >= 0, "重开镜像校验");
+    CHECK(pread(rfd, expect, 512, 7 * 512) == 512, "宿主预读期望数据");
+    CHECK(memcmp(e->mem + BLK_DATA_PA, expect, 512) == 0,
+          "IN 数据与宿主镜像一致");
+    CHECK(e->mem[BLK_DATA_PA + 512] == VBLK_S_OK, "IN status = OK");
+    CHECK(blk_irq_pend == 1, "blk 完成拉高 IRQ49（回调 pending）");
+    CHECK(virtio_mmio_dbg(bdev, "blk_reads", &v) == 0 && v == 1,
+          "blk_reads=1");
+
+    /* 2) IN 跨两个数据描述符（256+256），验证链式拼接 */
+    mem_set(e, BLK_DATA_PA, 0x55, 512 + 1);
+    blk_hdr_set(e, VBLK_T_IN, 8);
+    desc_set(e, BLK_DESC_PA, 8, BLK_HDR_PA, 16, VRING_DESC_F_NEXT_, 9);
+    desc_set(e, BLK_DESC_PA, 9, BLK_DATA_PA, 256, VRING_DESC_F_WRITE_ |
+             VRING_DESC_F_NEXT_, 10);
+    desc_set(e, BLK_DESC_PA, 10, BLK_DATA_PA + 256, 256, VRING_DESC_F_WRITE_ |
+             VRING_DESC_F_NEXT_, 11);
+    desc_set(e, BLK_DESC_PA, 11, BLK_DATA_PA + 512, 1, VRING_DESC_F_WRITE_, 0);
+    blk_avail_push(e, 8);
+    mmio_wr(e, BLK_BASE + VM_REG_QUEUE_NOTIFY, 0);
+    used_get(e, BLK_USED_PA, 1, &uid, &ulen);
+    CHECK(uid == 8 && ulen == 512, "IN 分段 used.id=8、len=512");
+    CHECK(pread(rfd, expect, 512, 8 * 512) == 512, "宿主预读 sector 8");
+    CHECK(memcmp(e->mem + BLK_DATA_PA, expect, 512) == 0,
+          "IN 多描述符拼接一致");
+    CHECK(e->mem[BLK_DATA_PA + 512] == VBLK_S_OK, "分段 IN status = OK");
+
+    /* 3) OUT：写 sector 9，回读宿主文件与 guest 再读三重一致 */
+    for (int i = 0; i < 512; i++)
+        e->mem[BLK_DATA_PA + i] = (uint8_t)(0x100 - i);   /* 与镜像 pattern 不同 */
+    blk_req(e, 12, VBLK_T_OUT, 9, 512, 0);
+    used_get(e, BLK_USED_PA, 2, &uid, &ulen);
+    CHECK(uid == 12 && ulen == 0, "OUT used.id=12、len=0");
+    CHECK(pread(rfd, expect, 512, 9 * 512) == 512 &&
+          memcmp(expect, e->mem + BLK_DATA_PA, 512) == 0,
+          "OUT 落盘内容 = guest 数据");
+    mem_set(e, BLK_DATA_PA, 0x33, 512 + 1);
+    blk_req(e, 15, VBLK_T_IN, 9, 512, 1);
+    used_get(e, BLK_USED_PA, 3, &uid, &ulen);
+    CHECK(uid == 15 && ulen == 512, "回读 used.id=15、len=512");
+    CHECK(memcmp(e->mem + BLK_DATA_PA, expect, 512) == 0,
+          "IN 回读 sector 9 = 写入数据");
+    CHECK(virtio_mmio_dbg(bdev, "blk_writes", &v) == 0 && v == 1,
+          "blk_writes=1");
+
+    /* 4) FLUSH：status OK，fdatasync 计数 */
+    blk_req_nodata(e, 18, VBLK_T_FLUSH);
+    used_get(e, BLK_USED_PA, 4, &uid, &ulen);
+    CHECK(uid == 18 && e->mem[BLK_DATA_PA] == VBLK_S_OK,
+          "FLUSH status = OK");
+    CHECK(virtio_mmio_dbg(bdev, "blk_flush", &v) == 0 && v == 1,
+          "blk_flush=1");
+
+    /* 5) 反向：未支持请求类型 → UNSUPP */
+    blk_req_nodata(e, 20, 0x77);
+    used_get(e, BLK_USED_PA, 5, &uid, &ulen);
+    CHECK(uid == 20 && e->mem[BLK_DATA_PA] == VBLK_S_UNSUPP,
+          "反向：未知类型 status = UNSUPP(2)");
+    CHECK(virtio_mmio_dbg(bdev, "blk_errors", &v) == 0 && v >= 1,
+          "反向：错误计数非零");
+    CHECK(virtio_mmio_dbg(bdev, "blk_bytes", &v) == 0 && v == 2048,
+          "blk_bytes = 成功传输总量（IN×3 + OUT×1，512×4）");
+
+    close(rfd);
+    virtio_mmio_free(bdev);
+    emu64_free(e);
+    unlink(BLKIMG);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_transport();
     test_backend_arp_icmp();
     test_backend_udp_loopback();
     test_backend_tcp_loopback();
+    test_virtio_blk();
     printf("test_virtio: failures=%d\n", failures);
     return failures ? 1 : 0;
 }

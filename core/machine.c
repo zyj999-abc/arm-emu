@@ -346,6 +346,7 @@ struct armemu_machine {
     struct armemu_fb fb;
     virtio_mmio *net;            /* 波10：virtio-net transport（NULL=禁用） */
     virtio_net_backend *net_be;  /* 波10：宿主 NIC/NAT 后端 */
+    virtio_mmio *blk;            /* 波17：virtio-blk transport（NULL=禁用） */
     uint32_t t0_ris, t1_ris;
 };
 
@@ -514,6 +515,16 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
         }
     }
 
+    /* 波17：virtio-blk transport（槽1 @默认 0x0A00_0200，IRQ SPI17=49）。
+     * 默认无镜像（capacity=0）；经 armemu_machine_blk_attach 绑定 raw image。 */
+    if (!m->cfg.virtio_blk_off) {
+        if (m->cfg.virtio_blk_base == 0)
+            m->cfg.virtio_blk_base = 0x0A000200ull;
+        m->blk = virtio_mmio_blk_new(e, m->cfg.virtio_blk_base,
+                                     ARMEMU_IRQ_VIRTIO_BLK,
+                                     machine_irq_set, m, NULL);
+    }
+
     emu64_add_mmio(e, m->cfg.uart_base, m->cfg.uart_base + 0x1000,
                    uart_rd, uart_wr, &m->uart);
 
@@ -542,6 +553,7 @@ void armemu_machine_free(struct armemu_machine *m) {
     if (!m) return;
     if (m->net_be) virtio_net_backend_free(m->net_be);
     if (m->net)    virtio_mmio_free(m->net);
+    if (m->blk)    virtio_mmio_free(m->blk);
     emu64_set_step_hook(m->e, NULL, NULL);
     free(m);
 }
@@ -552,7 +564,7 @@ armemu_machine *armemu_machine_default(emu64 *e) {
 
 int armemu_machine_map_ok(const armemu_machine *m) {
     if (!m) return -1;
-    struct rgn { uint64_t s, e; } r[7];
+    struct rgn { uint64_t s, e; } r[8];
     int n = 0;
     r[n].s = m->cfg.uart_base;          r[n].e = m->cfg.uart_base + 0x1000; n++;
     r[n].s = m->cfg.timer_base;         r[n].e = m->cfg.timer_base + 0x20; n++;
@@ -563,6 +575,11 @@ int armemu_machine_map_ok(const armemu_machine *m) {
     if (!m->cfg.virtio_net_off && m->cfg.virtio_net_base) {
         r[n].s = m->cfg.virtio_net_base;
         r[n].e = m->cfg.virtio_net_base + 0x200;
+        n++;
+    }
+    if (!m->cfg.virtio_blk_off && m->cfg.virtio_blk_base) {
+        r[n].s = m->cfg.virtio_blk_base;
+        r[n].e = m->cfg.virtio_blk_base + 0x200;
         n++;
     }
     for (int i = 0; i < n; i++)
@@ -576,6 +593,11 @@ void armemu_machine_net_attach(armemu_machine *m, virtio_net_backend *be) {
     if (!m || !be) return;
     m->net_be = be;
     if (m->net) virtio_mmio_set_backend(m->net, be);
+}
+
+int armemu_machine_blk_attach(armemu_machine *m, const char *path) {
+    if (!m || !m->blk) return -1;
+    return virtio_mmio_blk_set_backend(m->blk, path);
 }
 
 void armemu_machine_tick(armemu_machine *m) { machine_step(m); }
@@ -612,9 +634,12 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
     if (!strcmp(name, "fb_reg_base")) { *out = m->cfg.fb_reg_base; return 0; }
     /* 波10：virtio-net transport/后端观测（net.* / netbe.*） */
     if (!strcmp(name, "net_base"))   { *out = m->cfg.virtio_net_base; return 0; }
+    if (!strcmp(name, "blk_base"))   { *out = m->cfg.virtio_blk_base; return 0; }
     if (m->net && !strncmp(name, "net.", 4))
         return virtio_mmio_dbg(m->net, name + 4, out);
     if (m->net_be && !strncmp(name, "netbe.", 6))
         return virtio_net_backend_dbg(m->net_be, name + 6, out);
+    if (m->blk && !strncmp(name, "blk.", 4))
+        return virtio_mmio_dbg(m->blk, name + 4, out);
     return -1;
 }

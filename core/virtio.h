@@ -1,13 +1,15 @@
-/* virtio.h — virtio-mmio modern(v2) transport（波10：virtio-net 槽）
+/* virtio.h — virtio-mmio modern(v2) transport（波10 net；波17 增 blk）
  *
  * 范围（docs/design/devices.md §2）：
  *  - 每槽 0x200 MMIO 寄存器窗：Magic/Version/DeviceID/VendorID、
  *    DeviceFeatures(Sel)/DriverFeatures(Sel)、QueueSel/NumMax/Num/Ready、
  *    Desc/Avail/Used 64 位 GPA、QueueNotify、InterruptStatus/ACK、Status、
- *    ConfigGeneration、Config 空间（net: MAC[6] + Status[2]）。
- *  - virtqueue：RX(0)/TX(1) 双队列，描述符链拼接（VIRTIO_F_VERSION_1，
- *    不 advertise INDIRECT/MRG_RXBUF/CSUM/GSO），used ring 回写 + IRQ 注入。
- *  - 本文件不含 blk/console 槽实现（DTB 仍声明占位，未注册 MMIO → 读内存零）。
+ *    ConfigGeneration、Config 空间（net: MAC[6]+Status[2]；blk: capacity/
+ *    size_max/seg_max/blk_size…）。
+ *  - virtqueue：net RX(0)/TX(1) 双队列、blk 单请求队列；描述符链拼接
+ *    （VIRTIO_F_VERSION_1，不 advertise INDIRECT/MRG_RXBUF/CSUM/GSO），
+ *    used ring 回写 + IRQ 注入。
+ *  - console 槽仍仅 DTB 声明（未注册 MMIO）。
  */
 #ifndef ARM_EMU_VIRTIO_H
 #define ARM_EMU_VIRTIO_H
@@ -46,7 +48,11 @@
 #define VM_MAGIC_VALUE            0x74726976u  /* "virt" */
 #define VM_VERSION_MODERN         2u
 #define VM_DEVICE_ID_NET          1u
+#define VM_DEVICE_ID_BLK          2u        /* VIRTIO_ID_BLOCK */
 #define VM_VENDOR_ID_QEMU         0x554D4551u /* "QEMU" */
+
+/* config 空间上限（blk config 用 32B，见 virtio_blk_config 布局） */
+#define VM_CONFIG_MAX             64
 
 /* virtio 1.0 status bits（OASISvirtio 1.3 §2.2 / Linux virtio_config.h）*/
 #define VM_STATUS_ACKNOWLEDGE     0x01u
@@ -82,6 +88,27 @@
 #define VNET_MAX_FRAME            65536       /* 拼接缓冲上限 */
 #define VNET_RX_PENDING_MAX       8           /* 后端已收、待投 guest 缓冲的帧上限 */
 
+/* ---- virtio-blk feature bits（include/uapi/linux/virtio_blk.h）---- */
+#define VBLK_F_SEG_MAX            2u          /* bit2：每请求最大段数 */
+#define VBLK_F_BLK_SIZE           6u          /* bit6：可配置逻辑块大小 */
+#define VBLK_F_FLUSH              9u          /* bit9：REQ_FLUSH 支持 */
+
+/* 请求类型 */
+#define VBLK_T_IN                 0u
+#define VBLK_T_OUT                1u
+#define VBLK_T_FLUSH              4u
+/* 完成状态 */
+#define VBLK_S_OK                 0u
+#define VBLK_S_IOERR              1u
+#define VBLK_S_UNSUPP             2u
+
+#define VBLK_NUM_QUEUES           1           /* 单请求队列（queue 0） */
+#define VBLK_QUEUE_NUM_MAX        256
+#define VBLK_SECTOR_SZ            512u        /* capacity/sector 单位 */
+#define VBLK_MAX_DATA             (8u << 20)  /* 单请求数据上限 8MiB */
+#define VBLK_MAX_CHAIN            256         /* 描述符链上限 */
+#define VBLK_CONFIG_LEN           32          /* virtio_blk_config 有效字段 */
+
 typedef struct virtio_mmio virtio_mmio;
 typedef struct virtio_net_backend virtio_net_backend;
 
@@ -92,6 +119,18 @@ typedef void (*virtio_irq_fn)(void *user, int irq, int level);
  * base 为槽基址（默认 0x0A00_0000），size 固定 0x200。 */
 virtio_mmio *virtio_mmio_net_new(emu64 *e, uint64_t base, int irq,
                                  virtio_irq_fn irq_fn, void *irq_user);
+
+/* 创建 blk transport（槽1 @0x0A00_0200, IRQ49）。path 可为 NULL：
+ * NULL 表示无宿主磁盘后端（capacity=0，请求返回 IOERR）；非 NULL 时打开
+ * raw image 作为磁盘（O_RDWR，失败回退 O_RDONLY），capacity=文件大小/512。 */
+virtio_mmio *virtio_mmio_blk_new(emu64 *e, uint64_t base, int irq,
+                                 virtio_irq_fn irq_fn, void *irq_user,
+                                 const char *path);
+
+/* 绑定/更换宿主文件镜像后端；成功返回 0，失败 -1（fd 不变或关闭旧 fd）。
+ * 使用 pread/pwrite 定位读写（线程安全、与 host page cache 一致）。 */
+int          virtio_mmio_blk_set_backend(virtio_mmio *v, const char *path);
+
 void         virtio_mmio_free(virtio_mmio *v);
 
 /* 绑定 NIC 后端（TX 帧将送 backend_send；backend 的 RX 注入同一 vdev）。 */

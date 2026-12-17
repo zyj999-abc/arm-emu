@@ -155,23 +155,57 @@ def cpio_parse(data: bytes):
         yield name, mode, payload
 
 
+def _cpio_add(buf: bytearray, name: str, mode: int, payload: bytes) -> None:
+    nb = name.encode("latin1") + b"\0"
+    hdr = (CPIO_NEWC + b"".join(_hex32(x) for x in (
+        0, mode, 0, 0, 1, 0, len(payload), 0, 0, 0, 0, len(nb), 0)))
+    buf.extend(hdr)
+    buf.extend(nb)
+    # newc 对齐基准是「头(110)+名字」的结束位置，必须补到 4B 边界；
+    # 旧实现只按 len(nb) 取模（漏掉 110），name 长非 4 倍数时后续头全部错位。
+    buf.extend(b"\0" * ((-(110 + len(nb))) % 4))
+    buf.extend(payload)
+    buf.extend(b"\0" * ((-len(payload)) % 4))
+
+
 def cpio_pack(entries) -> bytes:
     """把 (name, mode, payload) 列表打成 cpio newc。"""
     buf = bytearray()
-
-    def add(name: str, mode: int, payload: bytes):
-        nb = name.encode("latin1") + b"\0"
-        hdr = (CPIO_NEWC + b"".join(_hex32(x) for x in (
-            0, mode, 0, 0, 1, 0, len(payload), 0, 0, 0, 0, len(nb), 0)))
-        buf.extend(hdr)
-        buf.extend(nb)
-        buf.extend(b"\0" * ((-len(nb)) % 4))
-        buf.extend(payload)
-        buf.extend(b"\0" * ((-len(payload)) % 4))
-
     for name, mode, payload in entries:
-        add(name, mode, payload)
-    add("TRAILER!!!", 0, b"")
+        _cpio_add(buf, name, mode, payload)
+    _cpio_add(buf, "TRAILER!!!", 0, b"")
+    buf.extend(b"\0" * ((-len(buf)) % 1024))
+    return bytes(buf)
+
+
+def cpio_flatten(dec: bytes, extra_entries=()) -> bytes:
+    """把可能含多段/夹带原始填充的 initramfs 规范化为单一 cpio 归档。
+
+    原样拷贝已解析条目的字节切片（保留设备节点等 rdev 语义与顺序），
+    再追加 extra_entries，最后写一个 TRAILER。用于向既有 ramdisk 注入文件
+    而不经「解包→目录重建」（后者会把字符设备写成普通文件）。"""
+    slices = []
+    off = 0
+    n = len(dec)
+    while off + 110 <= n:
+        if dec[off:off + 6] not in (CPIO_NEWC, CPIO_NEWC_CRC):
+            nxt = dec.find(CPIO_NEWC, off)
+            if nxt < 0:
+                break
+            off = nxt
+            continue
+        ns = int(dec[off + 6 + 8 * 11:off + 6 + 8 * 12], 16)
+        fs = int(dec[off + 6 + 8 * 6:off + 6 + 8 * 7], 16)
+        hdr = (110 + ns + 3) & ~3
+        end = off + hdr + ((fs + 3) & ~3)
+        name = dec[off + 110:off + 110 + max(ns - 1, 0)].decode("latin1")
+        if name != "TRAILER!!!":
+            slices.append(dec[off:end])
+        off = end
+    buf = bytearray(b"".join(slices))
+    for ent in extra_entries:
+        _cpio_add(buf, ent[0], ent[1], ent[2])
+    _cpio_add(buf, "TRAILER!!!", 0, b"")
     buf.extend(b"\0" * ((-len(buf)) % 1024))
     return bytes(buf)
 

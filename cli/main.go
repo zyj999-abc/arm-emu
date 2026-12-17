@@ -59,11 +59,13 @@ func usage() {
   armemu run <binary> [--base 0x1000] [--mem 1048576] [--max 1000000] [--regs]
     binary  原始机器码文件（如 tools/programs/*.asm 经 asm.py 汇编产物）
   --regs   额外打印所有寄存器
-  armemu boot <Image> [--dtb build/board.dtb] [--initrd build/initramfs.cpio] [--max 200000000] [--trace 10000]
+  armemu boot <Image> [--dtb build/board.dtb] [--initrd build/initramfs.cpio]
+      [--disk raw.img] [--max 200000000] [--trace 10000]
     Image   arm64 Linux Image（头校验后按 text_offset 装载，x0=DTB，EL2 启动）
     --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）
+    --disk  raw image 作为 virtio-blk 磁盘（/dev/vda，槽1 IRQ49；默认无后端 capacity=0）
   armemu androidboot <boot.img> [--vendor-boot vendor_boot.img] [--init-boot init_boot.img]
-      [--dtb build/board.dtb] [--max N] [--trace N]
+      [--dtb build/board.dtb] [--disk raw.img] [--max N] [--trace N]
     Android 引导协议：解析 ANDROID!/VNDRBOOT/init_boot，按 generic boot 布局
     组合 vendor_ramdisk||generic_ramdisk||bootconfig trailer 并装载内核+DTB。`)
 	os.Exit(2)
@@ -81,7 +83,7 @@ func parseU64(s string) uint64 {
 // androidBootCmd — 波11 L4b：Android boot/vendor_boot/init_boot 装载与启动
 func androidBootCmd(args []string) {
 	path := args[0]
-	vendorPath, initPath, dtbPath := "", "", ""
+	vendorPath, initPath, dtbPath, diskPath := "", "", "", ""
 	maxInsns := uint64(200_000_000)
 	traceEvery := uint64(0)
 	for i := 1; i < len(args); i++ {
@@ -95,6 +97,9 @@ func androidBootCmd(args []string) {
 		case "--dtb":
 			i++
 			dtbPath = args[i]
+		case "--disk":
+			i++
+			diskPath = args[i]
 		case "--max":
 			i++
 			maxInsns = parseU64(args[i])
@@ -146,6 +151,15 @@ func androidBootCmd(args []string) {
 	}
 	m := C.armemu_machine_default(e)
 	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+	if diskPath != "" {
+		cdisk := C.CString(diskPath)
+		rc := C.armemu_machine_blk_attach(m, cdisk)
+		C.free(unsafe.Pointer(cdisk))
+		if rc != 0 {
+			fmt.Fprintln(os.Stderr, "virtio-blk 磁盘打开失败:", diskPath)
+			os.Exit(1)
+		}
+	}
 
 	cboot := C.CBytes(bootImg)
 	defer C.free(cboot)
@@ -195,7 +209,7 @@ func androidBootCmd(args []string) {
 func bootCmd(args []string) {
 	path := args[0]
 	dtbPath, maxInsns := "", uint64(200_000_000)
-	initrdPath := ""
+	initrdPath, diskPath := "", ""
 	traceEvery := uint64(0)
 	/* 波9 DEV-03：后备内存 = PHYS_BASE + 1GiB DRAM + 64MiB 余量
 	 * = 0x4000_0000 + 0x4000_0000 + 0x0400_0000 = 0x8400_0000。
@@ -215,6 +229,9 @@ func bootCmd(args []string) {
 		case "--initrd":
 			i++
 			initrdPath = args[i]
+		case "--disk":
+			i++
+			diskPath = args[i]
 		case "--max":
 			i++
 			maxInsns = parseU64(args[i])
@@ -255,6 +272,15 @@ func bootCmd(args []string) {
 	}
 	m := C.armemu_machine_default(e)
 	defer func() { C.armemu_machine_free(m); C.emu64_free(e) }()
+	if diskPath != "" {
+		cdisk := C.CString(diskPath)
+		rc := C.armemu_machine_blk_attach(m, cdisk)
+		C.free(unsafe.Pointer(cdisk))
+		if rc != 0 {
+			fmt.Fprintln(os.Stderr, "virtio-blk 磁盘打开失败:", diskPath)
+			os.Exit(1)
+		}
+	}
 
 	cimg := C.CBytes(img)
 	defer C.free(cimg)

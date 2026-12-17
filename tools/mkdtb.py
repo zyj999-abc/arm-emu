@@ -100,8 +100,10 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
           sp804_base: int = SP804_BASE,
           cma_base: int = CMA_BASE, cma_size: int = CMA_SIZE,
           dmabuf_base: int = DMABUF_BASE, dmabuf_size: int = DMABUF_SIZE,
-          extra_mem=None, virtio: bool = True, fb: bool = True) -> bytes:
+          extra_mem=None, virtio: bool = True, fb: bool = True,
+          fstab=None) -> bytes:
     extra_mem = list(extra_mem or [])
+    fstab = list(fstab or [])
     # ---- 地址规划断言：冲突必须在生成期暴露，不得静默产出坏 DTB ----
     virtio_end = VIRTIO_BASE + 32 * VIRTIO_SLOT_SZ          # 0x0A00_4000
     assert not (VIRTIO_BASE <= sp804_base < virtio_end), \
@@ -302,6 +304,28 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
         st += prop("status", b"okay\0")
         st += node_close()
 
+    # /firmware/android/fstab（波17：Android init 首选的 DT fstab）
+    # 子节点属性名对齐 system/core/fs_mgr/fs_mgr_fstab.cpp 的 ReadDtFstab：
+    # dev / type / mnt_point / mnt_flags / fsmgr_flags（兼容写 fs_mgr_flags）。
+    if fstab:
+        st += node_open(b"firmware\0")
+        st += node_open(b"android\0")
+        st += node_open(b"fstab\0")
+        st += prop("compatible", b"android,fstab\0")
+        for ent in fstab:
+            name, dev, mnt, typ, mntflags, fsflags = ent
+            st += node_open(("%s\0" % name).encode())
+            st += prop("dev", dev.encode() + b"\0")
+            st += prop("type", typ.encode() + b"\0")
+            st += prop("mnt_point", mnt.encode() + b"\0")
+            st += prop("mnt_flags", mntflags.encode() + b"\0")
+            st += prop("fsmgr_flags", fsflags.encode() + b"\0")
+            st += prop("fs_mgr_flags", fsflags.encode() + b"\0")
+            st += node_close()
+        st += node_close()
+        st += node_close()
+        st += node_close()
+
     st += node_close()   # /soc
     st += node_close()   # /
     st += u32(FDT_END)
@@ -318,6 +342,14 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
            u32(len(strb)) + u32(len(st)))    # size_dt_strings, size_dt_struct
     rsv = b"\0" * 16
     return hdr + rsv + st + strb
+
+
+def _parse_fstab_entry(spec: str):
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 6:
+        raise argparse.ArgumentTypeError(
+            "--fstab-entry 需为 name,dev,mnt,type,mntflags,fsflags")
+    return tuple(parts)
 
 
 def _parse_mem_node(spec: str):
@@ -338,6 +370,9 @@ def main():
                     help="base,size；空串 = 不生成 dma-buf heap 预留")
     ap.add_argument("--mem-node", action="append", type=_parse_mem_node, default=[],
                     metavar="NAME,BASE,SIZE", help="追加多 memory 节点（预留）")
+    ap.add_argument("--fstab-entry", action="append", type=_parse_fstab_entry,
+                    default=[], metavar="NAME,DEV,MNT,TYPE,MNTFLAGS,FSFLAGS",
+                    help="追加 /firmware/android/fstab 分区（如 system,/dev/block/vda,/system,ext4,ro,first_stage_mount）")
     ap.add_argument("--disable-virtio", action="store_true")
     ap.add_argument("--disable-fb", action="store_true")
     ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000 random.trust_cpu=on random.trust_bootloader=on norandmaps")
@@ -352,7 +387,8 @@ def main():
                  sp804_base=a.sp804_base,
                  cma_size=a.cma_size, dmabuf_base=dmabuf_base,
                  dmabuf_size=dmabuf_size, extra_mem=a.mem_node,
-                 virtio=not a.disable_virtio, fb=not a.disable_fb)
+                 virtio=not a.disable_virtio, fb=not a.disable_fb,
+                 fstab=a.fstab_entry)
     with open(a.o, "wb") as f:
         f.write(blob)
     print(f"DTB {a.o}: {len(blob)} bytes (mem={a.mem_mb}MB sp804={a.sp804_base:#x})")
