@@ -453,3 +453,101 @@ EL0 数据访问落在越界 PA（新阻塞，取证中）。
 4. PPI 号（phys=30/virt=27）由本 DTB 的 `/timer` 节点与实测 ISENABLER bit30 决定；改 DTB 需同步。
 - 时钟树统一为 54MHz 是「计数器按执行步推进」模型的一致性要求，非任意标定。
 - Android init 用户态仍可能暴露更多 SIMD/系统指令缺口；逐条用 `diag_l4b_time` 的 EL0 undef 取证闭环。
+
+---
+
+## 12. 波15：清除 init 第一阶段 EL0 MEM_FAULT（本波）
+
+### 12.1 定性（先结论）
+
+波14 的 EL0 MEM_FAULT 根因是 **`dc zva` 吞掉已注入的数据中止**，不是页表遍历/权限/TBI
+语义缺陷。修复后 ACK 引导越过原故障点；init 继续执行至新的 SIGSEGV 阻塞（另修一个
+缺失的标量 FP 转换指令 FCVTPU）。
+
+| 项 | 实测值 |
+|---|---|
+| faulting PC | `0x4a9d04`（init `.text`，非 PIE EXEC 链接基址 0x300000） |
+| faulting 指令 | `d50b7423` = **`dc zva, x3`**（capstone/反汇编 `build/w15-disasm-init-zva.txt`） |
+| 目的 VA | `0x0200007e26fff040`（用户 tagged 指针；顶字节 0x02=TBI tag） |
+| FAR_EL1 | `0x0200007e26fff000`；ESR=`0x92000045` → EC=0x24 / FSC=0x05 / WnR=1 |
+| 现场 EL | 注入后 EL1（异常应转内核页故障处理），pc 却仍是用户 VA |
+
+### 12.2 根因链（证据：`build/w15-fault7.log`，探针 `tools/diag_w15_fault.c`）
+
+1. init 的 memset（`0x4a9cc0` 起）用 `dc zva, x3` 逐 64B 清零；目的缓冲跨入尚未按需分页的
+   用户页（`0x...ffe000` 已映射、`0x...fff000` 未映射）。
+2. `mem_write` 在 EL0 翻译失败时正确注入数据中止：`take_sync_abort` 置 EL=1、
+   `pc=VBAR+0x400`、`far=f000`、`exc_injected=1`，返回 -2；DC ZVA 循环 `break`。
+3. **缺陷**：DC ZVA 分支随后仍执行 `e->pc = next; return 0`，把异常吞掉。
+   `emu64_run` 见 `step()==0` 不会走「异常向量续跑」，于是 CPU 停在 EL1 顺序执行用户
+   循环：EL 变化轨迹 `[el-changes][255] cyc=…593 pc=0x4a9d08 el=0→1 exc=1 far=f000`
+   之后 step 环连续出现 `pc=4a9d08/4a9d0c/4a9d00/4a9d04, el=1`。
+4. 同一条 ZVA 在 EL1 重放时翻译失败，但 `(el&3)!=0` 不再注入中止 → 落 legacy 回落
+   （PA=VA 原样返回），PA 超 RAM → `ARMEMU_ERR_MEM_FAULT`（err=3, `fault_addr=0x200007e26fff5f0`）。
+
+【推断-已排除】「顶字节标签/TBI 未建模」不是本次根因：VA_BITS=39 时翻译首级 shift30，
+索引域不含 bit[63:56]，tagged VA 与去标签 VA 的遍历输入相同（`[walk]` 与 `[walk-untag]`
+描述符一致）；Linux `__cpu_setup` 无条件置 TCR_TBI0（proc.S 实测片段），用户态可用顶字节属正常设计。
+
+### 12.3 修复（core/arm64.c + tests/test_core.c）
+
+- `dc zva` 循环内记录 `e->exc_injected`；若已注入则 **`return -1`（不推进 pc）**，交给
+  `emu64_run` 的异常向量续跑路径。其余逐 qword 访问语义（首次失败即停）不变。
+- 强化双向单测 `test_dc_zva_memwrite`：预算 2 步下断言 `pc==VBAR+0x400`、`el==1`、
+  FAR/ESR 正确、目标块不被静默清零；再从向量续跑命中 semihosting exit（rc=0）。
+
+### 12.4 顺带修复（推进 init 中发现）
+
+| # | 缺陷 | 证据/修复 |
+|---|---|---|
+| 1 | 标量 FP 转换缺 **FCVTPS/FCVTPU/FCVTMS/FCVTMU/FCVTAS/FCVTAU**；init 首个 SIGILL 源 `pc=0x367634 insn=0x9e29000a`=`fcvtpu x10,s0`（串口 `InitFatalReboot: signal 4`） | 新增 `fp_fcvtr(mode,wide,unsign,v,&fl)`（Z/P/M/A 舍入 + 饱和/IOC/IXC，替换旧 `fp_fcvtz`）；`fp_scalar_decode` 增 6 个编码（clang 对拍：单精度 x,s = 0x9E28/29/30/31/24/25 0000，双精度置 bit22）；handler 合并处理。单测 `test_fcvt_round_w15` 12 项 PASS |
+| 2 | `id_aa64pfr1_el1` 注册编码误写 `0xD5380520`（CRm=5）；clang 实测为 `0xD5380420`（S3_0_C0_C4_1） | 改正 `core/arm64.c` 与 `tests/test_core.c::test_cache_sysregs`。旧码经 ID 空间兜底同样读 0，**无行为差异**，属潜在缺陷修复 |
+
+### 12.5 推进（实测串口行）
+
+```
+[    5.924022][    T1] Run /init as init process
+[    6.699320][    C0] random: crng init done
+[    6.722876][    T1] init: init first stage started!
+[    6.737780][    T1] init: InitFatalReboot: signal 11        ← 修复 MEM_FAULT+FCVTPU 后的新位置
+[    6.744770][    T1] Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b
+```
+即：原 EL0 MEM_FAULT 消失（700M/800M 预算 `err=0`，`[w15-run rc=1 err=0 pc=ffffffc00801abb4]`，
+`build/w15-probe-after.log`），init 第一阶段的 memset/解析继续执行，越过 `signal 4`
+（SIGILL，FCVTPU）后到达 `signal 11`（SIGSEGV）。尚未出现挂载 /system / property /
+早期 service 日志——新阻塞见 §12.6。
+
+### 12.6 下一阻塞（确定性，未突破）
+
+SIGSEGV 由 EL0 数据中止触发，abort-ring 末条（`build/w15-abortring.err`）：
+`far=0x10 fsc=5 wnr=1 elr=0x4a9c9c`。反汇编该处为 memset 尾部 `stur q0,[x4,#-0x10]`，
+其中 `x4=x0+x2` 算得 `0x20`（x0=`0xb400007f36ff3324`，tagged 指针），写入 VA `0x10`
+无效 → 内核 do_page_fault 无法映射 → SIGSEGV。
+【推断】上游某处指针/长度被污染（tagged 指针顶字节 0xb4，且 x2 推导出的 end 不合理），
+需继续取证：① 记录进入该 memset 前 x0/x2 的写入者；② 核对 Scudo/libbase tagged pointer
+全局（`0x51304f`）来源；③ 确认是否存在模拟器侧 store/load 译错导致的指针污染。
+
+### 12.7 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make cli` | **0** | libarmemu.so + build/armemu | `build/w15r-cli.log` |
+| `make check` | **0** | 单元 failures=0；enc 53/53；SELFTEST PASS / ANDROID BOOTIMG PASS；fdt_check PASS；memguard failures=0 | `build/w15r-check.log` |
+| `make diff` | **0** | asm 51/51、fpvec 842/842（interp+JIT vs ref，jit_fail=0） | `build/w15r-diff.log` |
+| `make boottest` | **0** | BOOTTEST PASS + PARSE-ONLY PASS | `build/w15r-boottest.log` |
+| `make android_check` | **0** | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w15r-android.log` |
+| `python3 tools/stress.py` | **0** | 4/4 PASS（smc_selfmod/cache_storm/exc_undef_el0/exc_async） | `build/w15r-stress.log` |
+| Debian 真核回归 `boot_run.py --jit 0 --max 2e9` | **err=0**（rc=1 预算耗尽） | 4 条 `L4-REAL-USERLAND`（含 `/init is running on arm-emu`）；尾部为预期 kill-init panic；`cycles=1999999795 err=0 pc=0xffff000008...` | `build/w15-debian-regress.log` |
+| `./build/test_core` | **0** | failures=0（含 test_dc_zva_memwrite / test_fcvt_round_w15 / PFR1） | `build/w15-test-core.log` |
+
+### 12.8 本波工具/文件
+
+```
+core/arm64.c                # DC ZVA 中止上抛；fp_fcvtr + FCVT 舍入变体；PFR1 编码修正
+tests/test_core.c           # test_dc_zva_memwrite 强化 + test_fcvt_round_w15 + PFR1 编码
+tools/diag_w15_fault.c      # EL0 fault 取证（mem_hook 环形轨迹、EL 变化、页表 walk、事后 dump）
+build/w15-fault*.log        # 故障现场/EL 变化/步环证据
+build/w15-probe-after*.log、build/w15-final-probe.err  # 修复后引导（无 MEM_FAULT）证据
+build/w15-abortring.err     # 全部 EL0 abort 环形记录（SIGSEGV 定位）
+build/w15-test-core.log     # 单元测试
+```

@@ -1225,7 +1225,7 @@ emu64 *emu64_new(size_t mem_size) {
     /* r50 ⑩：RNDR/RNDRRS（S3_3_C2_C4_0/1）每次读取返回新随机值 */
     e->rndr_state = 0x9E3779B97F4A7C15ull;
     /* cpuinfo.c:425 读链（r16）：ID_AA64PFR1/ID_AA64ISAR1，0 = 无扩展特性 */
-    REG("id_aa64pfr1_el1", 0xD5380520u, 0, &e->id_pfr1);
+    REG("id_aa64pfr1_el1", 0xD5380420u, 0, &e->id_pfr1);
     REG("id_aa64isar1_el1",0xD5380620u, 0, &e->id_isar1);
     REG("id_aa64isar2_el1",0xD5380640u, 0, &e->id_isar2);
     e->id_pfr1 = 0ull;
@@ -2007,10 +2007,11 @@ static uint64_t fp_raw64(int op, uint64_t ab, uint64_t bb, int ftz, uint32_t *fl
     return fp_f64_u64(vr);
 }
 
-/* FCVTZS/ZU：向零截断 + 饱和 + IOC；截断丢精度置 IXC。
- * 注：ARM 语义的 IXC 由 trunc(v)!=v 精确判定，不能依赖宿主转换标志
- * （负值路径曾把整值误判为不精确）。 */
-static uint64_t fp_fcvtz(int dest_wide, int unsign, double v, uint32_t *fl) {
+/* FCVT* 整数转换的舍入模式（ARM FCVTZS/PS/MS/AS 及其无符号变体）：
+ * mode 0=Z(截断) 1=P(+inf) 2=M(-inf) 3=A(最近，ties away)。
+ * 饱和/IOC/IXC 语义与原 FCVTZS/ZU 实现一致，仅「舍入到整数值」一步不同。 */
+static uint64_t fp_fcvtr(int mode, int dest_wide, int unsign, double v,
+                         uint32_t *fl) {
     uint64_t sat_pos = dest_wide ? 0x7FFFFFFFFFFFFFFFull : 0x7FFFFFFFu;
     uint64_t sat_neg = dest_wide ? 0x8000000000000000ull : 0x80000000ull;
     uint64_t sat_u   = dest_wide ? ~0ull : 0xFFFFFFFFull;
@@ -2024,11 +2025,22 @@ static uint64_t fp_fcvtz(int dest_wide, int unsign, double v, uint32_t *fl) {
         if (unsign) return v > 0 ? sat_u : 0;
         return sat_pos;
     }
-    double tv = trunc(v);
+    double tv;
+    switch (mode) {
+        case 1:  tv = ceil(v);  break;                       /* P */
+        case 2:  tv = floor(v); break;                       /* M */
+        case 3: {                                            /* A：ties away */
+            double ad = v < 0 ? -v : v;
+            double t = floor(ad + 0.5);
+            tv = v < 0 ? -t : t;
+            break;
+        }
+        default: tv = trunc(v); break;                       /* Z */
+    }
     if (tv != v) *fl |= ARMEMU_FPSR_IXC;
     if (unsign) {
-        if (v < 0.0) { *fl |= ARMEMU_FPSR_IOC; return 0; }
-        if (v >= uhi) { *fl |= ARMEMU_FPSR_IOC; return sat_u; }
+        if (tv < 0.0) { *fl |= ARMEMU_FPSR_IOC; return 0; }
+        if (tv >= uhi) { *fl |= ARMEMU_FPSR_IOC; return sat_u; }
         return (uint64_t)tv;
     }
     if (tv < -shi) { *fl |= ARMEMU_FPSR_IOC; return sat_neg; }
@@ -2087,7 +2099,8 @@ typedef enum {
     FPF_NONE = 0, FPF_FMOVI, FPF_FMOVR, FPF_FADD, FPF_FSUB, FPF_FMUL,
     FPF_FDIV, FPF_FABS, FPF_FNEG, FPF_FSQRT, FPF_FCMPT, FPF_FCCMPT,
     FPF_FCVT_SD, FPF_FCVT_DS, FPF_SCVTF, FPF_UCVTF, FPF_FCVTZS,
-    FPF_FCVTZU, FPF_FRINT
+    FPF_FCVTZU, FPF_FCVTPS, FPF_FCVTPU, FPF_FCVTMS, FPF_FCVTMU,
+    FPF_FCVTAS, FPF_FCVTAU, FPF_FRINT
 } fpf_t;
 
 typedef struct {
@@ -2124,6 +2137,14 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
     if ((w & 0x7F3FFC00u) == 0x1E230000u) { d->f = FPF_UCVTF;  return 0; }
     if ((w & 0x7F3FFC00u) == 0x1E380000u) { d->f = FPF_FCVTZS; return 0; }
     if ((w & 0x7F3FFC00u) == 0x1E390000u) { d->f = FPF_FCVTZU; return 0; }
+    /* FCVTPS/FCVTPU/FCVTMS/FCVTMU/FCVTAS/FCVTAU：编码经 clang 对拍
+     * （单精度 x,s = 0x9E28/29/30/31/24/25 0000；双精度置 bit22）。 */
+    if ((w & 0x7F3FFC00u) == 0x1E280000u) { d->f = FPF_FCVTPS; return 0; }
+    if ((w & 0x7F3FFC00u) == 0x1E290000u) { d->f = FPF_FCVTPU; return 0; }
+    if ((w & 0x7F3FFC00u) == 0x1E300000u) { d->f = FPF_FCVTMS; return 0; }
+    if ((w & 0x7F3FFC00u) == 0x1E310000u) { d->f = FPF_FCVTMU; return 0; }
+    if ((w & 0x7F3FFC00u) == 0x1E240000u) { d->f = FPF_FCVTAS; return 0; }
+    if ((w & 0x7F3FFC00u) == 0x1E250000u) { d->f = FPF_FCVTAU; return 0; }
     {
         static const uint32_t rc[7] = {0x1E244000u, 0x1E24C000u, 0x1E254000u,
             0x1E25C000u, 0x1E264000u, 0x1E274000u, 0x1E27C000u};
@@ -2270,18 +2291,24 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         e->fpsr |= fl;
         return 0;
     }
-    case FPF_FCVTZS: case FPF_FCVTZU: {
-        int unsign = (d.f == FPF_FCVTZU);
+    case FPF_FCVTZS: case FPF_FCVTZU:
+    case FPF_FCVTPS: case FPF_FCVTPU: case FPF_FCVTMS: case FPF_FCVTMU:
+    case FPF_FCVTAS: case FPF_FCVTAU: {
+        int unsign = (d.f == FPF_FCVTZU || d.f == FPF_FCVTPU ||
+                      d.f == FPF_FCVTMU || d.f == FPF_FCVTAU);
+        int mode = (d.f == FPF_FCVTPS || d.f == FPF_FCVTPU) ? 1 :
+                   (d.f == FPF_FCVTMS || d.f == FPF_FCVTMU) ? 2 :
+                   (d.f == FPF_FCVTAS || d.f == FPF_FCVTAU) ? 3 : 0;
         int ftz = fp_ftz(e);
         uint64_t res;
         if (wide) {
             uint64_t b; memcpy(&b, e->fregs[d.rn], 8);
             if (ftz && fp64_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x8000000000000000ull; }
-            res = fp_fcvtz(d.sf != 0, unsign, fp_u64_f64(b), &fl);
+            res = fp_fcvtr(mode, d.sf != 0, unsign, fp_u64_f64(b), &fl);
         } else {
             uint32_t b; memcpy(&b, e->fregs[d.rn], 4);
             if (ftz && fp32_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x80000000u; }
-            res = fp_fcvtz(d.sf != 0, unsign, (double)fp_u32_f32(b), &fl);
+            res = fp_fcvtr(mode, d.sf != 0, unsign, (double)fp_u32_f32(b), &fl);
         }
         e->fpsr |= fl;
         if (d.sf) rd_w(e, d.rd, res);
@@ -3075,8 +3102,21 @@ static int step(emu64 *e) {
                  * 翻译失败可正确注入数据中止，hook 观测恢复。
                  * r37：首次失败（如 EL0 翻译失败注入中止切到 EL1）即停，
                  * 剩余 qword 不得继续清零（真实语义：异常注入即跳向量）。 */
-                for (int i = 0; i < 64; i += 8)
-                    if (mem_write(e, zva + i, 8, 0) != 0) break;
+                int zva_injected = 0;
+                for (int i = 0; i < 64; i += 8) {
+                    if (mem_write(e, zva + i, 8, 0) != 0) {
+                        /* mem_write 返回 -2 表示已注入同步中止（pc=异常向量、
+                         * el 抬到 1、exc_injected=1）。必须上抛给 emu64_run
+                         * 走「异常向量续跑」，否则本函数末尾的 e->pc=next 会
+                         * 吞掉异常：CPU 停在 EL1 却继续顺序执行用户代码。
+                         * 波15 实测：init memset 跨入未映射页时 DC ZVA 注入
+                         * abort 被吞，同指令在 EL1 重放、翻译失败落 legacy
+                         * 回落 → PA=VA 越界 MEM_FAULT（err=3）。 */
+                        if (e->exc_injected) zva_injected = 1;
+                        break;
+                    }
+                }
+                if (zva_injected) return -1;
             }
             e->pc = next; return 0;
         }

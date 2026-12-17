@@ -1278,8 +1278,9 @@ static void test_cache_sysregs(void) {
     emit(&p, mrs_x(2, 0xD53B0020u));
     /* MRS x3, REVIDR_EL1（S3_0_C0_C0_6，r16 卡点 cpuinfo.c:422） */
     emit(&p, mrs_x(3, 0xD53800C0u));
-    /* MRS x4, ID_AA64PFR1（S3_0_C0_C5_1，r16 卡点 cpuinfo.c:425） */
-    emit(&p, mrs_x(4, 0xD5380520u));
+    /* MRS x4, ID_AA64PFR1（S3_0_C0_C4_1，clang 对拍 0xD5380420；
+     * 波15 修正旧码误写 CRm=5） */
+    emit(&p, mrs_x(4, 0xD5380420u));
     /* MRS x5, ID_AA64ISAR2（S3_0_C0_C6_2，r16 卡点 cpuinfo.c:428） */
     emit(&p, mrs_x(5, 0xD5380640u));
     emit_exit(&p);
@@ -1485,7 +1486,12 @@ static void test_dc_zva_memwrite(void) {
     prog v = {0};
     emit_exit(&v);
     emu64_load(e, v.buf, v.n, 0x9400);
-    run_prog(e, &p, 1);
+    /* 波15：预算取 2（movz + dc zva），中止注入后必须停在异常向量而非
+     * 顺序执行下一条用户指令——旧实现 e->pc=next 吞掉异常。 */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    int rc2 = emu64_run(e, ENTRY, 2);
+    CHECK(rc2 == 1, "dc zva 中止注入消耗预算后返回时间片耗尽(rc=1)");
+    CHECK(e->pc == 0x9400, "dc zva 注入中止后 pc=VBAR+0x400（不得吞异常顺序执行）");
     CHECK(e->el == 1, "dc zva EL0 翻译失败 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x8000, "FAR_EL1 = dc zva 目标块 VA 0x8000");
     CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x5),
@@ -1493,7 +1499,68 @@ static void test_dc_zva_memwrite(void) {
     int nz2 = 1;
     for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0xA5) nz2 = 0;
     CHECK(nz2, "中止注入后目标块内存不被静默清零");
+    /* 从异常向量续跑：内核向量处放 exit，验证续跑链路可达 */
+    int rc3 = emu64_run(e, e->pc, 16);
+    CHECK(rc3 == 0, "异常向量续跑可达 semihosting exit(rc=0)");
     emu64_free(e);
+}
+
+/* 波15：FCVT* 整数转换的舍入变体（init 首阶段 SIGILL 源 fcvtpu 实测）。
+ * 编码经 clang --target=aarch64 对拍；lane/值以精确算术构造。 */
+static void test_fcvt_round_w15(void) {
+    printf("== test_fcvt_round_w15\n");
+    struct { float f; uint64_t want; int ixc; } cs[] = {
+        /* fcvtpu x1,s0: 向 +inf 舍入后转无符号 */
+        { 3.2f,  4, 1 },
+        { 2.0f,  2, 0 },   /* 精确，不报 IXC */
+        {-0.3f,  0, 1 },   /* 舍入到 -0 → 0 */
+        /* fcvtps x1,s0: 有符号向 +inf */
+        {-3.2f, (uint64_t)(int64_t)-3, 1 },
+        /* fcvtms x1,s0: 向 -inf */
+        { 3.8f,  3, 1 },
+        /* fcvtas x1,s0: 最近，ties away */
+        { 2.5f,  3, 1 },
+        {-2.5f, (uint64_t)(int64_t)-3, 1 },
+    };
+    uint32_t enc[] = {0x9E290001u, 0x9E290001u, 0x9E290001u,
+                      0x9E280001u, 0x9E300001u, 0x9E240001u, 0x9E240001u};
+    for (unsigned i = 0; i < sizeof(cs)/sizeof(cs[0]); i++) {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, enc[i]);
+        emit_exit(&p);
+        memcpy(e->fregs[0], &cs[i].f, 4);
+        run_prog(e, &p, 1);
+        uint64_t got = emu64_reg(e, 1);
+        if (got != cs[i].want) {
+            printf("  FAIL: fcvt round case %u got=%llx want=%llx\n", i,
+                   (unsigned long long)got, (unsigned long long)cs[i].want);
+            failures++;
+        } else printf("  ok:   fcvt round case %u = %llx\n", i,
+                      (unsigned long long)got);
+        CHECK(((e->fpsr & 0x10u) != 0) == (cs[i].ixc != 0),
+              "fcvt round case IXC");
+        emu64_free(e);
+    }
+    /* fcvtmu w1,s0（32 位目的）与双精度源 fcvtpu x1,d0 */
+    {
+        emu64 *e = mk(); prog p = {0};
+        emit(&p, 0x1E310001u);                 /* fcvtmu w1, s0 */
+        emit_exit(&p);
+        float f = 3.8f; memcpy(e->fregs[0], &f, 4);
+        run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 1) == 3, "fcvtmu w1,s0(3.8)=3");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk(); prog p = {0};
+        emit(&p, 0x9E690001u);                 /* fcvtpu x1, d0 */
+        emit_exit(&p);
+        double d = 3.2; memcpy(e->fregs[0], &d, 8);
+        run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 1) == 4, "fcvtpu x1,d0(3.2)=4");
+        emu64_free(e);
+    }
 }
 
 /* r21：tpidrro_el0 写回环（tls_thread_switch 的 msr tpidrro_el0, xzr 路径） */
@@ -4544,6 +4611,7 @@ static void test_irq_vector_lower_el_w14(void) {
 
 int main(void) {
     test_va_bits_walk();
+    test_fcvt_round_w15();
     test_jit_infra();
     test_jit_exec();
     test_jit_branch();

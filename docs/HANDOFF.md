@@ -394,3 +394,28 @@
 - **回归**：`make check`/`make boottest`/`make android_check`/stress RC=0（最终复跑见 `build/w15-*`）；Debian 真核 `err=0`、5 条 L4-REAL-USERLAND（`build/w14-debian-vecfix.log`；对照修复前带比较器时 err=3）。单元 failures=0（新增 PPI/SP804-t1/DAIF/SIMD across/向量选择双向单测）。
 - **工具**：`tools/diag_l4b_time.c`（PC 环形采样+符号化直方图+里程碑快照+MMIO/异常/信号取证）；`tests/test_core.c::test_arch_timer_ppi_w14 / test_sp804_t1_layout_w14 / test_simd_across_w14`。
 - **下一阻塞**：Android init 用户态 EL0 数据访问 MEM_FAULT；继续用同一探针的 EL0 同步异常/ fault_addr 取证闭环。
+
+## 9. 波15 L4b 状态（2026-12-17）
+
+- **定性**：波14 的 EL0 MEM_FAULT 根因是 **`dc zva` 吞掉已注入的数据中止**。现场 `pc=0x4a9d04`
+  （init `.text`，非 PIE EXEC）、指令 `d50b7423`=`dc zva, x3`、目的 VA=`0x0200007e26fff040`、
+  FAR=`0x…fff000`、ESR=`0x92000045`(EC=0x24/FSC=0x05/WnR=1)。memset 跨入未映射用户页时
+  `mem_write` 正确注入 abort（EL→1、pc=VBAR+0x400），但 DC ZVA 分支仍执行 `e->pc=next;return 0`，
+  异常被吞：CPU 停在 EL1 顺序跑用户循环（`[el-changes][255] pc=4a9d08 el=0→1 exc=1`），
+  同指令在 EL1 重放翻译失败落 legacy 回落 → PA=VA 越界 → err=3。
+- **修复**：`core/arm64.c` DC ZVA 检测 `e->exc_injected` 时 `return -1`（不推进 pc）；
+  双向单测强化 `test_dc_zva_memwrite`（pc=VBAR+0x400、FAR/ESR、向量续跑 exit）。
+- **顺带修复**：① 缺失标量 FP 转换 FCVTPS/FCVTPU/FCVTMS/FCVTMU/FCVTAS/FCVTAU
+  （init 首个 SIGILL 源 `pc=0x367634 insn=0x9e29000a`=`fcvtpu x10,s0`；新增 `fp_fcvtr`，
+  编码 clang 对拍，单测 12 项）；② `id_aa64pfr1_el1` 注册编码误用 CRm=5，改正为
+  `0xD5380420`（S3_0_C0_C4_1；旧码经兜底同样读 0，无行为差异）。
+- **推进**：修复后 700M/800M 预算无 MEM_FAULT（`err=0`，日志 `build/w15-probe-after.log`），
+  串口越过 `init: init first stage started!`，新到达 `init: InitFatalReboot: signal 11`
+  与 `Kernel panic … Attempted to kill init! exitcode=0x0000000b`（`build/w15-fault-serial.txt`）。
+  尚未到挂载 /system / property / 早期 service。
+- **下一阻塞**：SIGSEGV（EL0 数据中止 `far=0x10 fsc=5 wnr=1 elr=0x4a9c9c`；该处
+  `stur q0,[x4,#-0x10]` 且 `x4=x0+x2=0x20` → 写 VA 0x10）。疑为上游 tagged 指针/长度污染，
+  需继续取证（进入该 memset 前 x0/x2 写入者、tagged pointer 全局 0x51304f 来源）。
+  证据 `build/w15-abortring.err`、`build/w15-disasm-init-zva.txt`。
+- **回归**：`make check`/`diff`/`boottest`/`android_check`/stress 全 RC=0（日志 `build/w15r-*.log`，汇总 `build/w15r-summary.txt`）；Debian 真核 `--max 2e9` `err=0`、4 条 `L4-REAL-USERLAND`（含 `/init is running on arm-emu`，`build/w15-debian-regress.log`）；单元 `failures=0`（`build/w15-test-core.log`）。
+- **工具**：`tools/diag_w15_fault.c`（EL0 fault 取证探针）。
