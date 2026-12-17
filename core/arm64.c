@@ -1387,6 +1387,42 @@ static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
     return 0;
 }
 
+/* ---------- TCR_EL1 字段与 DFSC 编码（ARMv8-A VMSA） ----------
+ * EPD0/1：对应半区翻译禁用（置 1 时该半区任何访问都翻译错误）。
+ * TBI0/1：低/高半区分别忽略顶字节 VA[63:56]（Top Byte Ignore，MTE 依赖），
+ *          以 bit55 作符号位规范化后再参与翻译。
+ * DFSC：翻译/访问标志/权限错误 = 基址 + 架构级号（自顶向下 L0 起）。 */
+#define ARMEMU_TCR_EPD0   (1ull << 7)
+#define ARMEMU_TCR_EPD1   (1ull << 23)
+#define ARMEMU_TCR_TBI0   (1ull << 37)
+#define ARMEMU_TCR_TBI1   (1ull << 38)
+#define ARMEMU_FSC_TRANSLATION(l) (0x04 + (l))
+#define ARMEMU_FSC_ACCESS_FLAG(l) (0x08 + (l))
+#define ARMEMU_FSC_PERMISSION(l)  (0x0C + (l))
+
+/* 一次翻译的结果。level 为叶子/故障的架构级号（root=L0）；
+ * fault=1 翻译错误（含非规范地址/根表缺失/描述符无效），
+ * fault=2 预留（权限错误由调用方按 AP 位判定）。 */
+struct mmu_walk_info {
+    uint64_t pa;
+    uint64_t leaf;
+    int      level;
+    int      use_hi;
+    int      canonical;
+    int      epd;      /* EPD 命中：无论半区都必须注入中止 */
+    int      fault;
+};
+
+/* TBI 选择：TBI0 管 TTBR0（低区），TBI1 管 TTBR1（高区）；启用时忽略顶字节
+ * VA[63:56]，以 bit55 作符号位规范化地址。unpriv（LDTR/STTR）按 EL0 域用 TBI0。 */
+static int mmu_regime_tbi(const emu64 *e, uint64_t va) {
+    if (e->unpriv_access)
+        return (int)((e->tcr_el1 >> 37) & 1);
+    if ((va >> 55) & 1)
+        return (int)((e->tcr_el1 >> 38) & 1);
+    return (int)((e->tcr_el1 >> 37) & 1);
+}
+
 /* 翻译起始级（自顶向下编号）：4K granule 下 VA_BITS<=39 只需 3 级
  * （ARM64_HW_PGTABLE_LEVELS=(va-4)/9），根表索引用 VA[38:30]（shift 30）；
  * VA_BITS>39 用 4 级（shift 39）。TCR.TxSZ 未设置时保持旧 4 级行为。 */
@@ -1396,23 +1432,54 @@ static int mmu_top_level(uint64_t tcr, int use_hi) {
     return ((64 - sz) <= 39) ? 1 : 0;
 }
 
-static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
-                         uint64_t *desc_out, uint64_t *tbl, int *ntbl,
-                         int maxtbl) {
+/* 完整 stage1 遍历：低/高半规范判定（受 TBI 影响）、EPD、TTBR、逐级描述符。
+ * 返回 0=成功（wi.pa/leaf/level 有效）；-1=fault（wi.fault/level 说明现场）。 */
+static int mmu_walk_full(emu64 *e, uint64_t va, struct mmu_walk_info *wi,
+                         uint64_t *tbl, int *ntbl, int maxtbl) {
+    memset(wi, 0, sizeof *wi);
+    wi->canonical = 1;
+    uint64_t v = va;
+    int tbi = mmu_regime_tbi(e, va);
+
     uint64_t t0sz = e->tcr_el1 & 0x3f;
     uint64_t t1sz = (e->tcr_el1 >> 16) & 0x3f;
     int use_hi;
     if (e->unpriv_access) {
         use_hi = 0;                   /* r50 D13：LDTR/STTR 走 EL0 域 */
     } else if (t0sz && t1sz) {
-        /* 规范地址判定：VA[63:64-t1sz] 全 1 → TTBR1；否则 TTBR0 */
-        use_hi = (va >> (64 - t1sz)) == ((1ull << t1sz) - 1);
+        /* 规范地址判定（在 TBI 规范化后进行）：顶 TxSZ 位全 0→TTBR0、
+         * 全 1→TTBR1；否则非规范地址，翻译错误 L0。
+         * TBI：先忽略顶字节 VA[63:56]（tag），以 bit55 符号扩展/清零。 */
+        if (tbi)
+            v = ((va >> 55) & 1) ? (va | 0xFF80000000000000ull)
+                                : (va & 0x00FFFFFFFFFFFFFFull);
+        int lo_ok = (v >> (64 - t0sz)) == 0;
+        int hi_ok = (v >> (64 - t1sz)) == ((1ull << t1sz) - 1);
+        if (lo_ok) use_hi = 0;
+        else if (hi_ok) use_hi = 1;
+        else {                        /* 非规范地址：翻译错误 L0 */
+            wi->use_hi = 0;
+            wi->canonical = 0;
+            wi->fault = 1;
+            wi->level = 0;
+            return -1;
+        }
     } else {
-        use_hi = (va >> 48) != 0;      /* TCR 未初始化（裸机测试）：旧行为 */
+        use_hi = (v >> 48) != 0;      /* TCR 未初始化（裸机测试）：旧行为 */
     }
+    wi->use_hi = use_hi;
+
+    /* EPD0/EPD1：该半区翻译禁用 → 翻译错误 L0（先于根表存在性判定） */
+    if (use_hi ? (e->tcr_el1 & ARMEMU_TCR_EPD1) : (e->tcr_el1 & ARMEMU_TCR_EPD0)) {
+        wi->fault = 1;
+        wi->epd = 1;
+        wi->level = 0;
+        return -1;
+    }
+
     uint64_t root = use_hi ? e->ttbr1_el1 : e->ttbr0_el1;
     root &= 0xFFFFFFFFF000ull;         /* BADDR：bits[47:12]，4K 粒度 */
-    if (!root) return -1;
+    if (!root) { wi->fault = 1; wi->level = 0; return -1; }
     static const int shifts[4] = {39, 30, 21, 12};  /* 自顶向下各级索引移位 */
     int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, use_hi) : 0;
     uint64_t table = root;
@@ -1422,22 +1489,33 @@ static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
         if (tbl && ntbl && *ntbl < maxtbl)
             tbl[(*ntbl)++] = table & ~4095ull;
         uint64_t desc;
-        uint64_t idx = (va >> shifts[lvl]) & 0x1FF;
-        int prc = pa_read64(e, table + idx * 8, &desc);
-        if (prc) return -1;
-        if (!(desc & 1)) return -1;        /* 无效项 */
+        uint64_t idx = (v >> shifts[lvl]) & 0x1FF;
+        if (pa_read64(e, table + idx * 8, &desc)) { wi->fault = 1; wi->level = lvl; return -1; }
+        if (!(desc & 1)) { wi->fault = 1; wi->level = lvl; return -1; }   /* 无效项 */
         if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
             /* 块/页输出地址位宽 = 本级 shifts（顶层 39=512GB，…，3 级 12=4K） */
             int block_bits = shifts[lvl];
             uint64_t outmask = ~0ull << block_bits;
             /* PA 仅 bits 47:12（无 FEAT_LPA）；bits 51:48 是属性位（如 DBM），不得计入 PA */
-            *pa_out = (desc & outmask & 0x0000FFFFFFFFFFFFull) | (va & ((1ull << block_bits) - 1));
+            wi->pa = (desc & outmask & 0x0000FFFFFFFFFFFFull) | (v & ((1ull << block_bits) - 1));
             leaf = desc;
+            wi->level = lvl;
             break;
         }
         table = desc & 0x0000FFFFFFFFF000ull;  /* 下级表 PA：bits 47:12 */
     }
-    if (desc_out) *desc_out = leaf;
+    wi->leaf = leaf;
+    return 0;
+}
+
+/* 兼容旧调用点的薄封装（JIT 取指、诊断工具）。 */
+static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
+                         uint64_t *desc_out, uint64_t *tbl, int *ntbl,
+                         int maxtbl) {
+    struct mmu_walk_info wi;
+    if (mmu_walk_full(e, va, &wi, tbl, ntbl, maxtbl) != 0) return -1;
+    *pa_out = wi.pa;
+    if (desc_out) *desc_out = wi.leaf;
     return 0;
 }
 
@@ -1467,25 +1545,56 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
         addr &= 0x7FFFFFFFull;
     return addr;
 }
+/* AP[2:1]（leaf 描述符 bit7/bit6）权限判定：
+ *   AP[1]=0 → EL0/unpriv 不可访问；AP[2]=1 → 该页对所有 EL 只读（写拒绝）。
+ * PAN/PSTATE、表描述符 APTable/XNTable 继承本波未建模（见文档风险节）。 */
+static int mmu_perm_check(const emu64 *e, const struct mmu_walk_info *wi,
+                          int is_write, int *fsc) {
+    int el0_style = ((e->el & 3) == 0) || e->unpriv_access;
+    uint64_t leaf = wi->leaf;
+    int deny = 0;
+    if (el0_style) {
+        if (!(leaf & (1ull << 6))) deny = 1;              /* AP[1]=0 */
+        else if (is_write && (leaf & (1ull << 7))) deny = 1; /* AP[2] RO */
+    } else {
+        /* EL1+：AP[2]=1 禁止写（含内核自身 RO 映射）；读不受 AP[1] 限制。 */
+        if (is_write && (leaf & (1ull << 7))) deny = 1;
+    }
+    if (deny) *fsc = ARMEMU_FSC_PERMISSION(wi->level);
+    return !deny;
+}
+
+/* 数据中止按来源 EL 选 EC：来自 EL0=0x24，同 EL（EL1→EL1）=0x25。 */
+static void take_sync_data_abort(emu64 *e, uint64_t va, int is_write, int fsc) {
+    int ec = ((e->el & 3) == 0) ? 0x24 : 0x25;
+    take_sync_abort(e, va, is_write, ec, fsc);
+}
+
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     uint64_t va = addr;
     int walked = 0;
-    uint64_t leaf = 0;
-    if ((e->sctlr_el1 & 1) && mmu_walk_leaf(e, addr, &addr, &leaf) == 0) walked = 1;
-    else {
-        /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
-        if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
-            take_sync_abort(e, va, 0, 0x24, 0x5);
-            return -2;   /* “已注入”标记：emu64_run 从异常向量续跑 */
+    if (e->sctlr_el1 & 1) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, addr, &wi, NULL, NULL, 0) == 0) {
+            walked = 1;
+            addr = wi.pa;
+            int fsc;
+            if (!mmu_perm_check(e, &wi, 0, &fsc)) {
+                take_sync_data_abort(e, va, 0, fsc);   /* 权限错误 */
+                return -2;   /* “已注入”标记：emu64_run 从异常向量续跑 */
+            }
+        } else if ((e->el & 3) != 0 && wi.use_hi && wi.canonical && !wi.epd) {
+            /* EL1+ 高半内核 VA：保留既有线性映射回落（Debian/Android 内核路径）。
+             * EL0 及低半/非规范/EPD 命中绝不允许 PA=VA——必须注入中止。 */
+            addr = mmu_boot_translate(e, addr);
+        } else {
+            /* EL1 访问用户 VA：TTBR0 遍历失败必须注入同 EL 数据中止，
+             * 由内核 do_page_fault + extable fixup（clear_user 等）处理。 */
+            take_sync_data_abort(e, va, 0, ARMEMU_FSC_TRANSLATION(wi.level));
+            return -2;
         }
+    } else {
         addr = mmu_boot_translate(e, addr);
-    }
-    /* r38：EL0 PTE 权限语义（AP[1]=bit6 用户可访问）。内核页 EL0 读 → 权限中止
-     * （FSC=0x0F 三级权限错误，r42 纠偏：0x2F 非法编码致内核 do_bad），
-     * 无此检查则 EL0 可静默读穿内核页。 */
-    if (walked && (((e->el & 3) == 0) || e->unpriv_access) && !(leaf & (1 << 6))) {
-        take_sync_abort(e, va, 0, 0x24, 0x0F);
-        return -2;
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, 0, 0, walked);
@@ -1547,41 +1656,25 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
 
     uint64_t va = addr;
     int walked = 0;
-    uint64_t leaf = 0;
-    if ((e->sctlr_el1 & 1) && mmu_walk_leaf(e, addr, &addr, &leaf) == 0) walked = 1;
-    else {
-        /* r26：EL0 用户 VA 翻译失败 → 数据中止注入（内核按需分页） */
-        if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
-            take_sync_abort(e, va, 1, 0x24, 0x5);
+    if (e->sctlr_el1 & 1) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, addr, &wi, NULL, NULL, 0) == 0) {
+            walked = 1;
+            addr = wi.pa;
+            int fsc;
+            if (!mmu_perm_check(e, &wi, 1, &fsc)) {
+                take_sync_data_abort(e, va, 1, fsc);   /* AP[1]/AP[2] 拒绝 */
+                return -2;
+            }
+        } else if ((e->el & 3) != 0 && wi.use_hi && wi.canonical && !wi.epd) {
+            /* EL1+ 高半内核 VA 保留线性映射回落；EL0/低半/非规范/EPD 命中不得 PA=VA */
+            addr = mmu_boot_translate(e, addr);
+        } else {
+            take_sync_data_abort(e, va, 1, ARMEMU_FSC_TRANSLATION(wi.level));
             return -2;
         }
+    } else {
         addr = mmu_boot_translate(e, addr);
-    }
-    /* r38：EL0 PTE 权限语义（ARM64 VMSA AP 编码：AP[1]=bit6=PTE_USER，
-     * AP[2]=bit7=PTE_RDONLY——AP=01(bit7=0,bit6=1) 才是 EL0 RW，AP=11(两者皆 1)
-     * 为 EL0 只读）。r38 版检查把 bit7 语义写反（要求 bit7=1 才放行写），
-     * 致 EL0 可静默写穿任何 RO 页（Linux 零页别名 PTE 0x…fc3 即 bit7=1 RO，
-     * busybox dc zva 经堆别名页写穿抹零 .data 帧 = kill-init 根因）。
-     * 修复：EL0 写需 bit6=1（用户页）且 bit7=0（非只读），违例注入
-     * 数据中止 EC=0x24/FSC=0x0F；EL1 不受限（内核写 RO 用户页属 COW 合法路径）。
-     * r42 根因修复：FSC 此前误用 0x2F——ARM64 权限错误 FSC=0x0D/0E/0F
-     * （L1/L2/L3），0x2F 落 fault_info[] "unknown" 区 → 内核 do_bad → SIGSEGV
-     * kill-init（do_page_fault/COW 从未执行）。 */
-    if (walked && (((e->el & 3) == 0) || e->unpriv_access) &&
-        (!(leaf & (1 << 6)) || (leaf & (1 << 7)))) {
-        /* r41 限容探针：0x5f04f8 的 2f 重试环——每次注入时模拟器看到的叶子 */
-        if (armemu_diag_on() && va == 0x5f04f8ull) {
-            static int n_2f = 0;
-            if (n_2f < 3)
-                fprintf(stderr, "[2f-leaf %d] leaf=%llx bit6=%llx bit7=%llx "
-                                "pfn=%llx pc=%llx\n", n_2f,
-                        (unsigned long long)leaf, (unsigned long long)((leaf >> 6) & 1),
-                        (unsigned long long)((leaf >> 7) & 1),
-                        (unsigned long long)(leaf >> 12), (unsigned long long)e->pc);
-            n_2f++;
-        }
-        take_sync_abort(e, va, 1, 0x24, 0x0F);
-        return -2;
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
@@ -1745,12 +1838,12 @@ static int r41_n;
  * （IRQ ERET 后内核态代码一直在 EL0 跑，靠旧 semihost 无视 EL 掩盖）。 */
 static uint8_t spsr_m_of(int el);
 
-/* L4A-02：同步异常统一入口。目标固定 EL1；向量 VBAR_EL1+0x400（来自更低 EL
- * 的同步异常，Linux entry.S el0_sync_64）。ec=ESR.EC、il=IL(bit25)、
- * iss=ESR.ISS[24:0]、elr=返回地址（SVC 用 next；undef/abort/debug 用 faulting pc）。
- * 入口屏蔽 D/A/I/F（架构：异常进入时 PSTATE.D/A/I/F 全置 1）。 */
-static void take_sync_exception(emu64 *e, int ec, uint32_t iss,
-                                uint64_t elr, int il) {
+/* L4A-02：同步异常统一入口。ec=ESR.EC、il=IL(bit25)、iss=ESR.ISS[24:0]、
+ * elr=返回地址（SVC 用 next；undef/abort/debug 用 faulting pc）。
+ * vec_off：VBAR 偏移——0x400=来自更低 EL（el0_sync_64），0x200=当前 EL
+ * （EL1h/el1_sync，SPSel=1）。入口屏蔽 D/A/I/F。 */
+static void take_sync_exception_vec(emu64 *e, int ec, uint32_t iss,
+                                    uint64_t elr, int il, int vec_off) {
     int cur = e->el & 3;
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
@@ -1761,8 +1854,13 @@ static void take_sync_exception(emu64 *e, int ec, uint32_t iss,
                | (il ? (1ull << 25) : 0)
                | ((uint64_t)iss & 0x1FFFFFFu);
     e->el = 1;
-    e->pc = e->vbar_el1 + 0x400;
+    uint64_t vbar = (cur >= 2) ? e->vbar_el2 : e->vbar_el1;
+    e->pc = vbar + vec_off;
     e->daif |= 0xF;
+}
+static void take_sync_exception(emu64 *e, int ec, uint32_t iss,
+                                uint64_t elr, int il) {
+    take_sync_exception_vec(e, ec, iss, elr, il, 0x400);
 }
 
 /* L4A-02：异步 SError 骨架。目标固定 EL1；cur=0 → VBAR+0x580
@@ -1801,33 +1899,32 @@ static void take_debug_exception(emu64 *e, int kind, uint32_t iss) {
 
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc) {
     int cur = e->el & 3;
-    /* r39 限容诊断：EL0 注入的中止现场（pc/far/现场寄存器摘要）。
-     * 翻译错误(FSC=5)属正常按需分页只留前 16 条；其余（如权限错误 0x0F、
-     * 对齐等）全量留前 64 条——定位 kill-init 的致命中止。 */
-    if (armemu_diag_on() && cur == 0) {
+    /* r39 限容诊断：注入的中止现场（pc/far/现场寄存器摘要）。按需分页属正常
+     * 路径只留前 16 条；权限等异常留前 64 条。波18 起同时覆盖 EL1（EL1→EL0
+     * 用户 VA 数据中止是本波主路径）。 */
+    if (armemu_diag_on()) {
+        int translation_fsc = (fsc >= 0x04 && fsc <= 0x07);
         static int n_t = 0, n_o = 0;
-        if ((fsc == 0x5 && n_t < 16) || (fsc != 0x5 && n_o < 64)) {
-            if (fsc == 0x5) n_t++; else n_o++;
-            fprintf(stderr, "[el0-abort w=%d fsc=%x] far=%llx pc=%llx x30=%llx "
+        if ((translation_fsc && n_t < 16) || (!translation_fsc && n_o < 64)) {
+            if (translation_fsc) n_t++; else n_o++;
+            fprintf(stderr, "[abort el%d w=%d fsc=%x] far=%llx pc=%llx x30=%llx "
                             "x0=%llx x1=%llx x2=%llx x8=%llx\n",
-                    is_write, fsc, (unsigned long long)va,
+                    cur, is_write, fsc, (unsigned long long)va,
                     (unsigned long long)e->pc, (unsigned long long)e->x[30],
                     (unsigned long long)e->x[0], (unsigned long long)e->x[1],
                     (unsigned long long)e->x[2], (unsigned long long)e->x[8]);
         }
     }
-    (void)cur;
     /* r41 根因修复：数据中止必须编码 WnR（ESR bit6，ISS[6]，ESR_ELx_WnR）。
-     * 此前恒为 0 → 内核把所有 EL0 写中止当成读故障 → do_anonymous_page 走
-     * 零页路径映射只读页（pte_mkspecial(ZERO_PAGE)，AP=11 用户只读，r40 实证
-     * 的"只读 fault 走零页路径+无 rmap"真因）→ 用户写重试 → FSC=0x0F 权限
-     * 中止 → 内核可写 VMA 下无法收敛 → busybox __libc_start_main 序言无限
-     * 重试（far 恒定 0xffffc172eff0，实为 48 位用户栈 VA，非内核线性指针）。
-     * L4A-02：IL 改用架构位 bit25（原误用 bit31，被 EC bit5 掩盖而未显错）；
-     * ISS = DFSC(6b) | WnR(bit6)。 */
+     * 此前恒为 0 → 内核把所有写中止当读故障 → do_anonymous_page 走零页路径
+     * 映射只读页 → 用户写重试权限中止无法收敛（busybox __libc_start_main）。
+     * L4A-02：IL 用架构位 bit25；ISS = DFSC(6b) | WnR(bit6)。
+     * 波18：向量按来源 EL 选择——来自 EL0 用 +0x400（el0_sync_64），同 EL
+     * （EL1→EL1）用 +0x200（el1_sync）。上次 EC=0x25 失败正是因为恒用
+     * +0x400：EC=0x25 在 el0_sync 无分支 → arm64_notify_die/Oops。 */
     uint32_t iss = (uint32_t)(fsc & 0x3Fu) | (is_write ? (1u << 6) : 0);
     e->far_el1 = va;
-    take_sync_exception(e, ec, iss, e->pc, 1);
+    take_sync_exception_vec(e, ec, iss, e->pc, 1, cur == 0 ? 0x400 : 0x200);
     e->exc_injected = 1;           /* emu64_run 据此从异常向量续跑 */
 }
 
@@ -2457,7 +2554,7 @@ static int fp_scalar_exec(emu64 *e, uint32_t w, uint64_t next) {
 
 /* ---- 波7a NEON / CSEL：与既有解释器同语义，JIT 亦复用 ---- */
 typedef enum {
-    NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_IVEC, NF_FVEC, NF_CSEL
+    NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL
 } nf_t;
 
 typedef struct {
@@ -2493,6 +2590,13 @@ static int neon_decode(uint32_t w, ndec *d) {
     if ((w & 0xBFBF0C00u) == 0x0C000000u ||
         (w & 0xBF800000u) == 0x0C800000u) {
         d->f = NF_LD1_ST1;
+        return 0;
+    }
+    /* LD1/ST1 单结构 lane 形式：0 Q 0 0 1 1 0 1 ...；Q/bit21/bit13/size/
+     * index/Rm/Rt 均为变量位。波18：init 实测 `ld1 {v0.s}[0],[x9]`
+     * =0x0D408120 曾落 EL0 undef → SIGILL kill-init。 */
+    if ((w & 0xBF9F0000u) == 0x0D000000u) {
+        d->f = NF_LD1S;
         return 0;
     }
     /* 整数向量 ADD/SUB/MUL */
@@ -2653,6 +2757,50 @@ static int neon_ldst1_one(emu64 *e, uint32_t insn) {
     return L ? 0 : 2;
 }
 
+/* LD1/ST1 单结构 lane（一个寄存器的一个元素与内存互换）。
+ * 字段（clang 编码基准逐索引实测）：L=bit22，nstruct=1+bit21+2*bit13，
+ *   Rn=bits[9:5]，Rt=bits[4:0]。tag=bits[15:10] 组合编码 (类型,index低位)：
+ *     tag<=7                 -> B，idx_low=tag（bits12:10）
+ *     tag∈{0x10,12,14,16}   -> H，idx_low=tag>>1（bits12:11）
+ *     tag∈{0x20,0x24}        -> S，idx_low=tag>>2（bit12）
+ *     tag==0x21              -> D，无低位
+ *   index 最高位固定 bit30。n>1 时 .d 非法。加载只改目标 lane。 */
+static int neon_ldst_single_one(emu64 *e, uint32_t insn) {
+    int L = (insn >> 22) & 1;
+    uint32_t tag = (insn >> 10) & 0x37;   /* 排除 bit13（nstruct 低位） */
+    int size, ilo;
+    if (tag <= 7)                   { size = 0; ilo = tag & 7; }
+    else if ((tag & 0x19) == 0x10)  { size = 1; ilo = (tag >> 1) & 3; }
+    else if (tag == 0x20 || tag == 0x24) { size = 2; ilo = (tag >> 2) & 1; }
+    else if (tag == 0x21)           { size = 3; ilo = 0; }
+    else { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    int esz = 1 << size;
+    int idx = ilo | (((insn >> 30) & 1) << (3 - size));
+    int n = 1 + ((insn >> 21) & 1) + 2 * ((insn >> 13) & 1);
+    if (n > 1 && size == 3) {
+        e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
+        return -1;
+    }
+    uint32_t rt = insn & 31, rn = (insn >> 5) & 31;
+    uint64_t base = base_r(e, rn);
+    /* 结构数组：第 idx 个结构含 n 个连续元素，第 s 个进 Vt+s 的 index lane */
+    for (int s = 0; s < n; s++) {
+        uint32_t reg = (rt + s) & 31;
+        uint64_t addr = base + ((uint64_t)idx * n + s) * esz;
+        uint64_t v = 0;
+        if (L) {
+            if (mem_read(e, addr, esz, &v) != 0) return -1;
+            memcpy(e->fregs[reg] + idx * esz, &v, esz);
+        } else {
+            uint32_t seq = e->jit_seq;
+            memcpy(&v, e->fregs[reg] + idx * esz, esz);
+            if (mem_write(e, addr, esz, v) != 0) { e->jit_fault = 1; return -1; }
+            if (e->jit_seq != seq) e->jit_smc = 1;
+        }
+    }
+    return L ? 0 : 2;
+}
+
 static int neon_ivec_one(emu64 *e, uint32_t insn, int kind) {
     int q = (insn >> 30) & 1;
     uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
@@ -2791,6 +2939,10 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_movi_one(e, w);
     } else if (d.f == NF_LD1_ST1) {
         rc = neon_ldst1_one(e, w);
+        stored = (rc == 2);
+        if (rc == 2) rc = 0;
+    } else if (d.f == NF_LD1S) {
+        rc = neon_ldst_single_one(e, w);
         stored = (rc == 2);
         if (rc == 2) rc = 0;
     } else if (d.f == NF_IVEC) {
@@ -4654,23 +4806,30 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- AdvSIMD 逻辑 3-same（AND/BIC/ORR/ORN/EOR；字节 lane .8b/.16b）---
+    /* --- AdvSIMD 逻辑 3-same（AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF；.8b/.16b）---
      * r49/r50 已有 AND/BIC（busybox）；波16 补 ORR/EOR/ORN：init!__murmur2_or_cityhash
      * 的 `orr v2.16b,v2.16b,v16.16b`(0x4EB01C42) 未实现 → EL0 SIGILL →
      * InitFatalReboot → reboot("bootloader")（build/w16-undef.err）。
+     * 波18 推进 init 再遇 `bif v3.16b,v5.16b,v7.16b`(0x6EE71CA3) → SIGILL
+     * kill-init；同族 BSL/BIT 一并补齐（编码 clang 基准 + Unicorn 逐位真值表）。
      * 编码 0 Q U 01110 0 opc(2) 1 Rm 000111 10 Rn Rd：
-     *   U=0：opc 00=AND 01=BIC 10=ORR 11=ORN；U=1：EOR(opc=00)。
-     * 关键：掩码必须包含 bit29(U) 与 bits23:22(opc)——旧 AND/BIC 掩码
-     * 0x9FE0FC00 忽略 U，会把 EOR 误判为 AND（潜在缺陷一并修正）。
-     * clang 编码基准（tests/simd_logical_w16.S）：
-     *   and=0x4E201C00 orr=0x4EA01C00 eor=0x6E201C00 bic=0x4E601C00 orn=0x4EE01C00。
+     *   U=0：opc 00=AND 01=BIC 10=ORR 11=ORN；U=1：00=EOR 01=BSL 10=BIT 11=BIF。
+     * 掩码必须包含 bit29(U) 与 bits23:22(opc)——旧 AND/BIC 掩码忽略 U 会把
+     * EOR 误判为 AND。clang 编码基准（tests/simd_logical_w16.S）：
+     *   and=0x4E201C00 orr=0x4EA01C00 eor=0x6E201C00 bic=0x4E601C00
+     *   orn=0x4EE01C00 bsl=0x6E601C00 bit=0x6EA01C00 bif=0x6EE01C00。
+     * 语义（Unicorn oracle 逐位真值表实测，n=Vn、m=Vm、d=Vd）：
+     *   BSL=(d&n)|(~d&m)  BIT=(m&n)|(~m&d)  BIF=(m&d)|(~m&n)。
      * Q=0 时高 64 位清零。 */
     DISP_44: dc_put(insn, 44);
     if ((insn & 0xBFE0FC00u) == 0x0E601C00u ||  /* BIC */
         (insn & 0xBFE0FC00u) == 0x0E201C00u ||  /* AND */
         (insn & 0xBFE0FC00u) == 0x0EA01C00u ||  /* ORR */
         (insn & 0xBFE0FC00u) == 0x0EE01C00u ||  /* ORN */
-        (insn & 0xBFE0FC00u) == 0x2E201C00u) {  /* EOR */
+        (insn & 0xBFE0FC00u) == 0x2E201C00u ||  /* EOR */
+        (insn & 0xBFE0FC00u) == 0x2E601C00u ||  /* BSL */
+        (insn & 0xBFE0FC00u) == 0x2EA01C00u ||  /* BIT */
+        (insn & 0xBFE0FC00u) == 0x2EE01C00u) {  /* BIF */
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
         uint32_t masked = insn & 0xBFE0FC00u;
@@ -4678,16 +4837,24 @@ static int step(emu64 *e) {
         int op_bic = masked == 0x0E601C00u;
         int op_orr = masked == 0x0EA01C00u;
         int op_orn = masked == 0x0EE01C00u;
+        int op_eor = masked == 0x2E201C00u;
+        int op_bsl = masked == 0x2E601C00u;
+        int op_bit = masked == 0x2EA01C00u;
+        int op_bif = masked == 0x2EE01C00u;
         int n = q ? 16 : 8;
         uint8_t tmp[16];
         memset(tmp, 0, 16);
         for (int i = 0; i < n; i++) {
-            uint8_t a = e->fregs[rn][i], b = e->fregs[rm][i], v;
+            uint8_t a = e->fregs[rn][i], b = e->fregs[rm][i], d = e->fregs[rd][i], v;
             if (op_and)      v = a & b;
             else if (op_bic) v = a & ~b;
             else if (op_orr) v = a | b;
             else if (op_orn) v = a | ~b;
-            else             v = a ^ b;          /* EOR */
+            else if (op_eor) v = a ^ b;
+            else if (op_bsl) v = (d & a) | (~d & b);
+            else if (op_bit) v = (b & a) | (~b & d);
+            else if (op_bif) v = (b & d) | (~b & a);
+            else             v = 0;
             tmp[i] = v;
         }
         memcpy(e->fregs[rd], tmp, 16);
@@ -5485,23 +5652,22 @@ void emu64_set_mem_hook(emu64 *e, armemu_mem_hook_fn fn, void *user) {
 
 int armemu_dbg_walk_dump(emu64 *e, uint64_t va, uint64_t desc[4]) {
     for (int i = 0; i < 4; i++) desc[i] = 0;
+    struct mmu_walk_info wi;
+    uint64_t tbl[4];
+    int ntbl = 0;
+    if (mmu_walk_full(e, va, &wi, tbl, &ntbl, 4) != 0) return -1;
+    /* 重新逐级读取原始描述符供诊断打印（leaf/块描述符一并在末级）。 */
+    uint64_t table = (wi.use_hi ? e->ttbr1_el1 : e->ttbr0_el1) & 0xFFFFFFFFF000ull;
     uint64_t t0sz = e->tcr_el1 & 0x3f;
     uint64_t t1sz = (e->tcr_el1 >> 16) & 0x3f;
-    int use_hi;
-    if (e->unpriv_access) {
-        use_hi = 0;
-    } else if (t0sz && t1sz) {
-        use_hi = (va >> (64 - t1sz)) == ((1ull << t1sz) - 1);
-    } else {
-        use_hi = (va >> 48) != 0;
-    }
-    uint64_t table = use_hi ? e->ttbr1_el1 : e->ttbr0_el1;
+    int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, wi.use_hi) : 0;
+    uint64_t v = va;
+    if (mmu_regime_tbi(e, va))
+        v = ((va >> 55) & 1) ? (va | 0xFF80000000000000ull)
+                             : (va & 0x00FFFFFFFFFFFFFFull);
     static const int shifts[4] = {39, 30, 21, 12};
-    table &= 0xFFFFFFFFF000ull;
-    if (!table) return -1;
-    int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, use_hi) : 0;
     for (int lvl = top; lvl < 4; lvl++) {
-        if (pa_read64(e, table + ((va >> shifts[lvl]) & 0x1FF) * 8, &desc[lvl]))
+        if (pa_read64(e, table + ((v >> shifts[lvl]) & 0x1FF) * 8, &desc[lvl]))
             return -1;
         if (!(desc[lvl] & 1)) return -1;
         if (lvl == 3 || !(desc[lvl] & 2)) return 0;

@@ -1494,8 +1494,8 @@ static void test_dc_zva_memwrite(void) {
     CHECK(e->pc == 0x9400, "dc zva 注入中止后 pc=VBAR+0x400（不得吞异常顺序执行）");
     CHECK(e->el == 1, "dc zva EL0 翻译失败 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x8000, "FAR_EL1 = dc zva 目标块 VA 0x8000");
-    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x5),
-          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x7),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x07(L3 翻译错误)");
     int nz2 = 1;
     for (int i = 0; i < 0x40; i++) if (mem[0x8000 + i] != 0xA5) nz2 = 0;
     CHECK(nz2, "中止注入后目标块内存不被静默清零");
@@ -3075,8 +3075,8 @@ static void test_el0_fault(void) {
     run_prog(e, &p, 1);
     CHECK(e->el == 1, "EL0 缺页 → 异常落到 EL1");
     CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 缺页 VA");
-    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x5),
-          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x05");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x24ull << 26) | (1ull << 6) | 0x7),
+          "ESR_EL1：IL + EC=0x24(数据中止) + WnR=1(写) + FSC=0x07(L3 翻译错误)");
     CHECK(emu64_pc(e) == 0, "SYS_EXIT 停机（pc=0 约定）");
     emu64_free(e);
 }
@@ -3242,16 +3242,21 @@ static void test_el0_perm(void) {
           "ESR_EL1：FSC=0x0F(权限错误,r42 纠偏)");
     emu64_free(e);
 
-    /* EL1 不受限（内核经自身映射访问 RO 用户页属合法路径，不注入） */
+    /* EL1 访问用户 VA 的 AP 语义（波18）：AP[1]=1 用户可访问、AP[2]=1
+     * 只读。读放行；写必须按架构拒绝（同 EL 数据中止 EC=0x25）。旧实现
+     * 放行 EL1 写 RO 页，使 clear_user/copy_to_user 对 COW 页静默写穿。 */
     e = mk();
     p = (prog){0};
     emit(&p, movz(1, 4, 0xCD, 0));
     emit(&p, movz(1, 5, 0x5000, 0));        /* RO user 页 VA */
-    emit(&p, 0xF90000A4u);                  /* str x4,[x5]（EL1 下不拦） */
+    emit(&p, 0xF94000A6u);                  /* ldr x6,[x5]（读应放行） */
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5]（写应中止） */
     emit_exit(&p);
     e->sctlr_el1 |= 1;
     e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
     e->el = 1;
+    e->mem[0x5000] = 0x55;
     l0 = (uint64_t *)(e->mem + 0x20000);
     l1 = (uint64_t *)(e->mem + 0x21000);
     l2 = (uint64_t *)(e->mem + 0x22000);
@@ -3260,9 +3265,232 @@ static void test_el0_perm(void) {
     memset(l2, 0, 4096); memset(l3, 0, 4096);
     l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
     l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;
-    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0xC0 | 0x1;
+    l3[(0x5000 >> 12) & 0x1FF] = 0x5000 | 0xC0 | 0x1;   /* AP[1]=1,AP[2]=1 RO */
+    v = (prog){0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9200);      /* VBAR+0x200：同 EL 同步入口 */
     run_prog(e, &p, 1);
-    CHECK(e->mem[0x5000] == 0xCD, "EL1 写 RO 用户页放行（仅 EL0 强制 AP）");
+    CHECK(emu64_reg(e, 6) == 0x55, "EL1 读 RO 用户页放行（AP[2] 只限写）");
+    CHECK(e->mem[0x5000] == 0x55, "EL1 写 RO 用户页被拦，内存未变");
+    CHECK(e->far_el1 == 0x5000, "FAR_EL1 = RO 用户页 VA");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | (1ull << 6) | 0x0F),
+          "ESR_EL1：EC=0x25(同 EL 数据中止) + WnR=1 + FSC=0x0F(L3 权限错误)");
+    CHECK(e->el == 1, "异常落在 EL1（不得降级 EL0）");
+    emu64_free(e);
+}
+
+/* ---------- 波18：EL1 访问用户 VA 的翻译与中止注入 ---------- */
+#define TCR_48BIT   (16u | (16u << 16))
+#define TCR_TBI0    (1ull << 37)
+#define TCR_TBI1    (1ull << 38)
+#define TCR_EPD0    (1ull << 7)
+#define TCR_EPD1    (1ull << 23)
+
+/* 48-bit VA（4 级）：ttbr0 根在 0x20000，代码页 VA 0x1000 恒映射。 */
+static void pt_setup4(emu64 *e) {
+    e->ttbr0_el1 = 0x20000;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1000 | 0x40 | 0x1;   /* 代码页 RW user */
+}
+
+static void test_el1_user_va(void) {
+    printf("== test_el1_user_va\n");
+    /* EL1 经 TTBR0 访问合法用户页：必须真实翻译，禁止 PA=VA 恒等回落。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 0xAB, 0));
+    emit(&p, movz(1, 5, 0x5000, 0));
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5] */
+    emit(&p, 0xF94000A6u);                  /* ldr x6,[x5] */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT;
+    pt_setup4(e);
+    ((uint64_t *)(e->mem + 0x23000))[(0x5000 >> 12) & 0x1FF] =
+            0x9000 | 0x40 | 0x1;            /* VA 0x5000 -> PA 0x9000（非恒等） */
+    e->el = 1;
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0x9000] == 0xAB, "EL1 写用户 VA 经 TTBR0 落映射 PA（非恒等）");
+    CHECK(e->mem[0x5000] == 0, "未发生 VA→PA 恒等回落");
+    CHECK(emu64_reg(e, 6) == 0xAB, "EL1 读用户 VA 同址读回");
+    CHECK(e->el == 1 && e->pc == 0, "合法翻译无异常、正常停机");
+    emu64_free(e);
+}
+
+static void test_el1_user_va_abort(void) {
+    printf("== test_el1_user_va_abort\n");
+    /* EL1 访问未映射用户 VA → 同 EL 数据中止（EC=0x25），向量 VBAR+0x200；
+     * FAR=faulting VA；ELR=str 指令地址；FSC=0x07（L3 翻译错误）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 7, 0));
+    emit(&p, movz(1, 5, 0x6000, 0));        /* 未映射 */
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5] */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT;
+    pt_setup4(e);
+    e->el = 1;
+    e->vbar_el1 = 0x9000;
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9200);      /* el1_sync（同 EL、SPSel=1） */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 3);        /* movz+movz+str，str 注入中止 */
+    CHECK(rc == 1, "中止注入消耗预算后返回时间片耗尽(rc=1)");
+    CHECK(e->pc == 0x9200, "同 EL 数据中止进入 VBAR+0x200（el1_sync，非 +0x400）");
+    CHECK(e->el == 1, "异常仍处 EL1");
+    CHECK(e->far_el1 == 0x6000, "FAR_EL1 = 未映射用户 VA");
+    CHECK(emu64_elr_el1(e) == ENTRY + 8, "ELR_EL1 = faulting str 的 PC");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | (1ull << 6) | 0x07),
+          "ESR_EL1：IL + EC=0x25(同 EL 数据中止) + WnR=1(写) + FSC=0x07(L3)");
+    int rc2 = emu64_run(e, e->pc, 16);
+    CHECK(rc2 == 0, "从 el1_sync 向量续跑可达 exit");
+    emu64_free(e);
+}
+
+static void test_tbi_address(void) {
+    printf("== test_tbi_address\n");
+    const uint64_t tagged = 0x0200000000005000ull; /* tag=0x02（顶字节），低区 */
+    /* 正向：TBI0=1（低区忽略顶字节 VA[63:56]）→ 规范化后 bit55=0，经 TTBR0
+     * 翻译成功；否则 tag 位会使地址非规范。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 0x77, 0));
+    emit(&p, movz(1, 5, 0x5000, 0));
+    emit(&p, movk(1, 5, 0x0200, 3));        /* x5 = 0x0200_0000_0000_5000 */
+    emit(&p, 0xF90000A4u);                  /* str x4,[x5] */
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT | TCR_TBI0;
+    pt_setup4(e);
+    ((uint64_t *)(e->mem + 0x23000))[(0x5000 >> 12) & 0x1FF] =
+            0x9000 | 0x40 | 0x1;
+    e->el = 1;
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0x9000] == 0x77, "TBI0=1：忽略 tag 顶字节，翻译到映射 PA");
+    CHECK(e->el == 1 && e->pc == 0, "TBI 打开时 tag 地址不触发中止");
+    emu64_free(e);
+
+    /* 反向：TBI0=0 → tag 位计入规范判定，非规范翻译错误 L0。 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 7, 0));
+    emit(&p, movz(1, 5, 0x5000, 0));
+    emit(&p, movk(1, 5, 0x0200, 3));
+    emit(&p, 0xF90000A4u);
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT;
+    pt_setup4(e);
+    e->el = 1;
+    e->vbar_el1 = 0x9000;
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9200);
+    emu64_load(e, p.buf, p.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 4);        /* movz×2+movk+str，str 注入 */
+    CHECK(rc == 1 && e->pc == 0x9200, "TBI0=0：非规范 tag 地址进入 el1_sync");
+    CHECK(e->far_el1 == tagged, "FAR_EL1 保留原始 tag VA");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | (1ull << 6) | 0x04),
+          "ESR_EL1：EC=0x25 + WnR=1 + FSC=0x04(非规范地址翻译错误 L0)");
+    emu64_free(e);
+}
+
+static void test_epd_halves(void) {
+    printf("== test_epd_halves\n");
+    /* EPD0：低半翻译禁用 → 即使页表有效也必须中止（FSC=0x04 L0）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 4, 0x99, 0));
+    emit(&p, movz(1, 5, 0x5000, 0));
+    emit(&p, 0xF90000A4u);
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT | TCR_EPD0;
+    pt_setup4(e);
+    ((uint64_t *)(e->mem + 0x23000))[(0x5000 >> 12) & 0x1FF] =
+            0x9000 | 0x40 | 0x1;
+    e->el = 1;
+    e->vbar_el1 = 0x9000;
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9200);
+    emu64_load(e, p.buf, p.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 3);
+    CHECK(rc == 1 && e->pc == 0x9200, "EPD0=1：EL1 访问低半进入 el1_sync");
+    CHECK(e->far_el1 == 0x5000, "FAR_EL1 = 低半 VA");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | (1ull << 6) | 0x04),
+          "ESR_EL1：EC=0x25 + WnR=1 + FSC=0x04(EPD 翻译错误 L0)");
+    CHECK(e->mem[0x9000] == 0, "EPD 命中不写内存");
+    emu64_free(e);
+
+    /* EPD1=0（正向）：高半 VA 0xfffffffffff000 经 TTBR1 真实翻译。 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x88, 0));
+    emit(&p, movz(1, 5, 0xF000, 0));
+    emit(&p, movk(1, 5, 0xFFFF, 1));
+    emit(&p, movk(1, 5, 0xFFFF, 2));
+    emit(&p, movk(1, 5, 0xFFFF, 3));        /* x5 = 0xfffffffffff000 */
+    emit(&p, 0xF90000A4u);
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT;                 /* EPD1=0 */
+    pt_setup4(e);                           /* 代码页走 TTBR0 */
+    e->ttbr1_el1 = 0x20000;
+    {
+        uint64_t *h0 = (uint64_t *)(e->mem + 0x20000);
+        uint64_t *h1 = (uint64_t *)(e->mem + 0x21000);
+        uint64_t *h2 = (uint64_t *)(e->mem + 0x22000);
+        uint64_t *h3 = (uint64_t *)(e->mem + 0x23000);
+        h0[0x1FF] = 0x21003; h1[0x1FF] = 0x22003; h2[0x1FF] = 0x23003;
+        h3[0x1FF] = 0xB000 | 0x1;           /* AP=00（EL1 RW） */
+    }
+    e->el = 1;
+    run_prog(e, &p, 1);
+    CHECK(e->mem[0xB000] == 0x88, "EPD1=0：高半 VA 经 TTBR1 翻译落 PA 0xB000");
+    emu64_free(e);
+
+    /* EPD1=1（反向）：同一高半 VA 必须中止而非回落恒等。 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 4, 0x88, 0));
+    emit(&p, movz(1, 5, 0xF000, 0));
+    emit(&p, movk(1, 5, 0xFFFF, 1));
+    emit(&p, movk(1, 5, 0xFFFF, 2));
+    emit(&p, movk(1, 5, 0xFFFF, 3));
+    emit(&p, 0xF90000A4u);
+    emit_exit(&p);
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = TCR_48BIT | TCR_EPD1;
+    pt_setup4(e);
+    e->ttbr1_el1 = 0x20000;
+    {
+        uint64_t *h0 = (uint64_t *)(e->mem + 0x20000);
+        uint64_t *h1 = (uint64_t *)(e->mem + 0x21000);
+        uint64_t *h2 = (uint64_t *)(e->mem + 0x22000);
+        uint64_t *h3 = (uint64_t *)(e->mem + 0x23000);
+        h0[0x1FF] = 0x21003; h1[0x1FF] = 0x22003; h2[0x1FF] = 0x23003;
+        h3[0x1FF] = 0xB000 | 0x1;
+    }
+    e->el = 1;
+    e->vbar_el1 = 0x9000;
+    v = (prog){0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9200);
+    emu64_load(e, p.buf, p.n, ENTRY);
+    rc = emu64_run(e, ENTRY, 6);            /* movz×2+movk×3+str，str 注入 */
+    CHECK(rc == 1 && e->pc == 0x9200, "EPD1=1：高半访问进入 el1_sync");
+    CHECK(e->far_el1 == 0xFFFFFFFFFFFFF000ull, "FAR_EL1 = 高半 VA");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | (1ull << 6) | 0x04),
+          "ESR_EL1：EC=0x25 + WnR=1 + FSC=0x04(EPD 翻译错误 L0)");
     emu64_free(e);
 }
 
@@ -4711,6 +4939,41 @@ static void test_simd_logical_w16(void) {
         emu64_free(e);
     }
     {
+        /* 波18：BSL/BIT/BIF 补齐（init!__murmur2 路径 bif 曾 SIGILL）。
+         * n=V5=0xF0、m=V7=0xCC、d=V3=0xAA；语义经 Unicorn 逐位真值表对拍：
+         * BSL=(d&n)|(~d&m)=E4；BIT=(m&n)|(~m&d)=E2；BIF=(m&d)|(~m&n)=B8。 */
+        emu64 *e;
+        /* 三条分别验证：注意目的寄存器同时是输入，逐条独立执行 */
+        const struct { uint32_t insn; const char *name; uint8_t exp; } tab[3] = {
+            { 0x6E671CA3u, "BSL", 0xE4 },
+            { 0x6EA71CA3u, "BIT", 0xE2 },
+            { 0x6EE71CA3u, "BIF", 0xB8 },
+        };
+        for (int k = 0; k < 3; k++) {
+            e = mk();
+            memset(e->fregs[5], 0xF0, 16); memset(e->fregs[7], 0xCC, 16);
+            memset(e->fregs[3], 0xAA, 16);
+            prog q = {0}; emit(&q, tab[k].insn); emit_exit(&q);
+            run_prog(e, &q, 1);
+            char msg[64]; snprintf(msg, sizeof msg, "%s v3.16b,v5.16b,v7.16b",
+                                  tab[k].name);
+            CHECK(e->fregs[3][0] == tab[k].exp && e->fregs[3][15] == tab[k].exp,
+                  msg);
+            emu64_free(e);
+        }
+
+        /* Q=0（.8b）：只写低 8 字节，高 64 位清零 */
+        e = mk();
+        memset(e->fregs[5], 0xF0, 16); memset(e->fregs[7], 0xCC, 16);
+        memset(e->fregs[3], 0xAA, 16);
+        prog r = {0}; emit(&r, 0x2E671CA3u); emit_exit(&r);
+        run_prog(e, &r, 1);
+        CHECK(e->fregs[3][0] == 0xE4 && e->fregs[3][7] == 0xE4 &&
+              e->fregs[3][8] == 0 && e->fregs[3][15] == 0,
+              "BSL v3.8b,v5.8b,v7.8b 高 64 位清零");
+        emu64_free(e);
+    }
+    {
         /* ADDP 标量：addp d0,v3.2d = lane0+lane1（波16 init 实测编码） */
         emu64 *e = mk();
         uint64_t a = 0x0123456789ABCDEFull, b = 0x1111111111111111ull;
@@ -4758,6 +5021,58 @@ static void test_simd_logical_w16(void) {
     }
 }
 
+static void test_simd_ldst_single_w18(void) {
+    printf("== test_simd_ldst_single_w18\n");
+    /* 波18：LD1/ST1 单结构 lane（init 实测 ld1 {v0.s}[0],[x9]=0x0D408120
+     * 曾落 EL0 undef → SIGILL kill-init）。编码基准由 clang 生成、逐索引
+     * 对拍；结构数组地址 = base + (index*nstruct + s) * esz。 */
+    emu64 *e = mk();
+    for (int i = 0; i < 64; i++) e->mem[0x8000 + i] = (uint8_t)(0xA0 + i);
+    for (int r = 0; r < 15; r++) memset(e->fregs[r], 0xEE, 16);
+    /* 存储源 lane 预置 */
+    e->fregs[10][8] = 0x11; e->fregs[10][9] = 0x22;
+    e->fregs[10][10] = 0x33; e->fregs[10][11] = 0x44;
+    for (int i = 0; i < 8; i++) e->fregs[11][8 + i] = 0x88 + i;
+    e->fregs[12][10] = 0x11; e->fregs[12][11] = 0x22;
+    e->fregs[13][10] = 0x33; e->fregs[13][11] = 0x44;
+    e->fregs[14][10] = 0x55; e->fregs[14][11] = 0x66;
+    prog p = {0};
+    emit(&p, movz(1, 9, 0x8000, 0));         /* x9 = 0x8000 */
+    emit(&p, 0x0D408120u);                   /* ld1 {v0.s}[0],[x9] */
+    emit(&p, 0x4D405921u);                   /* ld1 {v1.h}[7],[x9] */
+    emit(&p, 0x0D401522u);                   /* ld1 {v2.b}[5],[x9] */
+    emit(&p, 0x4D408523u);                   /* ld1 {v3.d}[1],[x9] */
+    emit(&p, 0x4D608124u);                   /* ld2 {v4.s,v5.s}[2],[x9] */
+    emit(&p, 0x4D00812Au);                   /* st1 {v10.s}[2],[x9] */
+    emit(&p, 0x4D00852Bu);                   /* st1 {v11.d}[1],[x9] */
+    emit(&p, 0x4D00692Cu);                   /* st3 {v12.h,v13.h,v14.h}[5],[x9] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+
+    uint32_t u32;
+    memcpy(&u32, e->fregs[0], 4);
+    CHECK(u32 == 0xA3A2A1A0u && e->fregs[0][4] == 0xEE,
+          "ld1 {v0.s}[0]：仅目标 lane 加载，其余字节保持");
+    CHECK(e->fregs[1][14] == 0xAE && e->fregs[1][15] == 0xAF &&
+          e->fregs[1][13] == 0xEE, "ld1 {v1.h}[7]：index=7");
+    CHECK(e->fregs[2][5] == 0xA5 && e->fregs[2][4] == 0xEE,
+          "ld1 {v2.b}[5]");
+    uint64_t u64 = 0;
+    memcpy(&u64, e->fregs[3] + 8, 8);
+    CHECK(u64 == 0xAFAEADACABAAA9A8ull, "ld1 {v3.d}[1]");
+    memcpy(&u32, e->fregs[4] + 8, 4);
+    uint32_t u32b = 0; memcpy(&u32b, e->fregs[5] + 8, 4);
+    CHECK(u32 == 0xB3B2B1B0u && u32b == 0xB7B6B5B4u,
+          "ld2 {v4.s,v5.s}[2]：结构数组 (idx*n+s)*esz 地址");
+    CHECK(e->mem[0x8008] == 0x88 && e->mem[0x8009] == 0x89 &&
+          e->mem[0x800F] == 0x8F, "st1 {v11.d}[1]：覆盖写回低 8B");
+    CHECK(e->mem[0x801E] == 0x11 && e->mem[0x801F] == 0x22 &&
+          e->mem[0x8020] == 0x33 && e->mem[0x8021] == 0x44 &&
+          e->mem[0x8022] == 0x55 && e->mem[0x8023] == 0x66,
+          "st3 {v12.h,v13.h,v14.h}[5]：三个结构顺序写");
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -4792,6 +5107,7 @@ int main(void) {
     test_irq_vector_lower_el_w14();
     test_irq_eret_bank_w16();
     test_simd_logical_w16();
+    test_simd_ldst_single_w18();
     test_ro_sysregs();
     test_l32b_boot_insns();
     test_illegal();
@@ -4816,6 +5132,10 @@ int main(void) {
     test_wnr();
     test_stnp_ldnp();
     test_el0_perm();
+    test_el1_user_va();
+    test_el1_user_va_abort();
+    test_tbi_address();
+    test_epd_halves();
     test_esr_far_encoding();
     test_undef_el0_vector();
     test_serror_injection();

@@ -58,6 +58,21 @@ int main(int argc, char **argv) {
             "[w17-fault] rc=%d err=%d pc=%llx fault_addr=%llx cycles=%llu\n",
             rc, emu64_last_error(e), (unsigned long long)emu64_pc(e),
             (unsigned long long)e->fault_addr, (unsigned long long)e->cycles);
+    /* 波18：故障时翻译现场（EL/TCR/TTBR/EPD/TBI），用于区分根因是 PTE 无效、
+     * TTBR 未装、EPD 还是非规范地址。 */
+    fprintf(stderr,
+            "[mmu-state] el=%u sctlr=%llx tcr=%llx t0sz=%llu t1sz=%llu "
+            "epd0=%u epd1=%u tbi0=%u tbi1=%u ttbr0=%llx ttbr1=%llx "
+            "esr=%llx far=%llx elr=%llx unpriv=%d\n",
+            (unsigned)(e->el & 3), (unsigned long long)e->sctlr_el1,
+            (unsigned long long)e->tcr_el1,
+            (unsigned long long)(e->tcr_el1 & 0x3f),
+            (unsigned long long)((e->tcr_el1 >> 16) & 0x3f),
+            (unsigned)((e->tcr_el1 >> 7) & 1), (unsigned)((e->tcr_el1 >> 23) & 1),
+            (unsigned)((e->tcr_el1 >> 37) & 1), (unsigned)((e->tcr_el1 >> 38) & 1),
+            (unsigned long long)e->ttbr0_el1, (unsigned long long)e->ttbr1_el1,
+            (unsigned long long)e->esr_el1, (unsigned long long)e->far_el1,
+            (unsigned long long)e->elr_el[1], e->unpriv_access);
     unsigned n = g_n < 64 ? g_n : 64;
     unsigned st = (g_n - n) % 64;
     fprintf(stderr, "[w17-pc] last %u:\n", n);

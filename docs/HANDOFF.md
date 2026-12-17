@@ -498,3 +498,33 @@
   （`build/w16-debian-regress.log`）。
 - **工具**：`tools/diag_w16_init.c`（每步快照 + 寄存器变化链 + memset 实参环 +
   异常边界窗口）；`tools/diag_w16_reboot.c`（SVC/UART 周期 + 重启信号溯源）。
+
+## 11. 波18 L4b 状态（2026-12-18）
+
+- **根因闭环**：EL1 访问低半用户 VA 时 `mmu_walk_core()` 遍历失败即走
+  `mmu_boot_translate()` 恒等回落（VA 当 PA），低半地址超出 memsz → fatal
+  `err=3`（`__arch_clear_user+0x10`，fault=`0x5555_7f60d8`，cyc=469,526,259；
+  `build/w18-diag.err`）。模拟器此前仅支持 EL0 数据中止注入。
+- **修复**（core/arm64.c）：新增 `mmu_walk_full()`——按 TxSZ 规范判定 TTBR0/TTBR1、
+  TBI0/TBI1 忽略顶字节 VA[63:56] 并以 bit55 符号化、EPD0/EPD1→翻译错误 L0、逐故障级号；
+  mem_read/write 低半/非规范/EPD/EL0 一律注入（EC 随来源 EL：0x24/0x25），
+  仅 EL1+ 高半保留线性映射回落；AP[1]/AP[2] 权限检查；同步异常向量按来源 EL 选
+  +0x400/+0x200（上次 EC=0x25 失败正是恒用 +0x400 落入 el0_sync 无分支）。
+- **TBI 二次修正**：首轮只忽略 bit55，带 MTE tag（顶字节 0x02）的 init 指针
+  `0x0200_07de_6ff62800` 被判非规范 → `str x8,[x28,#0x1F00]` 无限同一中止
+  （esr=0x92000044、elr=0x4af41c，`build/w18-time.err`）；改为忽略整个顶字节后推进。
+- **推进**：init 越过 clear_user → first stage started → virtio 模块加载 → `/system`
+  ext4 挂载成功（`build/w18-android-full2.log`）；运行 `rc=1 err=0 cycles≈9e8`。
+- **新阻塞**：真实 SIMD 缺口链——`bif`(0x6EE71CA3) 与单结构 `ld1 {v0.s}[0]`
+  (0x0D408120) 本波已补齐（Unicorn/编码基准对拍语义，新增两个单测），当前停在
+  `ushll v1.8h,v1.8b,#0`(0x2F08A421) @0x7ff7ef720c → SIGILL kill-init
+  （`build/w18-diag-sigill4.err`、`build/w18-android-full4.log`）。属性/service/zygote 未达。
+- **回归**：`make check`/`make diff`/`make boottest`/stress RC=0（test_core failures=0、
+  fpvec 842/842、enc 53/53、memguard=0）；Debian 真核 `--jit 0 --max 2e9`
+  rc=1 err=0、cycles=1,999,999,790，去时间戳后串口与 `build/w17-debian-stock.log`
+  逐行一致（同为 kill-init panic；raw sha 差异仅来自时间戳数值），见
+  `build/w18-debian-regress.log`。
+- **风险/未建模**：PSTATE.PAN、表描述符 APTable/XNTable/PXNTable 继承、AF、
+  取指 XN/PXN；高半 EL1+ 仍保留 legacy 回落；单结构 LD1/ST1 后变址形式未覆盖。
+- **工具**：`tools/diag_w17_fault.c` 增故障 MMU 现场 dump；诊断日志
+  `build/w18-diag*.err`、引导链 `build/w18-android-full{,2,3,4}.log`。

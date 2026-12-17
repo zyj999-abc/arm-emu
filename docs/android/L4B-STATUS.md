@@ -812,3 +812,115 @@ build/w17-android-full.log # Android 挂载/ext4/err=3 全量串口
 build/w17-debian-blk.log  # Debian virtio_blk 识别与自检
 build/w17-final-regress.log   # 回归全套
 ```
+
+---
+
+## 15. 波18：EL1 访问用户 VA 的翻译与数据中止注入（本波）
+
+### 15.1 结论（先定性）
+
+- **根因闭环**：EL1 访问低半用户 VA 时，`mmu_walk_core()` 遍历失败即落入 `mmu_boot_translate()` 的恒等回落（VA 当 PA），低半地址超出 `memsz` → fatal `err=3`（现场 `__arch_clear_user+0x10`、fault=`0x5555_7f60d8`）。模拟器此前只有 EL0 数据中止注入路径。
+- **修复后实测**：init 越过 `__arch_clear_user`，打印 `init first stage started!`、加载 virtio 模块、挂载 `/system`（EXT4），到达用户态 init 启动；运行摘要从 `rc=-1 err=3 cycles=469,526,259` 变为 `rc=1 err=0 cycles≈9.0e8`（预算耗尽、无模拟器 fatal）。见 `build/w18-android-full2.log`。
+- **新阻塞已定性为真实 SIMD 缺口**（非 MMU）：`bif v3.16b,v5.16b,v7.16b`(0x6EE71CA3) → 本波顺带补齐 BSL/BIT/BIF 后推进到 `ld1 {v0.s}[0],[x9]`(0x0D408120) → 补齐单结构 lane LD1/ST1 后推进到 `ushll v1.8h,v1.8b,#0`(0x2F08A421) → SIGILL kill-init。前两处是本波修复，最后一处留待后续。
+- **TBI 二次修正（关键推进证据）**：首轮只忽略 bit55，导致带 MTE tag（顶字节 0x02）的 init 指针 `0x0200_07de_6ff62800` 被判非规范，`str x8,[x28,#0x1F00]` 无限同一中止（esr=`0x92000044`，elr=`0x4af41c`）直至预算耗尽。按 ARM/gem5/pseudocode 语义改为「忽略整个顶字节 VA[63:56]，以 bit55 符号化」后恢复推进。
+
+### 15.2 定位证据（修复前，当次复现）
+
+```
+$ ./build/diag_w17_fault build/android/boot.img build/android/vendor_boot-blk2.img \
+    build/android/init_boot-blk.img tools/assets/gsi-system.img
+[w17-fault] rc=-1 err=3 pc=ffffffc008ffa070 fault_addr=55557f60d8 cycles=469526259
+```
+（`build/w18-diag.err`；pc 符号化为 `__arch_clear_user+0x10`）
+
+修复注入后同一探针（ARMEMU_DIAG=1，`build/w18-diag-el1.err`）首个 EL1 中止即目标点：
+```
+[abort el1 w=1 fsc=5] far=50b780 pc=ffffffc008ffa070 x30=... 
+[mmu-state] el=1 tcr=4500071b5593519 t0sz=25 t1sz=25 epd0=0 epd1=0 tbi0=1 tbi1=1 ...
+```
+即 ACK/GKI 内核 TCR T0SZ=T1SZ=25（VA_BITS=39）、TBI0/TBI1=1、EPD=0；walk 在 TTBR0 首级（level 1）无映射 → FSC=0x05。
+
+### 15.3 修复内容（core/arm64.c）
+
+1. **`mmu_walk_full()`**（替换旧 `mmu_walk_core` 内联逻辑，保留薄封装）：
+   - 规范地址判定按 TxSZ：顶 `TxSZ` 位全 0 → TTBR0，全 1 → TTBR1，混合 → 非规范翻译错误 L0。
+   - **TBI**：TBI0 管低区、TBI1 管高区（按 VA[55] 选择）；启用时忽略顶字节 VA[63:56] 并以 bit55 符号扩展/清零后再判半区与索引。
+   - **EPD0/EPD1** 命中 → 翻译错误 L0（`wi.epd`），不允许任何回落。
+   - 逐级的无效描述符/表 PA 越界记录故障架构级号（root=L0）。
+   - DFSC 编码常量：翻译 `0x04+l`、权限 `0x0C+l`、访问标志 `0x08+l`。
+2. **`mem_read`/`mem_write`**：MMU 开启且遍历成功才使用翻译结果；失败时仅「EL1+ 且高半规范且非 EPD」保留既有线性映射回落，其余（低半/非规范/EPD/EL0）一律注入数据中止，**绝不允许 PA=VA**。
+3. **权限**：AP[1]=bit6、AP[2]=bit7。EL0/unpriv 读需 AP[1]，写另需 !AP[2]；EL1+ 写需 !AP[2]（读不受 AP[1] 限）。违例注入 EC 随来源 EL（EL0=0x24 / 同 EL=0x25）、FSC=权限级。
+4. **`take_sync_exception_vec()`**：向量偏移可选；`take_sync_abort` 按来源 EL 选 +0x400（来自 EL0）或 +0x200（EL1→EL1，SPSel=1）。
+5. **`armemu_dbg_walk_dump()`** 复用新遍历，避免诊断与主路径语义分叉。
+
+### 15.4 上次 EC=0x25 失败原因与规避（对照 §14.5）
+
+- **原因**：`take_sync_exception()` 硬编码 `VBAR_EL1+0x400`（Linux `el0_sync_64`，只处理来自 EL0 的异常）。同 EL（EL1→EL1）数据中止硬件走 `VBAR_EL1+0x200`（`el1_sync`）。EC=0x25 注入 +0x400 后，`el0_sync` 的 EC 分发表无匹配 → `arm64_notify_die`/Oops（先前 EC=0x24 则进入 `el0_da`，把内核态现场当用户缺页处理，同样 Oops）。
+- **规避**：向量按来源 EL 选择；新增单测断言同 EL 中止 `pc == VBAR+0x200` 而非 +0x400（`test_el1_user_va_abort`），EL0 路径仍断言 +0x400（`test_dc_zva_memwrite`）。
+
+### 15.5 双向单测（tests/test_core.c，本波新增/修改）
+
+| 用例 | 覆盖 | 断言要点 |
+|---|---|---|
+| `test_el1_user_va` | EL1 经 TTBR0 访问合法用户页 | VA 0x5000→PA 0x9000（非恒等）；读写一致；无异常 |
+| `test_el1_user_va_abort` | EL1 未映射用户页 | EC=0x25、WnR=1、FSC=0x07(L3)、FAR=VA、ELR=faulting PC、pc=VBAR+0x200、向量续跑 exit |
+| `test_tbi_address` | TBI 开/关 | 正向 tag=0x02 低区地址翻译成功；反向无 TBI → EC=0x25/FSC=0x04、FAR 保留原 tag VA |
+| `test_epd_halves` | EPD0/EPD1 开/关 | EPD0=1 低半中止；EPD1=0 高半经 TTBR1 翻译成功；EPD1=1 高半中止（不回落恒等） |
+| `test_el0_perm`（改） | EL1 读/写 RO 用户页 | 读放行、写 EC=0x25/FSC=0x0F 被拦，内存不变 |
+| EL0 翻译故障 FSC（改） | dc zva/el0_fault | 由固定 0x05 修正为实际级 0x07(L3) |
+| `test_simd_logical_w16`（扩） | BSL/BIT/BIF | Unicorn 逐位真值表对拍语义；Q=0 高 64 位清零 |
+| `test_simd_ldst_single_w18` | 单结构 LD1/ST1 lane | B/H/S/D×index、LD2/ST3 多结构、只改目标 lane |
+
+### 15.6 推进（Android init 实测）
+
+命令（`build/w18-android-full2.log`）：
+```
+python3 tools/boot_android_run.py --boot build/android/boot.img \
+  --vendor-boot build/android/vendor_boot-blk2.img --init-boot build/android/init_boot-blk.img \
+  --disk tools/assets/gsi-system.img --max 900000000 --out build/w18-android-full2.log
+```
+串口关键行（越过 clear_user 之后）：
+```
+[ 7.406357] init: init first stage started!
+[ 7.417655] init: Loading module /lib/modules/virtio_blk.ko with args ''
+[ 7.484262] virtio_blk virtio1: [vda] 4023080 512-byte logical blocks (2.06 GB/1.92 GiB)
+[ 7.638302] EXT4-fs (vda): mounted filesystem without journal. Quota mode: none.
+[ 7.823288] libc: Fatal signal 4 (SIGILL), code 1 (ILL_ILLOPC), fault addr 0x7ff7fa50fc in tid 1 (init)
+[ 7.843860] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000004
+```
+- `bif` 修复后（`build/w18-android-full3.log`）：SIGILL fault addr → `0x7ff7ef71f8`；诊断编码 `0x0D408120`=`ld1 {v0.s}[0],[x9]`（`build/w18-diag-sigill3.err`）。
+- 单结构 LD1/ST1 修复后（`build/w18-android-full4.log`）：SIGILL fault addr → `0x7ff7ef720c`；诊断编码 `0x2F08A421`=`ushll v1.8h,v1.8b,#0`（`build/w18-diag-sigill4.err`）。
+- 三次引导均 `err=0`，无模拟器 fatal；serial sha 差异仅来自 SIGILL 位置不同。
+
+### 15.7 顺带修复（SIMD，实测驱动）
+
+1. **BSL/BIT/BIF**（NEON 3-same，U=1 opc=01/10/11）：编码 `0x6E6/ A/ E…`；语义用 Unicorn 逐位真值表确定：`BSL=(Vd&Vn)|(~Vd&Vm)`、`BIT=(Vm&Vn)|(~Vm&Vd)`、`BIF=(Vm&Vd)|(~Vm&Vn)`。
+2. **LD1/ST1 单结构 lane**：新增 `NF_LD1S` 译码与 `neon_ldst_single_one()`；支持 B/H/S/D 全 index、LD1/2/3/4 与 ST1/2/3/4（结构数组地址 `(idx*n+s)*esz`，nstruct=1+bit21+2*bit13，tag=bits[15:10] 组合类型/索引）。不含后变址形式（后续按需补）。
+
+### 15.8 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；test_virtio failures=0；asm 51/51；fpvec 842/842；enc 53/53；fdt PASS；SELFTEST/ANDROID BOOTIMG PASS；memguard failures=0 | `build/w18-make-check.log` |
+| `make diff` | 0 | fpvec 842/842（interp+JIT vs ref，jit_fail=0） | `build/w18-make-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w18-boottest.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w18-stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0（预算耗尽） | cycles=1,999,999,790；去除 printk 时间戳后串口与基线 `build/w17-debian-stock.log` **逐行完全一致**（同为 kill-init panic，调用栈相同）；raw sha 差异仅来自时间戳数值 | `build/w18-debian-regress.log` |
+
+### 15.9 下一阻塞与风险
+
+- **下一阻塞**：`ushll v1.8h,v1.8b,#0`（0x2F08A421）未实现 → init SIGILL（fault addr 0x7ff7ef720c，panic exitcode=4）。属性初始化/service/zygote 尚未到达。
+- **未建模（如实列出）**：PSTATE.PAN；表描述符 APTable/XNTable/PXNTable 继承；访问标志 AF；指令取指的 XN/UXN/PXN 权限；指令中止的同 EL 向量（现仅数据中止）；高半内核 VA 在 EL1+ 仍保留线性映射回落（有意，保持 Debian/Android 既有路径）；TCR 未初始化时沿用 legacy 行为。
+- 单结构 LD1/ST1 的**后变址**与 ld2/3/4 的 `.d`（架构非法）未覆盖。
+
+### 15.10 本波工具/文件
+
+```
+core/arm64.c            # mmu_walk_full/TBI/EPD/规范判定、EL1 数据中止注入、向量选择、AP 检查、SIMD 两处补齐
+tests/test_core.c       # 新增 4 个 MMU 用例 + EL1 AP/EL0 FSC 修正 + BSL/BIT/BIF + 单结构 LD1/ST1
+tools/diag_w17_fault.c  # 增加故障时 MMU 现场 dump（tcr/ttbr/epd/tbi/esr/far/elr/unpriv）
+docs/android/L4B-STATUS.md # 本节
+build/w18-android-full{,2,3,4}.log   # Android 引导推进链
+build/w18-diag*.err                  # EL1 中止/PC 环/未定义指令取证
+build/w18-make-{check,diff}.log / w18-boottest.log / w18-stress.log
+```
