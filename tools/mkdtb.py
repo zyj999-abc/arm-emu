@@ -215,7 +215,8 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
     # 静默 defer，ttyAMA0 永不注册 → /dev/console 打不开 → init write 无输出。
     st += prop("clocks", u32(2))           # phandle 2 = /soc/clock24m
     st += prop("clock-names", b"apb_pclk\0")
-    st += prop("clock-frequency", u32(24000000))
+    # 波14：与 CNTFRQ_EL0（core/arm64.c = 54MHz）一致，避免 ns↔tick 换算失衡
+    st += prop("clock-frequency", u32(54000000))
     st += prop("status", b"okay\0")
     st += node_close()
 
@@ -232,7 +233,9 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
     st += node_open(b"clock24m\0")
     st += prop("compatible", b"fixed-clock\0")
     st += prop("#clock-cells", u32(0))
-    st += prop("clock-frequency", u32(24000000))
+    # 波14：频率必须等于模拟器 CNTFRQ_EL0（54MHz）：各计数器按「每步 +1」推进，
+    # DT 若声明其他频率，内核 ns↔tick 换算会产生负 delta → 比较器永久过期/中断风暴。
+    st += prop("clock-frequency", u32(54000000))
     st += prop("phandle", u32(2))
     st += node_close()
 

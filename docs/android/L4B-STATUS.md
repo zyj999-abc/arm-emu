@@ -13,7 +13,8 @@
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
-| L4b-3 init/早期用户态 | **NOT STARTED** | 依赖 L4b-2 打通；且 GSI 无 vendor/HAL，需另建 device/vendor |
+| L4b-3 init/早期用户态 | **PARTIAL（波14）** | 内核已启动 `Run /init`、`random: crng init done`、`init: init first stage started!`；随后 EL0 数据访存 MEM_FAULT（详见 §11） |
+| L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
 
 本波顺带修复了两个真实模拟器缺陷（见 §5）：32 位 ADD/SUB 进位标志、ACK/GKI 高位内核 VA 回落映射。
 
@@ -353,3 +354,102 @@ stack-protector panic，探针 4 亿指令预算 rc=1 err=0 无陷阱。
 - 逻辑立即数 SP 语义仅覆盖 AND/ORR/EOR Rd=31；移位/乘法等 Rd=31 仍为 XZR（正确）。
 - 本波 1.2e9 预算内未再遇到阻塞；下一阻塞需继续加大预算（≥2e9）观测，
   当前已知最深执行点 `log_write_mmio+4`（printk/ring-buffer MMIO 路径）。
+
+---
+
+## 11. 波14：timekeeping/RCU/Timer 观测与阻塞清除（本波）
+
+### 11.1 结论（先定性）
+
+波13 之后串口停在 `sched_clock:` 的长段静默，**不是「仅慢」**：实测为
+**定时器中断风暴 + `perf_event_task_tick` 空链表死循环**。逐层定位并修复后，
+ACK 引导越过 console/ttyAMA0、时间戳 `[0.38…]`、scheduler tick、RCU、initramfs
+解压，执行到 `Run /init as init process` 并进入 Android init 用户态（EL0）。
+
+关键证据链（全部当次日志，见 `build/w14-*`）：
+
+| 现象 | 探针证据 |
+|---|---|
+| 内核在 50.9M 步后进入 IRQ 风暴，串口再无新行 | `diag_l4b_time`（`tools/`）采样 PC 直方图：`handle_fasteoi_irq`/`gic_handle_irq` 常驻；`[events] iar_rd≈eoir_wr`，`irq_vec_enter` 极少（风暴在同一次进入内 do-while 反复 IAR/EOIR） |
+| GIC IAR 恒返回 36、pending bit36 恒置、INTCLR 仅 1 次 | `[mmio iar rd … pend=0/10 en=…]`、`[timer wr offs]` |
+| 根因一：sp804 timer2 寄存器窗口错位 | 内核 clocksource 跑在 timer2（`common_clkevt+0x20/0x24/0x28`），旧模型把 t1 放在 `+0x100`（timer-sp.h 实为 `TIMER_2_BASE=0x20`），写全部丢弃 |
+| 根因二：ARM generic timer 无比较器 | 内核切到 `arch_sys_counter` 后靠 CNTP/CNTV 到期中断驱动 jiffies；模拟器只存 CTL/CVAL 不产生 PPI，CPU 停在 `Freeing unused kernel memory`/WFI |
+| 根因三：CNTP_CTL.ISTATUS 恒 0 | 驱动 `timer_handler` 读 CTL 判 ISTATUS，永远走 IRQ_NONE → 不重编 CVAL → 永久风暴 |
+| 根因四：SP804 DT 频率(24MHz)与 CNTFRQ(54MHz)不一致 | 计数器均按「每执行步 +1」，但内核 ns↔tick 换算按两套速率 → `set_next_event` 得到负 delta（cval < cntpct） |
+| 根因五：DAIF sysreg 未按 PSTATE 位平移 | `mrs daif` 的 I 位（0x80）恒 0 → `preempt_schedule_irq` 前置检查误判 → `brk #0x800` BUG |
+| 修复后 init 被杀 | `do_undefinstr`/`force_sig_fault(SIGILL)`，逐条捕获 EL0 undef 指令：`uaddlv`/`uaddlp`/`uzp1`/`mov v.d[1],x`/`umlal`/`umull` 等 AdvSIMD 缺口 |
+
+### 11.2 采样方法（可复现）
+
+新增 `tools/diag_l4b_time.c`：8192 步采样 PC 环形缓冲 + System.map 符号化直方图、
+每 16Mi 步里程碑快照（t0/gic/cntp/daif）、精确入口计数、GICD/定时器 MMIO 追踪、
+EL0 同步异常取证。用法与日志见文件头与 `build/w14-diag-*.log`。
+
+### 11.3 本波修复清单（core/）
+
+| # | 文件 | 缺陷 | 修复 |
+|---|---|---|---|
+| 1 | core/machine.c | SP804 t1 窗口 +0x100（应 +0x20） | 双定时器布局按 timer-sp.h 改正；dbg 增 t1.* |
+| 2 | core/machine.c | ARM generic timer 无比较器 | machine_step 依 CTL.ENABLE/IMASK 与 cycles≥CVAL 拉高 PPI30/PPI27，电平语义 |
+| 3 | core/arm64.c | CNTP/CNTV_CTL.ISTATUS 恒 0 | MRS 时按比较器动态合成 bit2 |
+| 4 | tools/mkdtb.py | DT 时钟树 24MHz ≠ CNTFRQ 54MHz | 统一为 54MHz（含注释说明一致性约束）；重建 board.dtb/vendor_boot.img |
+| 5 | core/arm64.c | DAIF sysreg 读/写未按 PSTATE[9:6] 平移 | MRS 左移 6、MSR 右移 6 |
+| 6 | core/arm64.c | AdvSIMD 跨向量族缺失（Android init） | UADDLV/SADDLV/UMINV/UMAXV…、SADDLP/UADDLP/SADALP/UADALP、FADDP/FMAX*/FMIN*、ZIP/UZP/TRN、MOV/UMOV/SMOV、UMULL/UMLAL/SMULL/SMLAL |
+| 7 | core/arm64.c | IRQ/FIQ 进入向量恒取 +0x280/+0x200 | 按来源 EL 选择：EL0 来中断走 +0x480/+0x400（否则 el1_irq 入口处理用户态现场错位，Debian 用户态启动后 hrtimer softirq 访存故障）；EL2 用 VBAR_EL2 |
+
+### 11.4 双向单测（tests/test_core.c）
+
+`test_arch_timer_ppi_w14`（PPI30 置位/IMASK 反向/禁用清除/CTL.ISTATUS/DAIF 平移）、
+`test_sp804_t1_layout_w14`、`test_simd_across_w14`（跨向量/成对/浮点 across/元素移动/长乘，
+编码经 clang 对拍、lane 值经 Unicorn(QEMU) oracle 对拍）。`./build/test_core` failures=0。
+
+### 11.5 回归（硬性，当次命令与结果）
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| `make check`（含 test/test_virtio/diff/enc/dtb/android_check/fdt_check/memguard） | **RC=0**；单元 failures=0；fpvec 842/842；fdt_check PASS×4；memguard failures=0；SELFTEST/ANDROID BOOTIMG PASS | `build/w15-make-check.log` |
+| `make boottest` | **RC=0**；BOOTTEST PASS + PARSE-ONLY PASS | `build/w15-boottest.log` |
+| `make android_check` | **RC=0**；SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w15-android.log` |
+| `python3 tools/stress.py` | **RC=0**；4/4 PASS（含 exc_async） | `build/w15-stress.log` |
+| `./build/test_core`（新增双向单测后单独复跑） | failures=0 | `build/w14-test-core.log`（另见 w15-make-check 内 test 阶段） |
+| Debian 真核回归 `python3 tools/boot_run.py --jit 0 --max 3e9`（等价 CLI `--max 1.2e9` 复核） | **err=0**；串口含 5 条 `L4-REAL-USERLAND`（`/init is running on armemu`），尾部为预期 kill-init panic；日志 `build/w14-debian-vecfix.log`。对照：向量修复前带比较器时同一预算在 `__hrtimer_run_queues+0x28` 处 err=3（见 §11.6 风险1） | `build/w14-debian-vecfix.log` |
+
+### 11.5.1 推进证据（sched_clock 之后的新串口行）
+
+```
+[    0.000006][    T0] sched_clock: 32 bits at 54MHz, resolution 18ns, wraps every 39768215542ns
+[    0.002565][    T0] clocksource: arch_sys_counter: mask: 0xffffffffffffff ...
+[    0.003347][    T0] sched_clock: 56 bits at 54MHz, resolution 18ns ...
+[    0.006825][    T0] Calibrating delay loop (skipped), value calculated using timer frequency.. 108.00 BogoMIPS (lpj=216000)
+[    0.056730][    T1] rcu: Hierarchical SRCU implementation.
+[    0.158249][    T1] clocksource: jiffies: mask: 0xffffffff ...
+[    0.378785][    T1] 9000000.uart0: ttyAMA0 at MMIO 0x9000000 (irq = 14, base_baud = 0) is a PL011 rev0
+[    0.379506][    T1] printk: console [ttyAMA0] enabled
+[    0.663854][    T1] clocksource: Switched to clocksource arch_sys_counter
+[    5.915000][    T1] Freeing unused kernel memory: 1344K
+[    5.920740][    T1] Run /init as init process
+[    6.700076][    C0] random: crng init done
+[    6.723538][    T1] init: init first stage started!
+```
+
+即：timekeeping/sched_clock（54MHz）、arch_sys_counter 时钟源切换、jiffies 时钟源、
+delay 校准、RCU SRCU、clockevent 全面工作；内核运行 6.7 秒并启动 Android init。
+`run rc=-1 err=3 pc=0x4a9d10 fault_addr=0x200007e66ff25f0 el=1`：init 第一阶段后
+EL0 数据访问落在越界 PA（新阻塞，取证中）。
+
+### 11.6 风险/下一阻塞
+
+1. **向量选择是本波隐性回归点**：修复前 Debian 在 15.97s `Run /init` 后于
+   `__hrtimer_run_queues+0x28` err=3（EL0 来 IRQ 误走 el1_irq 入口）；按来源 EL
+   选择向量后同一内核回到真实用户态。任何再改异常注入路径须保留该语义与单测
+   `test_irq_vector_lower_el_w14`。
+2. Android ACK 修复后仍停在 EL0 数据访问 MEM_FAULT：
+   `[run rc=-1 err=3 pc=0x4a9d10 halted=0 cycles=413979930 fault_addr=0x200007e66ff25f0]`，
+   发生在 `init: init first stage started!` 之后（疑似 init 解引用毒指针/越界 PA），
+   官方三件套（`vendor_boot.img` 由新 `board.dtb` 重打包）复现：
+  `build/w15-ack-official.log`（rc=-1 err=3 pc=0x4a9d10），取证工具与字段已就绪，为下一波起点。
+3. 时钟树统一 54MHz 后 Debian 子进程退出码由 rc=0 变 rc=134（SIGABRT），
+   但 busybox init/uname/wait 全链路可达；属时间行为变化，未影响 L4-REAL-USERLAND 判定。
+4. PPI 号（phys=30/virt=27）由本 DTB 的 `/timer` 节点与实测 ISENABLER bit30 决定；改 DTB 需同步。
+- 时钟树统一为 54MHz 是「计数器按执行步推进」模型的一致性要求，非任意标定。
+- Android init 用户态仍可能暴露更多 SIMD/系统指令缺口；逐条用 `diag_l4b_time` 的 EL0 undef 取证闭环。

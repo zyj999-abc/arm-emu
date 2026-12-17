@@ -1845,6 +1845,9 @@ ARMEMU_INLINE int dc_get(uint32_t insn) {
         return armemu_dc[i].cls_plus1 - 1;
     return -1;
 }
+static inline uint32_t f32_bits(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
+static inline uint64_t f64_bits(double d) { uint64_t v; memcpy(&v, &d, 8); return v; }
+
 ARMEMU_INLINE void dc_put(uint32_t insn, int cls) {
     uint32_t i = ((insn * 2654435761u) >> (32 - ARMEMU_DC_BITS)) & (ARMEMU_DC_SIZE - 1);
     armemu_dc[i].key = insn;
@@ -2939,7 +2942,10 @@ static int step(emu64 *e) {
         &&DISP_63,
         &&DISP_64,
         &&DISP_65,
-        &&DISP_66
+        &&DISP_66,
+        &&DISP_67,
+        &&DISP_68,
+        &&DISP_69
     };
     int cls = dc_get(insn);
     if (cls >= 0) goto *disp_labels[cls];
@@ -3123,13 +3129,32 @@ static int step(emu64 *e) {
         }
         if (is_mrs) {
             if (slot == NULL) rd_w(e, rt, (uint64_t)e->el << 2);  /* CurrentEL */
-            else             rd_w(e, rt, *slot);
+            else {
+                uint64_t sv = *slot;
+                /* 波14：CNTP/CNTV_CTL 的 bit2=ISTATUS 是只读状态位，由比较器
+                 * （counter >= CVAL）动态置位；驱动 timer_handler 依赖它判定
+                 * 本次中断是否需处理。旧实现直存写入值（永远为 0）→ 驱动每次
+                 * 进 handler 都返回 IRQ_NONE、不重编 CVAL → 定时器风暴。 */
+                if (slot == &e->cntp_ctl || slot == &e->cntv_ctl) {
+                    uint64_t cval = (slot == &e->cntp_ctl) ? e->cntp_cval : e->cntv_cval;
+                    sv &= ~4ull;
+                    if (e->cycles >= cval) sv |= 4ull;
+                }
+                /* 波14：DAIF 在 PSTATE 的架构位置是 [9:6]（F/I/A/D），内部按
+                 * 低 4 位存储。MRS/MSR 必须平移，否则内核 read_sysreg(daif)
+                 * 的 I 位（0x80）恒 0：preempt_schedule_irq 的前置检查误判
+                 * 「中断未屏蔽」→ 直接 brk #0x800 BUG。 */
+                if (slot == &e->daif) sv = (sv & 0xF) << 6;
+                rd_w(e, rt, sv);
+            }
         } else {
             if (slot == NULL || e->sysregs[found].msr_pat == 0) {
                 e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
             }
             uint64_t oldv = *slot;
-            *slot = rd_r(e, rt);
+            uint64_t nval = rd_r(e, rt);
+            if (slot == &e->daif) nval = (nval >> 6) & 0xF;
+            *slot = nval;
             /* 波7d：MMU/页表上下文变更 -> 翻译缓存整体失效（正确优先）。
              * TTBR/SCTLR/TCR 的写入若值未变则映射语义不变，无需失效；
              * CONTEXTIDR 只影响 ASID 匹配，本模型页表遍历不使用 ASID。 */
@@ -3950,6 +3975,264 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- AdvSIMD 跨向量/成对长加 / 最值（波14：Android init bionic 实测）---
+     * clang 基准编码族（mask 保留 U 位，清 q/size/Rn/Rd）：
+     *   SADDLV/UADDLV 0x0E303800/0x2E303800；SMAXV/UMAXV 0x0E30A800/0x2E30A800
+     *   SMINV/UMINV 0x0E31A800/0x2E31A800；SADDLP/UADDLP 0x0E202800/0x2E202800
+     *   SADALP/UADALP 0x0E206800/0x2E206800；浮点 across 0x3E30D8/F8/C8、0x2E30F8/C8 */
+    DISP_67: dc_put(insn, 67);
+    {
+        uint32_t pat = insn & 0xBF3FFC00u;
+        int is_saddlv = (pat == 0x0E303800u);
+        int is_uaddlv = (pat == 0x2E303800u);
+        int is_smaxv  = (pat == 0x0E30A800u);
+        int is_umaxv  = (pat == 0x2E30A800u);
+        int is_sminv  = (pat == 0x0E31A800u);
+        int is_uminv  = (pat == 0x2E31A800u);
+        int is_saddlp = (pat == 0x0E202800u);
+        int is_uaddlp = (pat == 0x2E202800u);
+        int is_sadalp = (pat == 0x0E206800u);
+        int is_uadalp = (pat == 0x2E206800u);
+        int is_faddp   = (pat == 0x3E30D800u);
+        int is_fmaxp   = (pat == 0x3E30F800u);
+        int is_fminp   = (pat == 0x3EB0F800u);
+        int is_fmaxnmp = (pat == 0x3E30C800u);
+        int is_fminnmp = (pat == 0x3EB0C800u);
+        int is_fmaxv   = (pat == 0x2E30F800u);
+        int is_fminv   = (pat == 0x2EB0F800u);
+        int is_fmaxnmv = (pat == 0x2E30C800u);
+        int is_fminnmv = (pat == 0x2EB0C800u);
+        int fp_across = is_faddp || is_fmaxp || is_fminp || is_fmaxnmp || is_fminnmp ||
+                        is_fmaxv || is_fminv || is_fmaxnmv || is_fminnmv;
+        if (is_saddlv || is_uaddlv || is_smaxv || is_umaxv || is_sminv || is_uminv ||
+            is_saddlp || is_uaddlp || is_sadalp || is_uadalp || fp_across) {
+            int q = (insn >> 30) & 1;
+            int size = (insn >> 22) & 3;
+            if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            int lb = 1 << size;
+            uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+            uint8_t tmp[16];
+            memset(tmp, 0, sizeof tmp);
+
+            if (is_saddlp || is_uaddlp || is_sadalp || is_uadalp) {
+                /* 成对长加：源 lane=lb，结果 lane=2lb；npairs 对 */
+                int rb = lb * 2;
+                int npairs = ((q ? 16 : 8) / lb) / 2;
+                for (int j = 0; j < npairs; j++) {
+                    uint64_t a = 0, b = 0;
+                    memcpy(&a, e->fregs[rn] + (2 * j) * lb, lb);
+                    memcpy(&b, e->fregs[rn] + (2 * j + 1) * lb, lb);
+                    int sgn = (is_saddlp || is_sadalp);
+                    if (sgn) {
+                        if (a & (1ull << (lb * 8 - 1))) a |= ~((1ull << (lb * 8)) - 1);
+                        if (b & (1ull << (lb * 8 - 1))) b |= ~((1ull << (lb * 8)) - 1);
+                    }
+                    uint64_t sum;
+                    if (is_saddlp || is_uaddlp) {
+                        sum = a + b;
+                    } else {
+                        uint64_t acc = a + b;
+                        uint64_t cur = 0;
+                        memcpy(&cur, e->fregs[rd] + j * rb, rb);
+                        if (sgn) {
+                            if (cur & (1ull << (rb * 8 - 1)))
+                                cur |= ~((1ull << (rb * 8)) - 1);
+                            int64_t sc = (int64_t)cur + (int64_t)acc;
+                            int64_t lo = -(int64_t)(1ull << (rb * 8 - 1));
+                            int64_t hi = (int64_t)((1ull << (rb * 8 - 1)) - 1);
+                            if (sc > hi) sc = hi;
+                            if (sc < lo) sc = lo;
+                            sum = (uint64_t)sc;
+                        } else {
+                            uint64_t uc = cur + acc;
+                            uint64_t hi = (rb == 8) ? ~0ull : ((1ull << (rb * 8)) - 1);
+                            if (uc > hi) uc = hi;
+                            sum = uc;
+                        }
+                    }
+                    uint64_t m = (rb == 8) ? ~0ull : ((1ull << (rb * 8)) - 1);
+                    memcpy(tmp + j * rb, &sum, rb);
+                    (void)m;
+                }
+                memcpy(e->fregs[rd], tmp, 16);
+                e->pc = next; return 0;
+            }
+
+            if (fp_across) {
+                /* 该族 size 字段：0=单精度(4B)、1=双精度(8B)；标量形态 Q=1、n=2 */
+                int flb = 1 << (size + 2);
+                int vec = is_fmaxv || is_fminv || is_fmaxnmv || is_fminnmv;
+                int n = vec ? ((q ? 16 : 8) / flb) : 2;
+                double best = 0; int have = 0;
+                uint64_t bits = 0;
+                for (int i = 0; i < n; i++) {
+                    double v;
+                    if (flb == 4) {
+                        uint32_t w; memcpy(&w, e->fregs[rn] + i * 4, 4);
+                        v = fp_u32_f32(w);
+                    } else {
+                        uint64_t w; memcpy(&w, e->fregs[rn] + i * 8, 8);
+                        v = fp_u64_f64(w);
+                    }
+                    if (!have) { best = v; bits = (flb == 4) ? f32_bits(v) : f64_bits(v); have = 1; continue; }
+                    uint64_t vb = (flb == 4) ? f32_bits(v) : f64_bits(v);
+                    int vnan = (flb == 4) ? fp32_is_nan(vb) : fp64_is_nan(vb);
+                    int bnan = (flb == 4) ? fp32_is_nan(bits) : fp64_is_nan(bits);
+                    int number_op = (is_fmaxnmp || is_fminnmp || is_fmaxnmv || is_fminnmv);
+                    if (vnan || bnan) {
+                        if (vnan && bnan) {
+                            bits = (flb == 4) ? ARMEMU_FP32_DEFAULT_NAN : ARMEMU_FP64_DEFAULT_NAN;
+                        } else if (vnan) {
+                            if (!number_op) { bits = (flb == 4) ? fp32_quiet(vb) : (vb | 0x0008000000000000ull); }
+                        } else {
+                            if (!number_op) { bits = (flb == 4) ? fp32_quiet(bits) : (bits | 0x0008000000000000ull); }
+                            else { bits = vb; best = v; }
+                        }
+                        continue;
+                    }
+                    if (is_faddp) {
+                        double r = best + v;
+                        best = r; bits = (flb == 4) ? f32_bits((float)r) : f64_bits(r);
+                    } else {
+                        int take;
+                        if (is_fmaxp || is_fmaxv || is_fmaxnmp || is_fmaxnmv)
+                            take = (v > best) || (v == best && vb < bits);
+                        else
+                            take = (v < best) || (v == best && vb < bits);
+                        if (take) { best = v; bits = vb; }
+                    }
+                }
+                memset(e->fregs[rd], 0, 16);
+                if (flb == 4) memcpy(e->fregs[rd], &bits, 4);
+                else          memcpy(e->fregs[rd], &bits, 8);
+                e->pc = next; return 0;
+            }
+
+            /* 既有整数跨向量：SADDLV/UADDLV/SMAXV/UMAXV/SMINV/UMINV */
+            int rb = (is_saddlv || is_uaddlv) ? lb * 2 : lb;
+            int nlanes = (q ? 16 : 8) / lb;
+            if (is_saddlv || is_uaddlv) {
+                uint64_t acc = 0;
+                for (int i = 0; i < nlanes; i++) {
+                    uint64_t v = 0;
+                    memcpy(&v, e->fregs[rn] + i * lb, lb);
+                    if (is_saddlv && (v & (1ull << (lb * 8 - 1))))
+                        v |= ~((1ull << (lb * 8)) - 1);
+                    acc += v;
+                }
+                uint64_t m = (rb == 8) ? ~0ull : ((1ull << (rb * 8)) - 1);
+                acc &= m;
+                memcpy(tmp, &acc, rb);
+            } else {
+                uint64_t best = 0;
+                memcpy(&best, e->fregs[rn], lb);
+                for (int i = 1; i < nlanes; i++) {
+                    uint64_t v = 0;
+                    memcpy(&v, e->fregs[rn] + i * lb, lb);
+                    int take;
+                    if (is_smaxv || is_sminv) {
+                        int64_t a, b;
+                        uint64_t m = (1ull << (lb * 8)) - 1;
+                        a = (int64_t)(best & m) << (64 - lb * 8) >> (64 - lb * 8);
+                        b = (int64_t)(v & m) << (64 - lb * 8) >> (64 - lb * 8);
+                        take = (is_smaxv) ? (b > a) : (b < a);
+                    } else {
+                        take = (is_umaxv) ? (v > best) : (v < best);
+                    }
+                    if (take) best = v;
+                }
+                memcpy(tmp, &best, lb);
+            }
+            memset(e->fregs[rd], 0, 16);
+            memcpy(e->fregs[rd], tmp, rb);
+            e->pc = next; return 0;
+        }
+    }
+
+    /* --- AdvSIMD MOV/UMOV/SMOV 向量元素 <-> 通用寄存器（波14：Android init
+     * bionic 实测 mov v1.d[1],x27=0x4E181F61，旧实现未识别 → EL0 undef）。
+     * clang 基准编码：INS/MOV-general pat=0x0E001C00、UMOV pat=0x0E003C00、
+     * SMOV pat=0x0E002C00（mask 0xBFE0FC00，清 q/imm5/Rn/Rd（保留 bit21 以区分逻辑族））。
+     * imm5 解码：imm5 = (idx<<k)|(1<<(k-1))，k=1/2/3/4 对应 B/H/S/D。 */
+    DISP_68: dc_put(insn, 68);
+    {
+        uint32_t mpat = insn & 0xBFE0FC00u;
+        int is_ins = (mpat == 0x0E001C00u);
+        int is_umov = (mpat == 0x0E003C00u);
+        int is_smov = (mpat == 0x0E002C00u);
+        if (is_ins || is_umov || is_smov) {
+            uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+            uint32_t imm5 = (insn >> 16) & 0x1Fu;
+            int k = 0, idx = 0, esz = 0;
+            for (int kk = 1; kk <= 4; kk++) {
+                if (((imm5 >> (kk - 1)) & 1u) && ((imm5 & ((1u << (kk - 1)) - 1u)) == 0)) {
+                    k = kk; idx = imm5 >> kk; esz = 1 << (kk - 1);
+                    break;
+                }
+            }
+            if (!k) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            if (is_ins) {
+                int nbytes = esz;
+                uint64_t v = (nbytes == 8) ? rd_r(e, rn) : (rd_r(e, rn) & 0xFFFFFFFFu);
+                memcpy(e->fregs[rd] + idx * nbytes, &v, nbytes);
+            } else {
+                uint64_t v = 0;
+                memcpy(&v, e->fregs[rn] + idx * esz, esz);
+                if (is_smov && (v & (1ull << (esz * 8 - 1))))
+                    v |= ~((1ull << (esz * 8)) - 1);   /* 符号扩展 */
+                if (esz == 8) rd_w(e, rd, v);
+                else          rd_w(e, rd, v & 0xFFFFFFFFu);
+            }
+            e->pc = next; return 0;
+        }
+    }
+
+    /* --- AdvSIMD 长乘/乘加（波14：Android init 实测 umlal v0.2d,v2.2s,v3.2s
+     * =0x2EA38040；旧实现未识别 → EL0 undef → SIGILL）。clang 基准：
+     *   UMULL 0x2E20C000 / UMLAL 0x2E208000；SMULL 0x0E20C000 / SMLAL 0x0E208000
+     *   （mask 0xBF20FC00，清 q/size/Rm/Rn/Rd）；size=B/H/S→结果 H/S/D；
+     *   Q=1 取源高半（-2 形式），结果宽度=2×源宽。 */
+    DISP_69: dc_put(insn, 69);
+    {
+        uint32_t lpat = insn & 0xBF20FC00u;
+        int is_umull = (lpat == 0x2E20C000u);
+        int is_umlal = (lpat == 0x2E208000u);
+        int is_smull = (lpat == 0x0E20C000u);
+        int is_smlal = (lpat == 0x0E208000u);
+        if (is_umull || is_umlal || is_smull || is_smlal) {
+            int q = (insn >> 30) & 1;
+            int size = (insn >> 22) & 3;
+            if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            int lb = 1 << size, db = lb * 2;
+            int n = (q ? 16 : 8) / lb;
+            int src_off = q ? n : 0;          /* Q=1 用上半元素 */
+            int sgn = (is_smull || is_smlal);
+            int acc = (is_umlal || is_smlal);
+            uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+            uint8_t tmp[16];
+            memset(tmp, 0, 16);
+            uint64_t dmask = (db == 8) ? ~0ull : ((1ull << (db * 8)) - 1);
+            for (int i = 0; i < n; i++) {
+                uint64_t a = 0, b = 0, prod;
+                memcpy(&a, e->fregs[rn] + (src_off + i) * lb, lb);
+                memcpy(&b, e->fregs[rm] + (src_off + i) * lb, lb);
+                if (sgn) {
+                    if (a & (1ull << (lb * 8 - 1))) a |= ~((1ull << (lb * 8)) - 1);
+                    if (b & (1ull << (lb * 8 - 1))) b |= ~((1ull << (lb * 8)) - 1);
+                }
+                prod = (a * b) & dmask;
+                if (acc) {
+                    uint64_t cur = 0;
+                    memcpy(&cur, e->fregs[rd] + i * db, db);
+                    prod = (prod + cur) & dmask;
+                }
+                memcpy(tmp + i * db, &prod, db);
+            }
+            memcpy(e->fregs[rd], tmp, 16);
+            e->pc = next; return 0;
+        }
+    }
+
     /* --- AdvSIMD LD1/ST1 多结构（无写回）（r45：busybox strlen SIMD 路径实测
      * ld1 {v0.16b},[x1]=0x4C407020 capstone 对拍；clang 基准：st1 1reg=0x4C007020、
      * ld1 2reg=0x4C40A020、3reg=0x4C406020、4reg=0x4C402020）。
@@ -4381,26 +4664,50 @@ static int step(emu64 *e) {
      * （ZIP1）或第 half+e（ZIP2）个元素，lane 2e+1 取 Vm 同序号元素；
      * size=11（.2d）仅 Q=1，Q=0 上半清零。 --- */
     DISP_47: dc_put(insn, 47);
-    if ((insn & 0xBF20FC00u) == 0x0E003800u ||
-        (insn & 0xBF20FC00u) == 0x0E007800u) {
-        int is2 = (insn & 0x00004000u) != 0;
-        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
-        int q = (insn >> 30) & 1;
-        int lb = 1 << ((insn >> 22) & 3);         /* B/H/S/D */
-        if (lb == 8 && !q) {                      /* .2d 形式仅 Q=1 合法 */
-            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+    {
+        uint32_t zpat = insn & 0xBF20FC00u;
+        int is_zip1 = (zpat == 0x0E003800u);
+        int is_zip2 = (zpat == 0x0E007800u);
+        int is_uzp1 = (zpat == 0x0E001800u);
+        int is_uzp2 = (zpat == 0x0E005800u);
+        int is_trn1 = (zpat == 0x0E002800u);
+        int is_trn2 = (zpat == 0x0E006800u);
+        if (is_zip1 || is_zip2 || is_uzp1 || is_uzp2 || is_trn1 || is_trn2) {
+            uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+            int q = (insn >> 30) & 1;
+            int lb = 1 << ((insn >> 22) & 3);     /* B/H/S/D */
+            if (lb == 8 && !q) {                  /* .2d 形式仅 Q=1 合法 */
+                e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+            }
+            int elems = (q ? 16 : 8) / lb;
+            int half = elems / 2;
+            uint8_t tmp[16];
+            memset(tmp, 0, 16);
+            if (is_zip1 || is_zip2) {
+                /* ZIP：交叉连续元素（zip1 下半、zip2 上半） */
+                for (int ee = 0; ee < half; ee++) {
+                    int src = ee + (is_zip2 ? half : 0);
+                    memcpy(tmp + 2 * ee * lb, e->fregs[rn] + src * lb, lb);
+                    memcpy(tmp + (2 * ee + 1) * lb, e->fregs[rm] + src * lb, lb);
+                }
+            } else if (is_uzp1 || is_uzp2) {
+                /* UZP：解交叉，偶/奇 lane 分别落入目的低/高半 */
+                for (int ee = 0; ee < half; ee++) {
+                    int src = 2 * ee + (is_uzp2 ? 1 : 0);
+                    memcpy(tmp + ee * lb, e->fregs[rn] + src * lb, lb);
+                    memcpy(tmp + (half + ee) * lb, e->fregs[rm] + src * lb, lb);
+                }
+            } else {
+                /* TRN：成对转置，偶/奇 lane 交错（trn1 偶、trn2 奇） */
+                for (int ee = 0; ee < half; ee++) {
+                    int src = 2 * ee + (is_trn2 ? 1 : 0);
+                    memcpy(tmp + 2 * ee * lb, e->fregs[rn] + src * lb, lb);
+                    memcpy(tmp + (2 * ee + 1) * lb, e->fregs[rm] + src * lb, lb);
+                }
+            }
+            memcpy(e->fregs[rd], tmp, 16);
+            e->pc = next; return 0;
         }
-        int elems = (q ? 16 : 8) / lb;
-        int half = elems / 2;
-        uint8_t tmp[16];
-        memset(tmp, 0, 16);
-        for (int ee = 0; ee < half; ee++) {
-            int src = ee + (is2 ? half : 0);
-            memcpy(tmp + 2 * ee * lb, e->fregs[rn] + src * lb, lb);
-            memcpy(tmp + (2 * ee + 1) * lb, e->fregs[rm] + src * lb, lb);
-        }
-        memcpy(e->fregs[rd], tmp, 16);
-        e->pc = next; return 0;
     }
 
     /* --- AdvSIMD REV16/REV32/REV64（字节序反转，波3b D10）clang 基准：
@@ -5048,12 +5355,17 @@ static void take_exception(emu64 *e, int is_irq) {
     e->spsr_el[cur] = spsr;
     /* 目标 EL 与当前相同 -> 使用 VBAR + 向量偏移；否则从目标 EL 的 VBAR 起步 */
     uint64_t base;
-    if (is_irq) {   /* IRQ：同 EL -> +0x280 */
+    /* 目标 EL 固定 EL1；向量偏移按「来源 EL」选择：
+     *   当前 EL（SPx）块 = +0x200/+0x280；来自更低 EL（A64）= +0x400/+0x480。
+     * 旧实现恒取 +0x280：EL0 用户态来 IRQ 时进入 el1_irq 入口而非 el0_irq，
+     * 现场保存/恢复错位（Debian 用户态启动后 hrtimer softirq 访存故障实证）。 */
+    uint64_t vbase = (cur >= 2) ? e->vbar_el2 : e->vbar_el1;
+    if (is_irq) {
+        base = vbase + ((cur == 0) ? 0x480 : 0x280);
         e->el = 1;
-        base = e->vbar_el1 + 0x280;
-    } else {        /* FIQ：同 EL -> +0x200 */
+    } else {
+        base = vbase + ((cur == 0) ? 0x400 : 0x200);
         e->el = 1;
-        base = e->vbar_el1 + 0x200;
     }
     e->pc = base;
     if (is_irq) e->daif = (uint64_t)((e->daif & 0xF) | 0x2);  /* 屏蔽 IRQ */

@@ -200,7 +200,7 @@ static int gicd_rd(uint64_t off, int bytes, uint64_t *val, void *user) {
      * 各 4×u32）。原值 0x920 的 ITLinesNumber=0 → Linux 只映射 0..31，
      * SPI（UART33/timer36/virtio48）永不使能，真实内核下 IRQ 全丢。
      * 波10 实测 virtio RX 投递后 guest 不读 ISR 的根因即此。 */
-    if (off == 0x004) { *val = (1u << 5) | 0x0900u; return 0; }  /* TYPER：波10 沿用旧值；改 ITLinesNumber 会触发独立内核崩溃（见 HANDOFF） */
+    if (off == 0x004) { *val = (1u << 5) | 0x0903u; return 0; }  /* TYPER：波14 改为真实 128 线（ITLinesNumber=3）；旧值 0 使 SPI≥32 无 virq 映射 */
     if (off >= 0x400 && off < 0x500) { *val = g->priority[(off - 0x400) / 4]; return 0; }
     if (off >= 0x100 && off < 0x180) { *val = g->enable[(off - 0x100) / 4]; return 0; }
     if (off >= 0x200 && off < 0x280) { *val = g->pending[(off - 0x200) / 4]; return 0; }
@@ -418,6 +418,22 @@ static void machine_step(void *user) {
 
     if ((m->t0.control & TCTRL_IRQENA) && m->t0_ris)
         gic_set_pending(&m->gic, ARMEMU_IRQ_TIMER0);
+
+    /* 波14：ARM generic timer 比较器。内核 clockevents 切到 arch_timer 后
+     * （clocksource: Switched to arch_sys_counter）依赖 CNTP/CNTV 到期中断
+     * 驱动 jiffies；此前只存 CTL/CVAL 无比较逻辑，内核停在 Freeing unused
+     * kernel memory/WFI 无 tick。电平语义：到期且未 IMASK 拉高 PPI，直到
+     * 内核改写 CVAL/关定时器。 */
+    {
+        int phys = (m->e->cntp_ctl & 1) && !(m->e->cntp_ctl & 2) &&
+                   (int64_t)(now - m->e->cntp_cval) >= 0;
+        int virt = (m->e->cntv_ctl & 1) && !(m->e->cntv_ctl & 2) &&
+                   (int64_t)(now - m->e->cntv_cval) >= 0;
+        if (phys) gic_set_pending(&m->gic, ARMEMU_IRQ_ARCH_TIMER_PHYS);
+        else      gic_clear_pending(&m->gic, ARMEMU_IRQ_ARCH_TIMER_PHYS);
+        if (virt) gic_set_pending(&m->gic, ARMEMU_IRQ_ARCH_TIMER_VIRT);
+        else      gic_clear_pending(&m->gic, ARMEMU_IRQ_ARCH_TIMER_VIRT);
+    }
     /* r30：UART 中断 = RX（有数据且 RXIM）或 TX（TXRIS 且 TXIM），电平语义 */
     {
         int uart_irq = 0;
@@ -504,9 +520,11 @@ armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg) {
     static struct timer_ctx c0, c1;   /* 静态：与 machine 同生命周期 */
     c0.t = &m->t0; c0.ris = &m->t0_ris; c0.irq_id = ARMEMU_IRQ_TIMER0; c0.gic = &m->gic;
     c1.t = &m->t1; c1.ris = &m->t1_ris; c1.irq_id = 37; c1.gic = &m->gic;
-    emu64_add_mmio(e, m->cfg.timer_base, m->cfg.timer_base + 0x100,
+    emu64_add_mmio(e, m->cfg.timer_base, m->cfg.timer_base + 0x20,
                    tim_rd2, tim_wr2, &c0);
-    emu64_add_mmio(e, m->cfg.timer_base + 0x100, m->cfg.timer_base + 0x200,
+    /* 波14：SP804 双定时器布局 t0@+0x00、t1@+0x20（timer-sp.h TIMER_2_BASE=0x20），
+     * 旧模型误放 +0x100，导致内核 clocksource（跑在 timer2）寄存器写丢失。 */
+    emu64_add_mmio(e, m->cfg.timer_base + 0x20, m->cfg.timer_base + 0x40,
                    tim_rd2, tim_wr2, &c1);
 
     emu64_add_mmio(e, m->cfg.gicd_base, m->cfg.gicd_base + 0x1000,
@@ -537,8 +555,8 @@ int armemu_machine_map_ok(const armemu_machine *m) {
     struct rgn { uint64_t s, e; } r[7];
     int n = 0;
     r[n].s = m->cfg.uart_base;          r[n].e = m->cfg.uart_base + 0x1000; n++;
-    r[n].s = m->cfg.timer_base;         r[n].e = m->cfg.timer_base + 0x100; n++;
-    r[n].s = m->cfg.timer_base + 0x100; r[n].e = m->cfg.timer_base + 0x200; n++;
+    r[n].s = m->cfg.timer_base;         r[n].e = m->cfg.timer_base + 0x20; n++;
+    r[n].s = m->cfg.timer_base + 0x20;  r[n].e = m->cfg.timer_base + 0x40; n++;
     r[n].s = m->cfg.gicd_base;          r[n].e = m->cfg.gicd_base + 0x1000; n++;
     r[n].s = m->cfg.gicc_base;          r[n].e = m->cfg.gicc_base + 0x1000; n++;
     r[n].s = m->cfg.fb_reg_base;        r[n].e = m->cfg.fb_reg_base + FB_REG_SIZE; n++;
@@ -574,6 +592,11 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
     if (!strcmp(name, "t0.ris"))    { *out = m->t0_ris; return 0; }
     if (!strcmp(name, "t0.load"))   { *out = m->t0.load; return 0; }
     if (!strcmp(name, "t0.expired")){ *out = m->t0.expired; return 0; }
+    /* 波14：t1（SP804 第二定时器 @timer_base+0x20）观测 */
+    if (!strcmp(name, "t1.value"))  { *out = m->t1.value; return 0; }
+    if (!strcmp(name, "t1.control")){ *out = m->t1.control; return 0; }
+    if (!strcmp(name, "t1.ris"))    { *out = m->t1_ris; return 0; }
+    if (!strcmp(name, "t1.load"))   { *out = m->t1.load; return 0; }
     if (!strcmp(name, "gic.ctlr"))  { *out = m->gic.ctlr; return 0; }
     if (!strcmp(name, "gic.pmr"))   { *out = m->gic.pmr; return 0; }
     if (!strncmp(name, "gic.pending.", 12)) { int i = atoi(name + 12); *out = (i<4)?m->gic.pending[i]:0; return 0; }

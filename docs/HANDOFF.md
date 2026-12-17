@@ -385,3 +385,12 @@
 - **下一阻塞**：pc=`0xffffffc008342778` = `__rmqueue_pcplist+0xef8`，`brk #0x5512`（Clang UBSan trap）。调用链 workqueue_init_early→idr_alloc→radix_tree_node_alloc→kmem_cache_alloc→new_slab→__alloc_pages→get_page_from_freelist→__rmqueue_pcplist；gfp=0x52018→migratetype=3(CMA)，fallbacks[3]={0,0,0}，free_area[10].free_list[0] 三次为空后落入 abort 块（nr_free=0x6c、fl[1] 非空）。页表翻译已核实正确；需带符号 vmlinux/DWARF 或上游源码逐块比对，候选缺口含 brk#imm 异常投递语义。证据 `build/w12-diag-fault7.log`。
 - **回归**：make check 0（failures=0、asm 51/51、fpvec 842/842、enc 53/53、memguard 0）、boottest/android_check/stress 全 0；Debian 真核回归 rc=0 且 6 条 L4-REAL-USERLAND（含 /init running）。日志 `build/w12-make-check-final.log`、`build/w12-debian-regress.log`。
 - **工具**：`tools/kallsyms_extract.py`（Image 内嵌 kallsyms→System.map，N=93914）、`tools/diag_l4b_mmu.c`（TCR/回退访问/寄存器/页表 dump 探针）。
+
+## 8. 波14 L4b 状态（2026-12-17）
+- **长静默定性**：非「仅慢」，是定时器中断风暴。`diag_l4b_time` PC 直方图常驻 `handle_fasteoi_irq/gic_handle_irq`，IAR/EOIR 计数数十万而 `irq_vec_enter` 极少（同一次进入内 do-while 反复取 IAR），pending bit36 恒置、INTCLR 仅 1 次。
+- **修复**（core/machine.c / core/arm64.c / tools/mkdtb.py）：① SP804 t1 窗口 +0x100→+0x20（timer-sp.h TIMER_2_BASE）；② ARM generic timer 比较器到期拉高 PPI30/PPI27（电平语义）；③ CNTP/CNTV_CTL MRS 动态合成只读 ISTATUS(bit2)（旧实现恒 0 → 驱动不重编 CVAL → 永久风暴）；④ DT 时钟树统一 54MHz=CNTFRQ_EL0（原 24MHz 使 ns↔tick 换算出负 delta）；⑤ DAIF sysreg 按 PSTATE[9:6] 平移（原 I 位恒 0 → preempt_schedule_irq BUG）。另补 Android init 所需 AdvSIMD：跨向量 UADDLV/SADDLV/UMAXV/UMINV…、成对 SADDLP/UADDLP/SADALP/UADALP、浮点 FADDP/FMAX*/FMIN* across、ZIP/UZP/TRN、MOV/UMOV/SMOV 元素、UMULL/UMLAL/SMULL/SMLAL。
+- **推进**：ACK 串口越过 console/ttyAMA0、`[0.38…]` 时间戳、scheduler tick/RCU、initramfs 解压、`Freeing unused kernel memory`、`Run /init as init process`、`random: crng init done`、**`init: init first stage started!`**；随后 EL0 数据访存 MEM_FAULT（err=3，pc=EL0 VA，待取证）。日志 `build/w14-mul.log`/`w14-fault.log`。
+- **追加修复（回归中发现）**：IRQ/FIQ 注入向量恒取 VBAR+0x280/+0x200，EL0 来中断应走 +0x480/+0x400；Debian 因此在本应进入用户态时于 `__hrtimer_run_queues+0x28` err=3。按来源 EL 选择向量后恢复。双向单测 `test_irq_vector_lower_el_w14`。
+- **回归**：`make check`/`make boottest`/`make android_check`/stress RC=0（最终复跑见 `build/w15-*`）；Debian 真核 `err=0`、5 条 L4-REAL-USERLAND（`build/w14-debian-vecfix.log`；对照修复前带比较器时 err=3）。单元 failures=0（新增 PPI/SP804-t1/DAIF/SIMD across/向量选择双向单测）。
+- **工具**：`tools/diag_l4b_time.c`（PC 环形采样+符号化直方图+里程碑快照+MMIO/异常/信号取证）；`tests/test_core.c::test_arch_timer_ppi_w14 / test_sp804_t1_layout_w14 / test_simd_across_w14`。
+- **下一阻塞**：Android init 用户态 EL0 数据访问 MEM_FAULT；继续用同一探针的 EL0 同步异常/ fault_addr 取证闭环。

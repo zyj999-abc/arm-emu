@@ -46,6 +46,10 @@ enum {
     ARMEMU_IRQ_UART0         = 33,
     ARMEMU_IRQ_TIMER0        = 36,
     ARMEMU_IRQ_TIMER1        = 37,
+    /* ARM generic timer PPIs：DT /timer PPI hwirq=14(phys)/11(virt)，
+     * GIC 全局号 = 16 + PPI 号 → 30/27（波14 实测 ISENABLER0 bit30 被置） */
+    ARMEMU_IRQ_ARCH_TIMER_PHYS = 30,
+    ARMEMU_IRQ_ARCH_TIMER_VIRT = 27,
     ARMEMU_IRQ_VIRTIO_NET    = 48,   /* SPI16，DTB hwirq=16 */
     ARMEMU_IRQ_VIRTIO_BLK    = 49,   /* SPI17 */
     ARMEMU_IRQ_VIRTIO_CONSOLE= 50,   /* SPI18 */

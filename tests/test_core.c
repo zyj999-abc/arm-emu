@@ -1384,7 +1384,7 @@ static void test_arch_timer(void) {
     emit(&p, 0xD538E100u | 4u);            /* mrs x4, cntkctl_el1 */
     emit_exit(&p);
     run_prog(e, &p, 1);
-    CHECK(emu64_reg(e, 1) == 0x2001ull, "cntp_ctl_el0 读写回环");
+    CHECK(emu64_reg(e, 1) == 0x2005ull, "cntp_ctl_el0 读回含 ISTATUS(bit2，cval=0 已到期)");
     CHECK(emu64_reg(e, 2) == 0x1234BEEFull, "cntp_cval_el0 读写回环");
     CHECK(emu64_reg(e, 3) == 0, "cntp_ctl_el0 清 ENABLE（shutdown 路径）");
     CHECK(emu64_reg(e, 4) == 3, "cntkctl_el1 读写回环");
@@ -4265,6 +4265,283 @@ static void test_va_bits_walk(void) {
     emu64_free(e);
 }
 
+
+/* 波14：ARM generic timer 比较器 → GIC PPI 电平 + CTL.ISTATUS 只读语义 */
+static void test_arch_timer_ppi_w14(void) {
+    printf("== test_arch_timer_ppi_w14\n");
+    uint64_t v = 0;
+
+    /* 正向：CVAL=cntpct+64，使能，执行足够多指令后 PPI30 pending 置位 */
+    emu64 *e = mk();
+    armemu_machine *m = armemu_machine_default(e);
+    e->daif = 0x2;                       /* 屏蔽 IRQ，避免异常投递干扰 */
+    prog p = {0};
+    emit(&p, mrs_x(0, 0xD53BE020u));     /* mrs x0, cntpct_el0 */
+    emit(&p, 0x91010000u);               /* add x0,x0,#64 */
+    emit(&p, 0xD51BE240u);               /* msr cntp_cval_el0, x0 */
+    emit(&p, 0x52800021u);               /* mov w1,#1 */
+    emit(&p, 0xD51BE221u);               /* msr cntp_ctl_el0, w1（ENABLE） */
+    for (int i = 0; i < 200; i++) emit(&p, 0xD503201Fu);   /* nop */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(armemu_machine_dbg(m, "gic.pending.0", &v) == 0 && (v & (1u << 30)),
+          "比较器到期 → PPI30 pending 置位（内核 tick 中断源）");
+
+    /* 反向一：IMASK(bit1) 置位时到期不拉中断 */
+    emu64 *e2 = mk();
+    armemu_machine *m2 = armemu_machine_default(e2);
+    e2->daif = 0x2;
+    prog q = {0};
+    emit(&q, mrs_x(0, 0xD53BE020u));
+    emit(&q, 0x91000400u);               /* add x0,x0,#1 */
+    emit(&q, 0xD51BE240u);               /* cval = now+1 */
+    emit(&q, 0x52800041u);               /* mov w1,#2 */
+    emit(&q, 0xD51BE221u);               /* msr cntp_ctl_el0 = IMASK */
+    for (int i = 0; i < 50; i++) emit(&q, 0xD503201Fu);
+    emit_exit(&q);
+    run_prog(e2, &q, 1);
+    CHECK(armemu_machine_dbg(m2, "gic.pending.0", &v) == 0 && !(v & (1u << 30)),
+          "反向：IMASK 置位时到期不拉 PPI");
+    emu64_free(e2); armemu_machine_free(m2);
+
+    /* 反向二：禁用定时器清除 pending；且 CTL.ISTATUS 随比较器状态读写 */
+    emu64 *e3 = mk();
+    armemu_machine *m3 = armemu_machine_default(e3);
+    e3->daif = 0x2;
+    prog r = {0};
+    emit(&r, mrs_x(0, 0xD53BE020u));
+    emit(&r, 0x91010000u);               /* cval = now+64 */
+    emit(&r, 0xD51BE240u);
+    emit(&r, 0x52800021u);
+    emit(&r, 0xD51BE221u);               /* enable */
+    for (int i = 0; i < 200; i++) emit(&r, 0xD503201Fu);
+    emit(&r, 0xD53BE220u | 1u);          /* mrs x1, cntp_ctl_el0（应含 ISTATUS） */
+    emit(&r, movz(1, 0, 0, 0));
+    emit(&r, 0xD51BE220u);               /* msr cntp_ctl_el0, xzr（disable） */
+    for (int i = 0; i < 10; i++) emit(&r, 0xD503201Fu);
+    emit_exit(&r);
+    run_prog(e3, &r, 1);
+    CHECK((emu64_reg(e3, 1) & 4u) != 0, "CTL.ISTATUS=比较器到期状态（bit2）");
+    CHECK(armemu_machine_dbg(m3, "gic.pending.0", &v) == 0 && !(v & (1u << 30)),
+          "反向：禁用定时器后 PPI pending 清除");
+    emu64_free(e3); armemu_machine_free(m3);
+
+    /* DAIF 系统寄存器按 PSTATE 位 [9:6] 平移（I=0x80） */
+    prog d = {0};
+    emit(&d, movz(1, 0, 0x80, 0));       /* x0 = I 位（架构位置） */
+    emit(&d, 0xD51B4220u);               /* msr daif, x0 */
+    emit(&d, 0xD53B4220u | 1u);          /* mrs x1, daif */
+    emit_exit(&d);
+    run_prog(e, &d, 1);
+    CHECK(emu64_reg(e, 1) == 0x80ull, "MRS daif 返回 PSTATE 位置（I=0x80）");
+    CHECK((emu64_daif(e) & 0xF) == 0x2, "MSR daif 写入映射回内部 I 位");
+
+    emu64_free(e); armemu_machine_free(m);
+}
+
+/* 波14：SP804 第二定时器位于 +0x20（timer-sp.h TIMER_2_BASE），非旧模型 +0x100 */
+static void test_sp804_t1_layout_w14(void) {
+    printf("== test_sp804_t1_layout_w14\n");
+    emu64 *e = mk();
+    armemu_machine *m = armemu_machine_default(e);
+    uint64_t v = 0;
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x0A00, 1));
+    emit(&p, movk(1, 21, 0x4000, 0));    /* x21 = 0x0A00_4000 */
+    emit(&p, 0x52820002u);               /* w2 = 0x1000 */
+    emit(&p, 0xB90022A2u);               /* str w2,[x21,#0x20] t1 LOAD */
+    emit(&p, 0x52801C02u);               /* w2 = 0xE0 */
+    emit(&p, 0xB9002AA2u);               /* str w2,[x21,#0x28] t1 CTRL */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(armemu_machine_dbg(m, "t1.load", &v) == 0 && v == 0x1000u,
+          "SP804 t1 LOAD @+0x20 写入生效");
+    CHECK(armemu_machine_dbg(m, "t1.control", &v) == 0 && v == 0xE0u,
+          "SP804 t1 CTRL @+0x28 写入生效");
+    /* 反向：t1 与 t0 是独立定时器（写 t1 不得影响 t0） */
+    CHECK(armemu_machine_dbg(m, "t0.load", &v) == 0 && v == 0u,
+          "反向：写 t1 寄存器不影响 t0.load");
+    CHECK(armemu_machine_dbg(m, "t0.control", &v) == 0 && v == 0u,
+          "反向：写 t1 寄存器不影响 t0.control");
+    armemu_machine_free(m);
+    emu64_free(e);
+}
+
+
+/* 波14：跨向量长加/最值（Android init bionic uaddlv h0,v0.8b=0x2E303800
+ * 未实现 → EL0 undef → SIGILL → init 被杀）。clang 基准编码逐项对拍。 */
+static void test_simd_across_w14(void) {
+    printf("== test_simd_across_w14\n");
+    /* UADDLV h1,v0.8b：字节和零扩展 */
+    {
+        uint8_t b[8] = {1,2,3,4,5,6,7,250};   /* sum=276 */
+        emu64 *e = mk(); memcpy(e->fregs[0], b, 8);
+        prog p = {0}; emit(&p, 0x2E303801u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[1][0] == 0x16 && e->fregs[1][1] == 0x01,
+              "UADDLV h1,v0.8b = 278（零扩展，高 64 位清零）");
+        CHECK(e->fregs[1][2] == 0 && e->fregs[1][15] == 0,
+              "UADDLV 目的寄存器上半清零");
+        emu64_free(e);
+    }
+
+    /* SADDLV s1,v0.4h：半字符号扩展求和 (1 + (-1) + 2 + (-2) = 0) */
+    {
+        emu64 *e = mk();
+        uint16_t h[4] = {1, 0xFFFF, 2, 0xFFFE};
+        memcpy(e->fregs[0], h, 8);
+        prog p = {0}; emit(&p, 0x0E703801u); emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t s; memcpy(&s, e->fregs[1], 4);
+        CHECK(s == 0, "SADDLV s1,v0.4h 符号扩展求和");
+        emu64_free(e);
+    }
+
+    /* UMAXV b1,v0.8b */
+    {
+        emu64 *e = mk();
+        uint8_t bb[8] = {3, 9, 1, 200, 7, 8, 9, 10};
+        memcpy(e->fregs[0], bb, 8);
+        prog p = {0}; emit(&p, 0x2E30A801u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[1][0] == 200, "UMAXV b1,v0.8b = 200");
+        emu64_free(e);
+    }
+    /* SMINV h1,v0.4h：有符号最小值 */
+    {
+        emu64 *e = mk();
+        uint16_t h[4] = {5, 0xFFFF /*-1*/, 3, 0x8000 /*-32768*/};
+        memcpy(e->fregs[0], h, 8);
+        prog p = {0}; emit(&p, 0x0E71A801u); emit_exit(&p); run_prog(e, &p, 1);
+        uint16_t got; memcpy(&got, e->fregs[1], 2);
+        CHECK(got == 0x8000, "SMINV h1,v0.4h = -32768（有符号比较）");
+        emu64_free(e);
+    }
+    /* UADDLP v1.4h,v0.8b（Q=0：8 字节→4 个半字成对零扩展和） */
+    {
+        emu64 *e = mk();
+        uint8_t b[8] = {1,2,3,4,5,6,7,8};
+        memcpy(e->fregs[0], b, 8);
+        prog p = {0}; emit(&p, 0x2E202801u); emit_exit(&p); run_prog(e, &p, 1);
+        uint16_t got[4]; memcpy(got, e->fregs[1], 8);
+        CHECK(got[0]==3 && got[1]==7 && got[2]==11 && got[3]==15,
+              "UADDLP v1.4h,v0.8b 成对零扩展和");
+        CHECK(e->fregs[1][8] == 0 && e->fregs[1][15] == 0, "UADDLP 高位清零");
+        emu64_free(e);
+    }
+    /* FADDP s1,v0.2s 标量跨一对浮点加 */
+    {
+        emu64 *e = mk();
+        float f[2] = {1.5f, 2.25f};
+        memcpy(e->fregs[0], f, 8);
+        prog p = {0}; emit(&p, 0x7E30D801u); emit_exit(&p); run_prog(e, &p, 1);
+        float r; memcpy(&r, e->fregs[1], 4);
+        CHECK(r == 3.75f, "FADDP s1,v0.2s = 3.75f");
+        emu64_free(e);
+    }
+
+    /* UZP1/TRN1 语义（unicorn 基准逐字节对拍） */
+    {
+        uint8_t qn[16], qm[16];
+        for (int i = 0; i < 16; i++) { qn[i] = i + 1; qm[i] = 0x80 + i; }
+        emu64 *e = mk();
+        memcpy(e->fregs[2], qn, 16); memcpy(e->fregs[3], qm, 16);
+        prog p = {0}; emit(&p, 0x4E031844u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(memcmp(e->fregs[4],
+              "\x01\x03\x05\x07\x09\x0b\x0d\x0f\x80\x82\x84\x86\x88\x8a\x8c\x8e", 16) == 0,
+              "UZP1 v4.16b,v2,v3 与基准一致");
+        memcpy(e->fregs[2], qn, 16); memcpy(e->fregs[3], qm, 16);
+        prog q = {0}; emit(&q, 0x4E032844u); emit_exit(&q); run_prog(e, &q, 1);
+        CHECK(memcmp(e->fregs[4],
+              "\x01\x80\x03\x82\x05\x84\x07\x86\x09\x88\x0b\x8a\x0d\x8c\x0f\x8e", 16) == 0,
+              "TRN1 v4.16b,v2,v3 与基准一致");
+        emu64_free(e);
+    }
+
+    /* MOV/UMOV/SMOV 向量元素 <-> 通用寄存器（clang/unicorn 编码基准） */
+    {
+        emu64 *e = mk();
+        e->x[1] = 0x1122334455667788ull;
+        memset(e->fregs[3], 0xAA, 16);
+        prog p = {0}; emit(&p, 0x4E181C23u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(memcmp(e->fregs[3] + 8, "\x88\x77\x66\x55\x44\x33\x22\x11", 8) == 0 &&
+              e->fregs[3][0] == 0xAA,
+              "MOV v3.d[1],x1 写入元素、其余 lane 不变");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        uint32_t w[4] = {0x11111111, 0x22222222, 0x33333333, 0x44444444};
+        memcpy(e->fregs[9], w, 16);
+        prog p = {0}; emit(&p, 0x0E0C3D28u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 8) == 0x22222222u, "UMOV w8,v9.s[1] 零扩展");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        e->fregs[13][0] = 0x80;               /* -128 */
+        prog p = {0}; emit(&p, 0x0E012DACu); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 12) == 0xFFFFFF80u, "SMOV w12,v13.b[0] 符号扩展");
+        emu64_free(e);
+    }
+
+    /* UMLAL/UMULL 长乘加（clang/unicorn 编码基准） */
+    {
+        emu64 *e = mk();
+        int32_t a[4] = {1, 2, 3, 4}, b[4] = {5, 6, 7, 8};
+        memcpy(e->fregs[2], a, 16); memcpy(e->fregs[3], b, 16);
+        int64_t init[2] = {100, 200};
+        memcpy(e->fregs[0], init, 16);
+        prog p = {0}; emit(&p, 0x2EA38040u); emit_exit(&p); run_prog(e, &p, 1);
+        int64_t got[2]; memcpy(got, e->fregs[0], 16);
+        CHECK(got[0] == 105 && got[1] == 212,
+              "UMLAL v0.2d,v2.2s,v3.2s 乘加（含累加）");
+        memcpy(e->fregs[2], a, 16); memcpy(e->fregs[3], b, 16);
+        prog q = {0}; emit(&q, 0x2EA3C040u); emit_exit(&q); run_prog(e, &q, 1);
+        memcpy(got, e->fregs[0], 16);
+        CHECK(got[0] == 5 && got[1] == 12, "UMULL v0.2d,v2.2s,v3.2s");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        int16_t a[4] = {-1, -2, 3, 4}, b[4] = {5, 6, -7, -8};
+        memcpy(e->fregs[2], a, 8); memcpy(e->fregs[3], b, 8);
+        prog p = {0}; emit(&p, 0x0E63C040u); emit_exit(&p); run_prog(e, &p, 1);
+        int32_t got[4]; memcpy(got, e->fregs[0], 16);
+        CHECK(got[0] == -5 && got[1] == -12 && got[2] == -21 && got[3] == -32,
+              "SMULL v0.4s,v2.4h,v3.4h 有符号长乘");
+        emu64_free(e);
+    }
+
+    /* Q=1：UADDLV s1,v0.16b 全 16 字节 */
+    {
+        emu64 *e = mk();
+        for (int i = 0; i < 16; i++) e->fregs[0][i] = (uint8_t)(i + 1);
+        prog p = {0}; emit(&p, 0x6E303801u); emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t s; memcpy(&s, e->fregs[1], 4);
+        CHECK(s == 136, "UADLV s1,v0.16b（Q=1）= 136");
+        CHECK(e->fregs[1][4] == 0 && e->fregs[1][15] == 0, "Q=1 目的高位清零");
+        emu64_free(e);
+    }
+}
+
+
+/* 波14：IRQ/FIQ 进入向量按来源 EL 选择（EL0 来中断走 +0x480/+0x400） */
+static void test_irq_vector_lower_el_w14(void) {
+    printf("== test_irq_vector_lower_el_w14\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, 0xD503201Fu);          /* nop */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    e->el = 0; e->vbar_el1 = 0x5000; e->daif = 0; e->irq_pending = 1;
+    emu64_run(e, ENTRY, 1);
+    CHECK(e->pc == 0x5480ull, "EL0 来 IRQ → VBAR+0x480（低 EL A64 IRQ 入口）");
+    e->el = 1; e->vbar_el1 = 0x5000; e->daif = 0; e->fiq_pending = 1;
+    emu64_run(e, ENTRY, 1);
+    CHECK(e->pc == 0x5200ull, "EL1 来 FIQ → VBAR+0x200（当前 EL FIQ 入口）");
+    e->el = 0; e->vbar_el1 = 0x5000; e->daif = 0; e->fiq_pending = 1;
+    emu64_run(e, ENTRY, 1);
+    CHECK(e->pc == 0x5400ull, "EL0 来 FIQ → VBAR+0x400（低 EL A64 FIQ 入口）");
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_jit_infra();
@@ -4292,6 +4569,10 @@ int main(void) {
     test_semihost();
     test_sysreg();
     test_arch_timer();
+    test_arch_timer_ppi_w14();
+    test_sp804_t1_layout_w14();
+    test_simd_across_w14();
+    test_irq_vector_lower_el_w14();
     test_ro_sysregs();
     test_l32b_boot_insns();
     test_illegal();
