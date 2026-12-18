@@ -13,7 +13,7 @@
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
-| L4b-3 init/早期用户态 | **PARTIAL（波14）** | 内核已启动 `Run /init`、`random: crng init done`、`init: init first stage started!`；随后 EL0 数据访存 MEM_FAULT（详见 §11） |
+| L4b-3 init/早期用户态 | **PARTIAL（波24）** | 第一/第二阶段均启动：`init first/second stage started!`、SELinux enforcing、property 初始化（`ro.build.fingerprint`）、vendor_init/ueventd/apexd 拉起；波24 清除两级 SIGILL（缺 UMIN/MVN/XTN，见 §21），5e9 cycles 无 panic；下一阻塞＝ueventd 内核 spurious translation fault 活锁 + vdb 根未打 SELinux 标签 |
 | L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
 | L4b-4 virtio-blk + /system 挂载 | **PASS（波17，见 §14）** | slot1 `0x0A00_0200` virtio-blk 真核识别：Android GSI `[vda] 4023080×512B` 且 `EXT4-fs (vda): mounted filesystem`（FirstStageMount fatal 消失）；Debian `[vda] 16384×512B`。下一阻塞：clear_user 遍历失败未注入数据中止 → err=3 |
 
@@ -1384,3 +1384,141 @@ build/w23-sigill{4,5}.err          # SIGILL 现场/页表逐级
   其它依赖标签的程序（如 `restorecon`、`ueventd` 后续逻辑）可能再暴露同类缺口。
 - **SIGILL 未定位到指令级根因**：仅给到 panic 点现场与排除项，见 §20.4。
 - 波22 遗留回归已在本波补齐（§20.5）。
+
+---
+
+## 21. 波24：定位并清除 init 早期 SIGILL（缺 UMIN / MVN / XTN）（本波）
+
+### 21.1 结论（先定性）
+
+- **根因（第一现场实证）**：波23 §20.4 的 `panic exitcode=0x4` 源于模拟器**未实现
+  AdvSIMD `UMIN`（vector）族**。修正探针后在 EL0 undef 注入的第一现场取到：
+  - `ELR=0x7ff2b87280`、`ESR=0x2a16c00`（EC=0、IL=1）、`SPSR=0x80000000`（EL0t）、
+    `FAR=0x7ff2b86d40`、`cur_insn=0x2ea16c00`；
+  - 该 VA 在注入时刻的 PA=`0x7c2c7280`，处字节 `00 6c a1 2e`
+    ＝ `umin v0.2s,v0.2s,v1.2s`（clang 编码基准逐条对拍一致）。
+  证据：`build/w24-sigill.err`（首行 + pre-el0 环）。
+- **波23 探针"全程未捕获 undef 注入"是探针缺陷，不是证据缺失**（两处）：
+  ① 用户地址上界写成 `0x8000_0000`（4GiB），而 Android 用户映射在
+     `0x7ff2_b87280`/`0x7ff7_xxxxxx`（~548GiB），条件恒假；
+  ② core 的 EL0 undef 注入路径当时不回调 `step_hook`，探针只能看到内核向量
+     执行后的状态，`cur_insn` 已被向量首指令覆盖、故障编码丢失。
+     core 已在两条 undef 注入路径补 `step_hook` 回调（r24b），并在
+     `tools/diag_w24_sigill.c` 修正上界为规范低半 `< 0x8000_0000_0000`。
+- **panic 时 TTBR0 遍历为 0 ≠ 取指故障（澄清 §20.4 困惑）**：
+  注入时刻 `TTBR0=0x4000043d4000`，按 `&0xFFFFFFFFF000` 得有效根表
+  `0x43d40000`，页表映射存在、取指成功后才因非法编码注入 undef；
+  而打印 panic 时 `TTBR0` 已是另一 mm（上下文切换所致），故**事后**按 panic 点
+  页表遍历 ELR/FAR 才得到 0——用错时间点的页表，不是模拟器不映射。
+- **修复 1（本波主体）**：`core/arm64.c` 新增 SMIN/UMAX/SMAX/UMIN（3-same
+  opcode 01100/01101；mask `0x9F20FC00`，base `0x0E206400`(MAX)/
+  `0x0E206C00`(MIN)；U=b29、size=b23:22 仅 B/H/S、Q 选 8/16 lane，
+  逐 lane 有/无符号最值，Q=0 高 64 位清零）。
+  双向单测 `test_simd_min_max_vec`；armemu vs Unicorn vs Python 参考差分
+  **288/288**（`tools/w24_simd_diff.py`，8 族×随机 lane）。
+- **推进（实测）**：修 UMIN 后重跑，init 越过首个 SIGILL，进入**第二阶段**：
+  `init: init second stage started!`（L266）、property 初始化
+  （`Setting property 'ro.build.fingerprint' ...` L275）、
+  vendor_init/ueventd/apexd 相继启动（L276/L280/L282）；
+  随后在 **init 自身** `0x555565bf64`（init-sys 文件偏移 `0x10bf64`）遇
+  `mvn v0.16b,v0.16b`=`0x6E205800` → 新 EL0 undef → SIGILL
+  （`build/w24-sigill2.err`：`ELR=555565bf64 insn=6e205800 ESR=2205800`）。
+- **修复 2（紧随路径）**：新增 MVN/NOT（vector，U=1，仅 .8b/.16b）与
+  XTN/XTN2（narrowing；Q=0 写低半清零高半、Q=1 写高半保留低半），
+  双向单测 `test_simd_mvn_xtn`；Unicorn 差分 **160/160**（`tools/w24_simd_diff.py`）。
+- **再推进（实测）**：修 MVN/XTN 后 **5e9 cycles 全程无 EL0 undef/panic**
+  （`build/w24-sigill4.err`: `[w24-sigill] no-hit rc=1 err=0 cycles=4996712048 nev=0`）；
+  串口停在 guest 39.34s 的内核 spurious translation fault 活锁（非 ISA、非 panic，
+  见 §21.4）。**SIGILL 已清除。**
+
+### 21.2 取证与定性证据链（实测）
+
+| 环节 | 命令 | 关键输出 |
+|---|---|---|
+| 第一现场 | `ARMEMU_DIAG=1 ./build/diag_w24_sigill_o3 <boot> <vendor> <init> <disk> <disk2>` | `build/w24-sigill.err`：`insn=2ea16c00`、`elr_pa=7c2c7280 bytes=006ca12e…`、pre-el0 末段 `…→7ff2b87280` |
+| 编码确认 | `clang --target=aarch64-linux-gnu -c build/w24_test_enc.S` + capstone | `2ea16c00 umin v0.2s, v0.2s, v1.2s` |
+| 页表澄清 | 同探针（注入时刻遍历） | `ttbr0=4000043d4000` → 根 `0x43d40000`，`elr_ok=1` |
+| 修后推进 | `python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img --vendor-boot build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img --disk2 build/android/vendor.img --max 5000000000 --out build/w24-android-run.log` | 摘要 `cycles=4996712048, err=0, serial_sha256=dbd643e4…f131`；L266/L275/L280/L282 |
+| 第二 SIGILL | 同上（修 UMIN 后、未修 MVN 的一次） | `build/w24-sigill2.err`：`ELR=555565bf64 insn=6e205800`，init 文本命中 `init-sys` 偏移 `0x10bf64` |
+| 5e9 无阻塞 | `./build/diag_w24_sigill_o3 … 5000000000` | `build/w24-sigill4.err`：`no-hit rc=1 err=0 cycles=4996712048 nev=0` |
+
+【推断】MVN/XTN 是本函数（init 内 `cmeq/mvn/xtn/umaxv` 向量比较序列）后续
+必经指令，故一并修复；其余缺口未执行到，不做"已定位"表述。
+
+### 21.3 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | **0** | test_core failures=0；asm **51/51**；fpvec **941/941**；enc **53/53**；memguard=0；SELFTEST PASS；ANDROID BOOTIMG PASS | `build/w24-make-check.log`（含 `RC=0`） |
+| `make diff` | 0 | 含于 make check：asm 51/51、fpvec 941/941 无回退 | 同上 |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w24-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w24-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w24-stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；去 printk 时间戳归一化串口与基线 `build/w17-debian-stock.log` 逐行一致 | `build/w24-debian-run.log`、`build/w24-debian-compare.txt` |
+
+单元测试：`tests/test_core.c::test_simd_min_max_vec`（10 项）、
+`test_simd_mvn_xtn`（8 项）全绿；Unicorn 差分见 §21.1。
+
+### 21.4 新阻塞定性（非 SIGILL）
+
+- 串口停在 guest `[39.334] T55 Ignoring spurious kernel translation fault at
+  virtual address fffead242fcb8bbf` 无限循环；模拟器侧同时刷
+  `[armemu] kernel WARN (bug_table flags=0x909): brk #0x800 at pc=0xffffffc008042bb8, continuing`。
+- 符号解析（`build/w13-ack-system.map`）：PC 落在 `__do_kernel_fault`
+  （`0xffffffc0080429c8`）与 `mmap_read_unlock`（`0xffffffc008042c80`）之间。
+  FAR=`0xfffead242fcb8bbf` 在 VA_BITS=39 下既非低半也非高半 canonical。
+- **性质**：进程为 ueventd（pid 55，`comm="ueventd"`），无 EL0 undef 注入
+  （探针 nev=0），故**不是 ISA 缺口**；疑内核态访问了被破坏/带 tag 的指针，
+  或模拟器某访存/异常路径与内核 spurious-fault 语义交互产生活锁。
+  另并行暴露 SELinux AVC：`denied { search } name="/" dev="vdb"
+  tcontext=u:object_r:unlabeled:s0`（vendor_init/ueventd/apexd），
+  即自建 vendor 镜像根未打 `file_contexts` 标签——策略/标签层问题，需下波处理。
+- **下一实验设计**：在内核 `do_page_fault`/`__do_kernel_fault` 入口探针抓
+  ESR/FAR/faulting PC 与写回该 FAR 的寄存器来源（`diag_w24_sigill` 的
+  mem_hook 盯 FAR 值写入者）；并先用 `plat_file_contexts` 给 vdb 根标签收掉 AVC，
+  判断活锁是否随标签修复消失。
+
+### 21.5 已知 ISA 缺口清单（init.text 静态扫描，【实测生成、非已执行】）
+
+扫描器（`tools/scan_text_illegal.py`，对 `init-sys` .text 全部唯一 32bit 词逐条在
+MMU-off/EL1 下跑一步，取 `ARMEMU_ERR_ILLEGAL_INSN`，capstone 反汇编归类）：
+`unique words 109621 illegal mnemonics 58`（修 mvn/xtn 后计数）。
+主要未实现族（出现次数/示例编码）：
+
+| 族 | 示例 | 说明 |
+|---|---|---|
+| fcsel | `0x1e6c4d00` ×8 | FP 条件选择 |
+| uaddw/uaddw2 | `0x2ea21000` ×多 | 加宽加（W 形式） |
+| cmhi | `0x6ea13441` ×多 | 向量无符号大于比较 |
+| cmtst | `0x4ea58ca5` | 向量按位与非零测试 |
+| uqsub | `0x6e612c42` | 饱和减 |
+| ucvtf | `0x7e21d821` | 无符号 int→FP |
+| neg(vector) | `0x6ee0ba94` | 向量取负 |
+| ld4 | `0x4c400140` | 结构加载 |
+| fmax/fmin(reg) | `0x1e604829` | FP 最值 |
+| ldadd/ldaddal | `0xf8200020` | 原子内存操作 |
+
+完整表见 `build/w24-init-gap-scan.txt`。**注意**：线性反汇编会包含嵌入
+数据/冷路径，此清单只表示"存在未实现编码"，不代表引导已执行到。
+
+### 21.6 工具/文件
+
+```
+tools/diag_w24_sigill.c        # 本波新增：修波23 探针两盲点 + 注入时刻字节/页表快照
+build/w24-sigill.err           # 第一 SIGILL 第一现场（UMIN）
+build/w24-sigill2.err          # 修 UMIN 后的第二 SIGILL（MVN）
+build/w24-sigill4.err          # 修 MVN/XTN 后 5e9 cycles 无 hit
+build/w24-android-run.log      # 推进全量串口（second stage/property/services/WARN 活锁）
+build/w24-init-gap-scan.txt    # init.text 未实现编码静态清单
+build/w24-{make-check,boottest,android-check,stress}.log
+build/w24-debian-{run.log,compare.txt}
+```
+
+### 21.7 风险/欠账
+
+- **MVN/XTN 属"推进时顺带修复"**，非波23 原 SIGILL；若后续发现其编码族边界
+  （如 U=1 且 size≠0 的未分配组合）仍有遗漏，以 Unicorn 差分为准补齐。
+- **probe 的 undef 检测仅在 hook 回调时采样**；注入后立即回调已保证不被向量首指令
+  覆盖，但未来新增其它注入路径时须沿用同一模式。
+- **vdb 根标签缺失**未在本波修复（不属 SIGILL 范畴），继续阻断 ueventd/apexd。
+- 新阻塞（spurious translation fault 活锁）未定位到指令级根因，不做虚构。

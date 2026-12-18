@@ -681,3 +681,35 @@
 - **风险/欠账**：kernel 域对 tmpfs 权限放宽仅限模拟器环境（真实设备有 devtmpfs+
   ueventd restorecon）；/dev 节点仍无 null_device 标签，后续程序可能再暴露同类缺口；
   SIGILL 未定位到指令级根因（不虚构）。详见 L4B-STATUS §20。
+
+## 16. 波24 L4b 状态（2026-12-18）
+
+- **SIGILL 根因（第一现场实证）**：缺 AdvSIMD `UMIN`（vector）。修正探针两盲点
+  （用户地址上界误写 `0x8000_0000`；undef 注入后 core 不回调 step_hook）后，
+  在注入第一现场取到 `ELR=0x7ff2b87280 ESR=0x2a16c00 cur_insn=0x2ea16c00`，
+  PA `0x7c2c7280` 字节 `00 6ca12e` = `umin v0.2s,v0.2s,v1.2s`
+  （`build/w24-sigill.err`）。§20.4 的"未捕获 undef"系探针缺陷；panic 时按
+  已切换的 TTBR0 遍历才得 0，非取指故障。
+- **修复**：`core/arm64.c` 新增 SMIN/UMAX/SMAX/UMIN（mask `0x9F20FC00`，
+  base `0x0E206400/0x0E206C00`）；双向单测 + Unicorn 差分 **288/288**。
+  修后 init 进入第二阶段并到 property 初始化；随后在 init 自身
+  `0x10bf64` 遇 `mvn v0.16b`=`0x6E205800` 再 SIGILL，遂补 MVN/NOT +
+  XTN/XTN2（Unicorn **160/160**）。`core` 同时补 undef 注入后的 step_hook 回调。
+- **推进**：修 MVN/XTN 后 **5e9 cycles 无 undef/panic**
+  （`build/w24-sigill4.err`: `cycles=4996712048 nev=0`）；串口实测
+  `init second stage started!`、`ro.build.fingerprint` property、
+  vendor_init/ueventd/apexd 启动（`build/w24-android-run.log` L266/L275/L280/L282）。
+- **新阻塞（非 SIGILL，未定位）**：ueventd(pid55) 在内核 `__do_kernel_fault`
+  （pc `0xffffffc008042bb8`）对非规范 VA `0xfffead242fcb8bbf` 反复
+  "Ignoring spurious kernel translation fault" 活锁（guest 39.34s 停住）；
+  并行 AVC：`denied { search } name="/" dev="vdb" tcontext=unlabeled`
+  （vendor 根未打 file_contexts 标签）。下一实验见 §21.4。
+- **回归**：`make check` RC=0（asm 51/51、fpvec 941/941、enc 53/53）、
+  `make boottest`/`make android_check`/stress 全 RC=0；Debian 真核
+  `--jit 0 --max 2e9` rc=1 err=0、归一化串口与基线逐行一致
+  （`build/w24-debian-{run.log,compare.txt}`）。
+- **工具/文件**：`tools/diag_w24_sigill.c`、`build/w24-sigill{,2,4}.err`、
+  `build/w24-android-run.log`、`build/w24-init-gap-scan.txt`（init.text 未实现
+  编码静态清单：fcsel/uaddw/cmhi/cmtst/uqsub/ucvtf/neg/ld4/fmax/ldadd 等）。
+- **风险/欠账**：MVN/XTN 为顺路修复；vdb 根 SELinux 标签缺失继续阻断早期服务；
+  spurious-fault 活锁未定性到指令级（不虚构）。详见 L4B-STATUS §21。

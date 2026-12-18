@@ -5822,6 +5822,91 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    /* --- AdvSIMD SMIN/UMAX/SMAX/UMIN（3-same opcode 01100/01101）---
+     * 波24：Android init bionic 实测 `umin v0.2s,v0.2s,v1.2s`=0x2EA16C00，
+     * 旧实现无此族 → EL0 undef 注入 → do_undefinstr/send_sig(SIGILL) →
+     * init kill（build/w24-sigill.err 第一现场 insn=0x2ea16c00）。
+     * 逐 lane 有/无符号最值：U=b29；opcode bits15:11=01100(MAX)/01101(MIN)；
+     * size=b23:22（B/H/S；size=11 为 .2d，最值向量无此形式 → 显式非法）；
+     * q 选 8/16 lane。clang 编码基准：
+     *   umin .2s=0x2EA16C00、umax .4h=0x2E646462、smin .8b=0x0E276CC5、
+     *   smax .16b=0x4E2A6528、smin .2s=0x0EB36E51。 */
+    if ((insn & 0x9F20FC00u) == 0x0E206400u ||
+        (insn & 0x9F20FC00u) == 0x0E206C00u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+        int q = (insn >> 30) & 1;
+        int u = (insn >> 29) & 1;
+        int is_min = ((insn >> 11) & 1) != 0;   /* 01101=MIN，01100=MAX */
+        int lb = 1 << ((insn >> 22) & 3);
+        if (lb == 8) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int nlanes = (q ? 16 : 8) / lb;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        for (int i = 0; i < nlanes; i++) {
+            uint64_t a = 0, b = 0;
+            memcpy(&a, e->fregs[rn] + i * lb, lb);
+            memcpy(&b, e->fregs[rm] + i * lb, lb);
+            int take_b;
+            if (u) {
+                take_b = is_min ? (b < a) : (b > a);
+            } else {
+                int64_t sa = lb == 1 ? (int8_t)a : lb == 2 ? (int16_t)a
+                           : lb == 4 ? (int32_t)a : (int64_t)a;
+                int64_t sb = lb == 1 ? (int8_t)b : lb == 2 ? (int16_t)b
+                           : lb == 4 ? (int32_t)b : (int64_t)b;
+                take_b = is_min ? (sb < sa) : (sb > sa);
+            }
+            uint64_t r = take_b ? b : a;
+            for (int k = 0; k < lb; k++)
+                tmp[i * lb + k] = (uint8_t)(r >> (8 * k));
+        }
+        /* D1 修复：先整寄存器清零——Q=0 时 Vd 高 64 位必须写 0 */
+        memset(e->fregs[rd], 0, 16);
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD MVN/NOT（vector，2-reg misc；U=b29=1，仅 .8b/.16b）---
+     * 波24 后续：init 自身 0x555565bf64（init-sys 文件偏移 0x10bf64）
+     * `mvn v0.16b,v0.16b`=0x6E205800 → EL0 undef → SIGILL。
+     * 与 CNT（U=0，同低 16 位 0x5800）由 b29 区分。 */
+    if ((insn & 0xBFFFFC00u) == 0x2E205800u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        int q = (insn >> 30) & 1;
+        int n = q ? 16 : 8;
+        uint8_t tmp[16];
+        for (int i = 0; i < n; i++) tmp[i] = (uint8_t)~e->fregs[rn][i];
+        memset(e->fregs[rd], 0, 16);       /* Q=0 高 64 位清零 */
+        memcpy(e->fregs[rd], tmp, n);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD XTN/XTN2（vector narrowing，2-reg misc，U=0）---
+     * 紧随 MVN 之后实测 `xtn v0.4h,v0.4s`=0x0E612800；Q=0=XTN 写低半并
+     * 清零高半，Q=1=XTN2 写高半、低半保持不变（Unicorn 对拍）。
+     * size=b23:22 为**目的** lane 宽度指数（00=B/01=H/10=S；11 未分配），
+     * 源 lane 宽度=2×目的。clang 基准：xtn .8b,.8h=0x0E212800、
+     * xtn2 .16b,.8h=0x4E212800、xtn .4h,.4s=0x0E612800。 */
+    if ((insn & 0xBF3FFC00u) == 0x0E212800u) {
+        uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+        int q = (insn >> 30) & 1;
+        int size = (insn >> 22) & 3;
+        if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int lb = 1 << size;                /* 目的 lane 字节数 */
+        int slb = lb * 2;                  /* 源 lane 字节数 */
+        int nlanes = 8 / lb;
+        uint8_t tmp[16];
+        memset(tmp, 0, 16);
+        if (q) memcpy(tmp, e->fregs[rd], 8);   /* XTN2 低半保持 */
+        for (int i = 0; i < nlanes; i++) {
+            uint64_t v = 0;
+            memcpy(&v, e->fregs[rn] + i * slb, lb);   /* 取源 lane 低 lb 字节 */
+            memcpy(tmp + (q ? 8 : 0) + i * lb, &v, lb);
+        }
+        memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
     DISP_66: dc_put(insn, 66);
     e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
     return -1;
@@ -5999,6 +6084,10 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                         e->last_err = ARMEMU_ERR_NONE;
                         take_sync_exception(e, ARMEMU_EC_UNDEF,
                                             e->cur_insn & 0x1FFFFFFu, e->pc, 1);
+                        /* r24b：与中止路径一致，注入后立刻回调取证 hook——
+                         * 否则探针只能看到异常向量执行后的状态，cur_insn 已被
+                         * 内核向量首指令覆盖，丢失故障编码（波23 SIGILL 教训）。 */
+                        if (e->step_hook) e->step_hook(e->step_hook_user);
                         continue;
                     }
                     return -1;
@@ -6040,6 +6129,8 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                 }
                 take_sync_exception(e, ARMEMU_EC_UNDEF,
                                     e->cur_insn & 0x1FFFFFFu, e->pc, 1);
+                /* r24b：注入后立即回调，保留 ELR/ESR/cur_insn 第一现场 */
+                if (e->step_hook) e->step_hook(e->step_hook_user);
                 i++;                             /* 同上：异常注入计入预算 */
                 continue;
             }

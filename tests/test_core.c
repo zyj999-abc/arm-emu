@@ -3003,6 +3003,210 @@ static void test_simd_maxp_minp(void) {
     emu64_free(e);
 }
 
+/* 波24：SMIN/UMAX/SMAX/UMIN（3-same opcode 01100/01101）。
+ * 第一现场：Android init bionic `umin v0.2s,v0.2s,v1.2s`=0x2EA16C00
+ * （build/w24-sigill.err）旧实现落 EL0 undef → SIGILL kill-init。 */
+static uint32_t ldur_q_w24(int rt, int rn, int imm9) {
+    return 0x3CC00000u | ((uint32_t)(imm9 & 0x1FF) << 12) | (rn << 5) | rt;
+}
+static uint32_t str_q_w24(int rt, int rn, uint32_t byte_off) {
+    return 0x3D800000u | ((byte_off / 16) << 10) | (rn << 5) | rt;
+}
+
+static void test_simd_min_max_vec(void) {
+    printf("== test_simd_min_max_vec\n");
+    /* v1 = 全 0xFF（每 lane 有符号 -1 / 无符号最大值），v2 = 全 0x01（1）。
+     * 逐 lane：umin=0x01，smin=0xFF，umax=0xFF，smax=0x01。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x1000, 0));        /* x1 = 模式基址 */
+    emit(&p, movz(1, 2, 0x2000, 0));        /* x2 = 结果基址 */
+    emit(&p, movz(1, 3, 0xFFFF, 0));
+    emit(&p, movk(1, 3, 0xFFFF, 1));
+    emit(&p, movk(1, 3, 0xFFFF, 2));
+    emit(&p, movk(1, 3, 0xFFFF, 3));
+    emit(&p, str_x(3, 1, 0));
+    emit(&p, str_x(3, 1, 8));
+    emit(&p, movz(1, 4, 0x0101, 0));
+    emit(&p, movk(1, 4, 0x0101, 1));
+    emit(&p, movk(1, 4, 0x0101, 2));
+    emit(&p, movk(1, 4, 0x0101, 3));
+    emit(&p, str_x(4, 1, 0x10));
+    emit(&p, str_x(4, 1, 0x18));
+    emit(&p, ldur_q_w24(1, 1, 0));          /* v1 = 0xFF.. */
+    emit(&p, ldur_q_w24(2, 1, 0x10));       /* v2 = 0x01.. */
+    /* 正向 1：四则 byte lane 有/无符号最值（clang 编码基准） */
+    emit(&p, 0x2E226C20u);                  /* umin v0.8b, v1.8b, v2.8b */
+    emit(&p, str_q_w24(0, 2, 0x00));
+    emit(&p, 0x0E226C20u);                  /* smin v0.8b, v1.8b, v2.8b */
+    emit(&p, str_q_w24(0, 2, 0x10));
+    emit(&p, 0x2E226420u);                  /* umax v0.8b, v1.8b, v2.8b */
+    emit(&p, str_q_w24(0, 2, 0x20));
+    emit(&p, 0x0E226420u);                  /* smax v0.8b, v1.8b, v2.8b */
+    emit(&p, str_q_w24(0, 2, 0x30));
+    emit(&p, ldr_x(5, 2, 0x00));
+    emit(&p, ldr_x(7, 2, 0x10));
+    emit(&p, ldr_x(9, 2, 0x20));
+    emit(&p, ldr_x(11, 2, 0x30));
+    /* 正向 2：16/32 位 lane 与 Q=1 全宽 */
+    emit(&p, 0x6EA26C20u);                  /* umin v0.4s, v1.4s, v2.4s */
+    emit(&p, str_q_w24(0, 2, 0x40));
+    emit(&p, 0x4E626C20u);                  /* smin v0.8h, v1.8h, v2.8h */
+    emit(&p, str_q_w24(0, 2, 0x50));
+    emit(&p, 0x6E626420u);                  /* umax v0.8h, v1.8h, v2.8h */
+    emit(&p, str_q_w24(0, 2, 0x60));
+    emit(&p, 0x4E226420u);                  /* smax v0.16b, v1.16b, v2.16b */
+    emit(&p, str_q_w24(0, 2, 0x70));
+    emit(&p, ldr_x(13, 2, 0x40));
+    emit(&p, ldr_x(14, 2, 0x48));
+    emit(&p, ldr_x(15, 2, 0x50));
+    emit(&p, ldr_x(16, 2, 0x58));
+    emit(&p, ldr_x(17, 2, 0x60));
+    emit(&p, ldr_x(18, 2, 0x68));
+    emit(&p, ldr_x(19, 2, 0x70));
+    emit(&p, ldr_x(20, 2, 0x78));
+    /* 正向 3：Q=0 形式 Vd 高 64 位清零（先污染 v0） */
+    emit(&p, movz(1, 6, 0xAAAA, 0));
+    emit(&p, movk(1, 6, 0xAAAA, 1));
+    emit(&p, movk(1, 6, 0xAAAA, 2));
+    emit(&p, movk(1, 6, 0xAAAA, 3));
+    emit(&p, str_x(6, 1, 0x20));
+    emit(&p, str_x(6, 1, 0x28));
+    emit(&p, ldur_q_w24(0, 1, 0x20));       /* v0 = 全 0xAA（脏） */
+    emit(&p, 0x0EA26C20u);                  /* smin v0.2s, v1.2s, v2.2s */
+    emit(&p, str_q_w24(0, 2, 0x80));
+    emit(&p, ldr_x(21, 2, 0x80));
+    emit(&p, ldr_x(22, 2, 0x88));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 5) == 0x0101010101010101ull, "umin .8b：无符号逐 lane 取小=0x01");
+    CHECK(emu64_reg(e, 7) == 0xFFFFFFFFFFFFFFFFull, "smin .8b：有符号逐 lane 取小=-1");
+    CHECK(emu64_reg(e, 9) == 0xFFFFFFFFFFFFFFFFull, "umax .8b：无符号逐 lane 取大=0xFF");
+    CHECK(emu64_reg(e, 11) == 0x0101010101010101ull, "smax .8b：有符号逐 lane 取大=0x01");
+    CHECK(emu64_reg(e, 13) == 0x0101010101010101ull &&
+          emu64_reg(e, 14) == 0x0101010101010101ull,
+          "umin .4s：32 位 lane 无符号取小（lane=0x01010101）");
+    CHECK(emu64_reg(e, 15) == 0xFFFFFFFFFFFFFFFFull &&
+          emu64_reg(e, 16) == 0xFFFFFFFFFFFFFFFFull,
+          "smin .8h：16 位 lane 有符号取小=-1");
+    CHECK(emu64_reg(e, 17) == 0xFFFFFFFFFFFFFFFFull &&
+          emu64_reg(e, 18) == 0xFFFFFFFFFFFFFFFFull,
+          "umax .8h：16 位 lane 无符号取大=0xFFFF");
+    CHECK(emu64_reg(e, 19) == 0x0101010101010101ull &&
+          emu64_reg(e, 20) == 0x0101010101010101ull,
+          "smax .16b：全宽字节 lane");
+    CHECK(emu64_reg(e, 21) == 0xFFFFFFFFFFFFFFFFull && emu64_reg(e, 22) == 0,
+          "smin .2s Q=0：低半有符号取小、高 64 位清零");
+    emu64_free(e);
+
+    /* 反向：size=11（.2d）最值向量无此形式 → 显式非法 */
+    e = mk();
+    prog q = {0};
+    emit(&q, 0x6EE26C20u);                  /* umin v0.2d, v1.2d, v2.2d（未分配） */
+    q.n -= 4;
+    emu64_load(e, q.buf, q.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "umin/smin 向量 size=11（.2d）→ 显式非法（反向）");
+    emu64_free(e);
+}
+
+/* 波24 后续：MVN/NOT（vector）与 XTN/XTN2（narrowing）——init 自身
+     * 0x10bf64 起的 `mvn v0.16b,v0.16b` / `xtn v0.4h,v0.4s` 实测编码。 */
+static void test_simd_mvn_xtn(void) {
+    printf("== test_simd_mvn_xtn\n");
+    /* v1 = aabbccddeeff0011 1122334455667788；v0 先污染 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x1000, 0));        /* x1 = 源基址 */
+    emit(&p, movz(1, 2, 0x2000, 0));        /* x2 = 脏值/结果基址 */
+    emit(&p, movz(1, 3, 0xbbaa, 0));
+    emit(&p, movk(1, 3, 0xddcc, 1));
+    emit(&p, movk(1, 3, 0xffee, 2));
+    emit(&p, movk(1, 3, 0x1100, 3));        /* x3 = 0x1100ffeeddccbbaa */
+    emit(&p, str_x(3, 1, 0));               /* [0x1000] = aabbccddeeff0011 */
+    emit(&p, movz(1, 4, 0x2211, 0));
+    emit(&p, movk(1, 4, 0x4433, 1));
+    emit(&p, movk(1, 4, 0x6655, 2));
+    emit(&p, movk(1, 4, 0x8877, 3));        /* x4 = 0x8877665544332211 */
+    emit(&p, str_x(4, 1, 8));               /* [0x1010] = 1122334455667788 */
+    emit(&p, movz(1, 6, 0xDEAD, 0));
+    emit(&p, movk(1, 6, 0xBEEF, 1));
+    emit(&p, movk(1, 6, 0xCAFE, 2));
+    emit(&p, movk(1, 6, 0xBABE, 3));        /* x6 = 0xBABECAFEBEEFDEAD */
+    emit(&p, str_x(6, 2, 0));
+    emit(&p, str_x(6, 2, 8));               /* [0x2000] = deadbeefcafebabe 0102030405060708? */
+    emit(&p, movz(1, 7, 0x0102, 0));
+    emit(&p, movk(1, 7, 0x0304, 1));
+    emit(&p, movk(1, 7, 0x0506, 2));
+    emit(&p, movk(1, 7, 0x0708, 3));
+    emit(&p, str_x(7, 2, 0x10));
+    emit(&p, str_x(7, 2, 0x18));
+    emit(&p, ldur_q_w24(1, 1, 0));          /* v1 = 源 */
+    emit(&p, ldur_q_w24(0, 2, 0));          /* v0 = 脏 */
+    emit(&p, 0x6E205820u);                  /* mvn v0.16b, v1.16b */
+    emit(&p, str_q_w24(0, 2, 0x20));
+    emit(&p, ldur_q_w24(0, 2, 0));          /* 重置 v0 脏 */
+    emit(&p, 0x2E205820u);                  /* mvn v0.8b, v1.8b（Q=0） */
+    emit(&p, str_q_w24(0, 2, 0x30));
+    emit(&p, ldur_q_w24(0, 2, 0));
+    emit(&p, 0x0E212820u);                  /* xtn v0.8b, v1.8h */
+    emit(&p, str_q_w24(0, 2, 0x40));
+    emit(&p, ldur_q_w24(0, 2, 0));
+    emit(&p, 0x4E212820u);                  /* xtn2 v0.16b, v1.8h（低半保持） */
+    emit(&p, str_q_w24(0, 2, 0x50));
+    emit(&p, ldur_q_w24(0, 2, 0));
+    emit(&p, 0x0E612820u);                  /* xtn v0.4h, v1.4s */
+    emit(&p, str_q_w24(0, 2, 0x60));
+    emit(&p, ldur_q_w24(0, 2, 0));
+    emit(&p, 0x0EA12820u);                  /* xtn v0.2s, v1.2d */
+    emit(&p, str_q_w24(0, 2, 0x70));
+    emit(&p, ldr_x(10, 2, 0x20));
+    emit(&p, ldr_x(11, 2, 0x28));
+    emit(&p, ldr_x(12, 2, 0x30));
+    emit(&p, ldr_x(13, 2, 0x38));
+    emit(&p, ldr_x(14, 2, 0x40));
+    emit(&p, ldr_x(15, 2, 0x48));
+    emit(&p, ldr_x(16, 2, 0x50));
+    emit(&p, ldr_x(17, 2, 0x58));
+    emit(&p, ldr_x(18, 2, 0x60));
+    emit(&p, ldr_x(19, 2, 0x68));
+    emit(&p, ldr_x(20, 2, 0x70));
+    emit(&p, ldr_x(21, 2, 0x78));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 10) == 0xeeff001122334455uLL &&
+          emu64_reg(e, 11) == 0x778899aabbccddeeuLL,
+          "mvn v0.16b：按位取反全宽");
+    CHECK(emu64_reg(e, 12) == 0xeeff001122334455uLL &&
+          emu64_reg(e, 13) == 0,
+          "mvn v0.8b Q=0：高 64 位清零");
+    CHECK(emu64_reg(e, 14) == 0x7755331100eeccaaull &&
+          emu64_reg(e, 15) == 0,
+          "xtn v0.8b,v1.8h：低半窄化、高半清零");
+    CHECK(emu64_reg(e, 16) == 0xBABECAFEBEEFDEADuLL &&
+          emu64_reg(e, 17) == 0x7755331100eeccaaull,
+          "xtn2 v0.16b,v1.8h：低半保持、高半窄化");
+    CHECK(emu64_reg(e, 18) == 0x66552211ffeebbaaull,
+          "xtn v0.4h,v1.4s：低半窄化");
+    CHECK(emu64_reg(e, 19) == 0, "xtn v0.4h,v1.4s：高半清零");
+    CHECK(emu64_reg(e, 20) == 0x44332211ddccbbaauLL &&
+          emu64_reg(e, 21) == 0,
+          "xtn v0.2s,v1.2d：低半窄化、高半清零");
+    emu64_free(e);
+
+    /* 反向：size=11 未分配 */
+    e = mk();
+    prog q = {0};
+    emit(&q, 0x0EE12820u);                 /* xtn size=11（未分配） */
+    q.n -= 4;
+    emu64_load(e, q.buf, q.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "xtn 向量 size=11 → 显式非法（反向）");
+    emu64_free(e);
+}
+
 static void test_stnp_ldnp(void) {
     printf("== test_stnp_ldnp\n");
     /* r41：NP 变体（非时间性访存对）——内核 clear_page/copy_page 大循环
@@ -5880,6 +6084,8 @@ int main(void) {
     test_simd_ldur_stur();
     test_simd_fmov_cnt();
     test_simd_maxp_minp();
+    test_simd_min_max_vec();
+    test_simd_mvn_xtn();
     test_simd_movi();
     test_simd_ldp_stp();
     test_simd_bic();
