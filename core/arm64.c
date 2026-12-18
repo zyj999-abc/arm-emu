@@ -2594,7 +2594,8 @@ typedef enum {
     NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL,
     NF_LONGSHL,                        /* SSHLL/SSHLL2/USHLL/USHLL2（波19） */
     NF_LDR,                            /* LD1R/LD2R/LD3R/LD4R（波19） */
-    NF_INSE                            /* INS/MOV(element)（波20） */
+    NF_INSE,                           /* INS/MOV(element)（波20） */
+    NF_PMULL                           /* PMULL/PMULL2（波21：多项式乘，加密簇） */
 } nf_t;
 
 typedef struct {
@@ -2619,8 +2620,14 @@ static int neon_decode(uint32_t w, ndec *d) {
     /* 波17：补 top-byte 0x2F（标量 MOVI Dd / cmode=0xE，init 实测
      * movi d0,#0xffffffff = 0x2F00E5E0；clang 基准 tests/movi_scalar_w17.S）。
      * Q=0 的 8B 形式编码同为 0x2F…（movi v0.8b/#0 = 0x2F00E400）。 */
+    /* 波21：增加 size=bits23:22==0 约束。原门缺该位，把 USHR/SSHR/SHL 等
+     * 「立即数移位」族（size≠0，如 ushr v0.2d,v1.2d,#63=0x6F410420）误吞为
+     * MOVI，neon_movi_one 产出垃圾 → BoringSSL gcm_init_neon 的 Htable 错、
+     * AES-GCM KAT tag 不匹配（实测 tag 前 32B 密文正确、仅 tag 错）。
+     * MOVI 向量/标量立即数编码的 bits23:22 恒为 00。 */
     if ((((w >> 24) & 0xFF) == 0x0F || ((w >> 24) & 0xFF) == 0x2F ||
          ((w >> 24) & 0xFF) == 0x4F || ((w >> 24) & 0xFF) == 0x6F) &&
+        ((w >> 22) & 3) == 0 &&
         ((w >> 10) & 1) == 1 && ((w >> 19) & 7) == 0 &&
         ((w >> 12) & 0xF) != 0xF) {
         d->f = NF_MOVI;
@@ -2680,6 +2687,28 @@ static int neon_decode(uint32_t w, ndec *d) {
     if ((w & 0x9F20FC00u) == 0x0E209400u) {
         d->f = NF_IVEC;
         d->kind = ((w >> 29) & 1) ? 4 : 3;
+        return 0;
+    }
+    /* 波21：PMULL/PMULL2（vector）。两族编码（GNU as/capstone/QEMU 基准）：
+     *  A) size=00：.8H <-.8B，按**字节 lane** 多项式乘（等价 ARMv7 VMULL.P8）：
+     *     Vd.h[k] = poly8(Vn.b[k], Vm.b[k])；Q=1(PMULL2) 取源高 8 字节。
+     *     PMULL =0x0E20E000 / PMULL2=0x4E20E000（mask 0xFFE0FC00）。
+     *  B) size=11：.1Q <-.1D，64×64 进位无关乘（long）：Vd = clmul64(源低/
+     *     高 64 位)。PMULL =0x0EE0E000 / PMULL2=0x4EE0E000。
+     * 波20 停点 `pmull v16.8h,v16.8b,v3.8b`=0x0E23E210 属 A 族（libnetd_
+     * resolv ring ghash-neon 用）；B 族由 libcrypto/BoringSSL ghashv8 使用。
+     * 原实现曾把 A 族误作 B 族 64×64 长乘，导致 GHASH/KAT 失败，已纠正。
+     * 实证：qemu-aarch64-static 8.2.2 + GNU as 编码（build/w21-pmull-qemu.txt）。 */
+    if ((w & 0xFFE0FC00u) == 0x0E20E000u ||
+        (w & 0xFFE0FC00u) == 0x4E20E000u) {
+        d->f = NF_PMULL;
+        d->kind = (w >> 30) & 1;           /* 0=低 8 字节，1=高 8 字节 */
+        return 0;
+    }
+    if ((w & 0xFFE0FC00u) == 0x0EE0E000u ||
+        (w & 0xFFE0FC00u) == 0x4EE0E000u) {
+        d->f = NF_PMULL;
+        d->kind = 2 + ((w >> 30) & 1);     /* 2=低 64 位长乘，3=高 64 位长乘 */
         return 0;
     }
     /* FP 向量（3-same 与 2-reg-misc #0） */
@@ -2972,6 +3001,40 @@ static int neon_ldr_repl_one(emu64 *e, uint32_t insn) {
     return 0;
 }
 
+/* PMULL/PMULL2：两族语义（编码见 neon_decode 注释）。
+ * kind 0/1：.8H <- .8B，逐字节 GF(2) 多项式乘；kind 2/3：.1Q <- .1D，
+ * 64×64 进位无关乘（bit i 为 x^i 系数，积次数 ≤126 无需约简）。
+ * 奇数 kind 取源向量高 8 字节 / 高 64 位。 */
+static int neon_pmull_one(emu64 *e, uint32_t insn, int kind) {
+    uint32_t rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, rd = insn & 31;
+    int hi = kind & 1;
+    uint8_t dst[16];
+    if (kind < 2) {
+        for (int k = 0; k < 8; k++) {
+            uint8_t x = e->fregs[rn][hi * 8 + k];
+            uint8_t y = e->fregs[rm][hi * 8 + k];
+            uint16_t p = 0;
+            for (int b = 0; b < 8; b++)
+                if ((y >> b) & 1) p ^= (uint16_t)x << b;
+            memcpy(dst + 2 * k, &p, 2);
+        }
+    } else {
+        uint64_t a = 0, b = 0, lo = 0, h = 0;
+        memcpy(&a, e->fregs[rn] + (hi ? 8 : 0), 8);
+        memcpy(&b, e->fregs[rm] + (hi ? 8 : 0), 8);
+        while (a) {
+            int i = __builtin_ctzll(a);
+            a &= a - 1;
+            lo ^= b << i;
+            h ^= (i == 0) ? 0 : (b >> (64 - i));
+        }
+        memcpy(dst, &lo, 8);
+        memcpy(dst + 8, &h, 8);
+    }
+    memcpy(e->fregs[rd], dst, 16);
+    return 0;
+}
+
 static int neon_ivec_one(emu64 *e, uint32_t insn, int kind) {
     int q = (insn >> 30) & 1;
     uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
@@ -3129,6 +3192,8 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_ldr_repl_one(e, w);
     } else if (d.f == NF_INSE) {
         rc = neon_inse_one(e, w);
+    } else if (d.f == NF_PMULL) {
+        rc = neon_pmull_one(e, w, (int)d.kind);
     } else if (d.f == NF_IVEC) {
         rc = neon_ivec_one(e, w, (int)d.kind);
     } else if (d.f == NF_FVEC) {
@@ -4215,8 +4280,11 @@ static int step(emu64 *e) {
      * （不连续）、cmode=bits15:12、bits11:10=01 恒 1。Q 形式填 16 字节，
      * 否则低 8 字节、上半清零。 --- */
     DISP_27: dc_put(insn, 27);
+    /* 波21：与 neon_decode 同补 size=bits23:22==0 约束，避免把 USHR/SSHR/
+     * SHL 立即数移位（size≠0）误作 MOVI（KAT tag 错根因之一）。 */
     if ((((insn >> 24) & 0xFF) == 0x0F || ((insn >> 24) & 0xFF) == 0x4F ||
           ((insn >> 24) & 0xFF) == 0x6F) &&
+        ((insn >> 22) & 3) == 0 &&
         ((insn >> 10) & 1) == 1 && ((insn >> 19) & 0x7) == 0) {
         uint32_t cmode = (insn >> 12) & 0xF;
         uint32_t imm8 = (insn >> 5 & 0x1F) | ((insn >> 16 & 7) << 5);

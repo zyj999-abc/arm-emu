@@ -479,11 +479,63 @@ def _simd_ldur_stur(m, w):
     return True
 
 
+def _clmul64(a, b):
+    """GF(2) 进位无关乘（bit i = x^i 系数），返回 128 位。"""
+    lo = hi = 0
+    while a:
+        i = (a & -a).bit_length() - 1
+        a &= a - 1
+        lo ^= b << i
+        hi ^= 0 if i == 0 else b >> (64 - i)
+    return lo | (hi << 64)
+
+
+def _poly8(x, y):
+    p = 0
+    for b in range(8):
+        if (y >> b) & 1:
+            p ^= x << b
+    return p & 0xFFFF
+
+
+def _pmull(m, w):
+    """波21：PMULL/PMULL2（vector）两族。掩码与 core/neon_decode 一致：
+    A) size=00 .8H <-.8B：逐字节 GF(2) 多项式乘（VMULL.P8 语义）；
+    B) size=11 .1Q <-.1D：64×64 长乘（clmul64）。奇数 Q 取源高 8B/64b。"""
+    kind = None
+    if (w & 0xFFE0FC00) == 0x0E20E000:
+        kind = 0
+    elif (w & 0xFFE0FC00) == 0x4E20E000:
+        kind = 1
+    elif (w & 0xFFE0FC00) == 0x0EE0E000:
+        kind = 2
+    elif (w & 0xFFE0FC00) == 0x4EE0E000:
+        kind = 3
+    if kind is None:
+        return False
+    hi = kind & 1
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    rd = w & 31
+    out = bytearray(16)
+    if kind < 2:
+        for k in range(8):
+            x = m.fregs[rn][hi * 8 + k]
+            y = m.fregs[rm][hi * 8 + k]
+            out[2 * k:2 * k + 2] = _poly8(x, y).to_bytes(2, "little")
+    else:
+        a = int.from_bytes(m.fregs[rn][hi * 8:hi * 8 + 8], "little")
+        b = int.from_bytes(m.fregs[rm][hi * 8:hi * 8 + 8], "little")
+        out[:] = _clmul64(a, b).to_bytes(16, "little")
+    m.fregs[rd][:] = out
+    return True
+
+
 _FAMILY = [
     _fmov, _cnt, _addv, _ldst_ld1_no_wb, _ldst_ld1_post,
     _cmeq_imm0, _shrn, _cmeq_reg, _bit, _ext, _cmhs,
     _cmgt_zero_family, _maxminp, _ushr_sshr, _bic,
-    _simd_ldr_str_imm12, _simd_ldur_stur,
+    _simd_ldr_str_imm12, _simd_ldur_stur, _pmull,
 ]
 
 

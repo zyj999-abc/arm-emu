@@ -1141,3 +1141,87 @@ build/w20-diag{,1,2,11}.err / build/w20-android-full{,2,3,4}.log / build/w20-dia
 - INS/MOV(element) 仅实现 Q=1（ARM 该形式本就要求 Q=1）；SLI/SSHR/SRSHR 等
   其余立即数移位、UMOV/SMOV element 仍未实现（本波未触及）。
 - 承波19：PAN/AF/XN 等权限细化未建模。
+
+## 18. 波21：推进式补齐 PMULL/PMULL2（两族）+ 修复 MOVI/USHR 译码冲突（本波）
+
+### 18.1 结论（先定性）
+
+- **PMULL 有两族编码，原实现把 A 族误当 B 族**：
+  - **A 族** `size=00`：`PMULL <Vd>.8H,<Vn>.8B,<Vm>.8B` / `PMULL2`（Q=1 取源高 8 字节），
+    语义是**逐字节 lane 的 GF(2) 多项式乘**（等价 ARMv7 `VMULL.P8`），不是 64×64 长乘。
+  - **B 族** `size=11`：`PMULL <Vd>.1Q,<Vn>.1D,<Vm>.1D` / `PMULL2`（Q=1 取源高 64 位），
+    语义才是 **64×64 进位无关长乘**（bit i=x^i 系数；积次数 ≤126，无需 mod
+    x^128+x^7+x^2+x+1）。两族掩码同为 `0xFFE0FC00`，值分别为
+    `0x0E20E000/0x4E20E000` 与 `0x0EE0E000/0x4EE0E000`。
+  - 编码基准：GNU as 2.42（`-march=armv8-a+crypto`）+ capstone；语义基准：
+    `qemu-aarch64-static 8.2.2` 逐向量对拍（`build/w21-pmull-qemu.txt`，33/33 一致）。
+- **KAT tag 仍错的第二根因【实测】**：MOVI 译码门缺 `size=bits23:22==0` 约束，把
+  `ushr v0.2d,v1.2d,#63`=0x6F410420 等立即数移位族误吞为 MOVI（neon_decode 与
+  解释器 DISP_27 各一处）。BoringSSL `gcm_init_neon` 用 `ushr.2d #63` 生成 twisted
+  Htable，被吞后 Htable 错 → AES-GCM KAT **密文前 32B 正确、仅 tag 16B 错**。
+  QEMU 对拍定位：ushr/sshr/shl/dup/ext/movi 单指令逐一比对，唯 `ushr.2d#63` 不一致
+  （修复后 6/6 一致）。
+- **修复后**：BoringSSL `AES-GCM-encrypt KAT` 通过；init 越过 libfs_mgr/SELinux
+  策略加载，在缺失 `/vendor/etc/selinux/plat_sepolicy_vers.txt` 等镜像资产时按设计
+  `reboot('bootloader')`——**非指令类阻塞**。
+
+### 18.2 新增/修复指令清单与用例数
+
+| 族 | 编码（mask/值） | 实现 | 双向单测 |
+|---|---|---|---|
+| PMULL A（低 8B lane 乘） | `0xFFE0FC00==0x0E20E000` | `neon_pmull_one` kind0 | `test_simd_pmull_w21` 低/高半区、边界 0/全一、交换律，共 7 断言 |
+| PMULL2 A（高 8B lane 乘） | `0xFFE0FC00==0x4E20E000` | kind1 | 同上（含高半区用例） |
+| PMULL B（低 64b 长乘） | `0xFFE0FC00==0x0EE0E000` | kind2 | 同测试函数（QEMU 金标向量 2 组） |
+| PMULL2 B（高 64b 长乘） | `0xFFE0FC00==0x4EE0E000` | kind3 | 同上 |
+| USHR/SSHR/SHL 立即数（修复误吞） | 既有族 | DISP_51/51b | `test_simd_shift_imm_w21` 4 断言（ushr .2d#63、sshr .4s#31、shl .2d#57、真 MOVI 回归） |
+
+随机对拍：`tools/crypto_diff.py 200` → **800/800** 与 refmodel（`tools/simd_ref.py`
+独立重写）一致；Unicorn 2.1.4 交叉核对 800/800 一致（两族均一致——此前「Unicorn
+PMULL 按字节分段」的判断实为**正确架构语义**，本波更正）。
+
+### 18.3 推进（Android init 实测，当次日志）
+
+| 日志 | 关键行 |
+|---|---|
+| `build/w21-android-full4.log` | A 族误作 B 族时长乘实现下：`[8.603795] AES-GCM-encrypt KAT failed.`（tag 错） |
+| `build/w21-android5-diag.err` | 临时 pre-kernel write 抓取（绕过 printk ratelimit）：Expected `...b59e1c20…0d34c6`，Calculated `...45ce273b…f28e9`——**仅末 16B tag 不同**，证明 CTR/AES 正确、GHASH/Htable 错 |
+| `build/w21-android-full6.log` | KAT 通过；`[8.663743] init: [libfs_mgr] ReadDefaultFstab(): failed to find device default fstab`；`[8.674552] Opening SELinux policy`；`[8.690974] Compiling SELinux policy`；`[8.691988] Failed to read /vendor/etc/selinux/plat_sepolicy_vers.txt`；`[9.034323] reboot: Restarting system with command 'bootloader'` |
+
+运行摘要（full6）：`{"rc":1,"cycles":899998993,"err":0,"wall_s":470.43,
+"serial_bytes":18695,"serial_sha256":"51c23875…108edbfc"}`。
+
+### 18.4 非指令类阻塞（定性，本波不实现）
+
+- 镜像/环境资产缺口：无 default fstab、无 `/vendor/etc/selinux/precompiled_sepolicy`
+  与 `plat_sepolicy_vers.txt`、无 apex `SEPolicy.zip`，init 走 SEPolicy 回退后
+  主动重启到 bootloader。属**资产/设备环境**问题，需补 vendor 镜像或合成
+  fstab/sepolicy，非 ISA 缺口；zygote/property 仍未达。
+
+### 18.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（新增 pmull 7 + shift 4 断言）；fpvec 941/941；enc/dtb/android_check/memguard 全绿 | `build/w21-regress2.log`（最终重跑） |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w21-regress.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w21-regress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | rc=1 err=0（预算耗尽） | cycles=1,999,999,790；去除 printk 时间戳后串口与基线 `build/w17-debian-stock.log` **逐行完全一致**（239/239，归一化 sha 相同 f7af7b44…6a3ea；5 条 `L4-REAL-USERLAND`；wall 644.06s；比对 `build/w21-debian-compare.txt`）。终止 PC 与基线差 192B（IRQ 采样点，承波7c 已知现象），cycles/串口不受影响 | `build/w21-debian-regress.log` |
+
+### 18.6 工具/文件
+
+```
+core/arm64.c      # PMULL 两族解码/语义；MOVI 门 size 约束（neon_decode + DISP_27）
+tests/test_core.c # test_simd_pmull_w21 / test_simd_shift_imm_w21
+tools/crypto_diff.py  # 两族随机差分（refmodel + Unicorn 交叉核对）
+tools/simd_ref.py     # _poly8/_clmul64 独立参考实现
+build/w21-pmull-qemu.txt / w21-crypto-diff.log / w21-android-full{4,5,6}.log / w21-android5-diag.err
+```
+
+### 18.7 风险/未建模
+
+- A/B 族语义已由 QEMU 8.2.2 实证；但 B 族长乘的 AES/SHA 调用方（hw 路径）在本机
+  `id_aa64isar0=0` 下未触发，若后续放开 CPU 特性将需要 AESE/AESD/AESMC/AESIMC、
+  SHA1*/SHA256*（编码已由 GNU as 取得，未实现，避免无证据覆盖）。
+- `ghash-neon` 仅逐指令对拍 gmult/init 两个函数 + 端到端 KAT；多块/4x 路径未单独
+  对拍（KAT 32B 明文覆盖 2 块 ghash）。
+- MOVI 门新约束依据 GNU as 全形式（.8b/.4h/.2s/.1d/.2d）bits23:22 恒 00；
+  SLI/SRI 等其它「size≠0 立即数」族仍未实现（保持显式非法，不伪装覆盖）。

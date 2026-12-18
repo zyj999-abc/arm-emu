@@ -5598,6 +5598,210 @@ static void test_simd_inse_w20(void) {
     emu64_free(e);
 }
 
+static void test_simd_pmull_w21(void) {
+    printf("== test_simd_pmull_w21\n");
+    /* 波21：PMULL/PMULL2（vector）两族语义，编码基准 GNU as + capstone，
+     * 语义基准 qemu-aarch64-static 8.2.2（build/w21-pmull-qemu.txt）：
+     *  A) size=00 .8H <-.8B：逐字节 GF(2) 多项式乘（VMULL.P8 语义）；
+     *  B) size=11 .1Q <-.1D：64×64 长乘（bit i=x^i 系数）。
+     * 波20 停点 pmull v16.8h,v16.8b,v3.8b=0x0E23E210 属 A 族。 */
+    static const uint8_t exp_t1[16] = {      /* A 族低 8 字节 lane 乘 */
+        0x2d,0x2d,0x24,0x24,0x39,0x39,0x30,0x30,
+        0x1d,0x1d,0x14,0x14,0x09,0x09,0x00,0x00};
+    static const uint8_t exp_p2hi[16] = {    /* A 族高 8 字节 lane 乘 */
+        0xc0,0x3f,0xef,0x10,0x1c,0x1c,0x17,0x17,
+        0xf0,0x0f,0x07,0x07,0xfc,0x03,0xff,0x00};
+    static const uint8_t exp_ones[16] = {
+        0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+        0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55};
+    static const uint8_t exp_zero[16] = {0};
+    static const uint8_t exp_comm[16] = {
+        0xf0,0x0e,0xea,0x14,0xdc,0x22,0xc6,0x38,
+        0xc8,0x36,0xd2,0x2c,0xe4,0x1a,0xfe,0x00};
+    static const uint8_t exp_long[16] = {    /* B 族低 64 位长乘 */
+        0x70,0x19,0x5f,0x14,0x00,0x2d,0x2f,0x20,
+        0x50,0x39,0x7f,0x34,0x20,0x0d,0x0f,0x00};
+    static const uint8_t exp_long2[16] = {   /* B 族高 64 位长乘 */
+        0xa5,0x5b,0xb4,0x68,0xa9,0x13,0xb8,0x20,
+        0x85,0x7b,0x94,0x48,0x89,0x33,0x98,0x00};
+
+    /* A) PMULL v0.8h,v1.8b,v2.8b：低 8 字节逐 lane 多项式乘 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, movz(1, 2, 0x8100, 0));
+    uint64_t a = 0x0011223344556677ull, b = 0x8899AABBCCDDEEFFull;
+    memcpy(e->mem + 0x8000, &a, 8); memset(e->mem + 0x8008, 0xEE, 8);
+    memcpy(e->mem + 0x8010, &b, 8); memset(e->mem + 0x8018, 0xDD, 8);
+    emit(&p, 0x3DC00021u);                  /* ldr q1,[x1] */
+    emit(&p, 0x3DC00422u);                  /* ldr q2,[x1,#16] */
+    emit(&p, 0x0E20E000u | (1u << 5) | (2u << 16) | 0u);   /* pmull v0.8h,v1.8b,v2.8b */
+    emit(&p, 0x3D800040u);                  /* str q0,[x2] */
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xAA, 16);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, exp_t1, 16) == 0,
+          "pmull v0.8h,v1.8b,v2.8b：逐字节多项式乘（8H<-8B）");
+    emu64_free(e);
+
+    /* A) PMULL2：取高 8 字节 lane 乘 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, movz(1, 2, 0x8100, 0));
+    uint64_t ha = 0x1122334455667788ull, hb = 0x0F1E2D3C4B5A6978ull;
+    memset(e->mem + 0x8000, 0x11, 8); memcpy(e->mem + 0x8008, &ha, 8);
+    memset(e->mem + 0x8010, 0x22, 8); memcpy(e->mem + 0x8018, &hb, 8);
+    emit(&p, 0x3DC00021u);
+    emit(&p, 0x3DC00422u);
+    emit(&p, 0x4E20E000u | (1u << 5) | (2u << 16) | 0u);   /* pmull2 v0.8h,v1.8b,v2.8b */
+    emit(&p, 0x3D800040u);
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xAA, 16);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, exp_p2hi, 16) == 0,
+          "pmull2 v0.8h,v1.8b,v2.8b：取源高 8 字节 lane 乘");
+    emu64_free(e);
+
+    /* A) 边界：全零乘任何数为 0；全一 × 全一每 lane=0x5555 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, movz(1, 2, 0x8100, 0));
+    memset(e->mem + 0x8000, 0x00, 16);
+    memset(e->mem + 0x8010, 0xFF, 16);
+    emit(&p, 0x3DC00023u);
+    emit(&p, 0x3DC00424u);
+    emit(&p, 0x0E20E000u | (3u << 5) | (4u << 16) | 5u);   /* pmull v5.8h,v3.8b,v4.8b */
+    emit(&p, 0x3D800045u);
+    emit(&p, 0x0E20E000u | (4u << 5) | (4u << 16) | 6u);   /* pmull v6.8h,v4.8b,v4.8b */
+    emit(&p, 0x3D800446u);                  /* str q6,[x2,#16] */
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xAA, 32);
+    run_prog(e, &p, 1);
+    int okz = memcmp(e->mem + 0x8100, exp_zero, 16) == 0;
+    if (memcmp(e->mem + 0x8110, exp_ones, 16) != 0) okz = 0;
+    CHECK(okz, "pmull 边界：0×x=0、全一×全一每 lane 0x5555");
+    emu64_free(e);
+
+    /* A) 交换律与寄存器字段覆盖 */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, movz(1, 2, 0x8100, 0));
+    uint64_t ca = 0x0123456789ABCDEFull, cb = 0xFEDCBA9876543210ull;
+    memcpy(e->mem + 0x8000, &ca, 8);
+    memcpy(e->mem + 0x8010, &cb, 8);
+    emit(&p, 0x3DC00027u);
+    emit(&p, 0x3DC00428u);
+    emit(&p, 0x0E20E000u | (7u << 5) | (8u << 16) | 9u);
+    emit(&p, 0x3D800049u);
+    emit(&p, 0x0E20E000u | (8u << 5) | (7u << 16) | 10u);
+    emit(&p, 0x3D80044Au);                  /* str q10,[x2,#16] */
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xAA, 32);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, exp_comm, 16) == 0,
+          "pmull lane 乘交换操作数：结果一致");
+    CHECK(memcmp(e->mem + 0x8110, exp_comm, 16) == 0,
+          "pmull lane 乘交换律：两方向逐字节一致");
+    emu64_free(e);
+
+    /* B) .1Q <- .1D 长乘：低 64 位与高 64 位（QEMU 实测值） */
+    e = mk();
+    p = (prog){0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, movz(1, 2, 0x8100, 0));
+    memcpy(e->mem + 0x8000, &a, 8);  memcpy(e->mem + 0x8008, &b, 8);
+    memcpy(e->mem + 0x8010, &cb, 8); memcpy(e->mem + 0x8018, &ca, 8);
+    emit(&p, 0x3DC00021u);                  /* ldr q1,[x1] */
+    emit(&p, 0x3DC00422u);                  /* ldr q2,[x1,#16] */
+    emit(&p, 0x0EE2E020u);                  /* pmull v0.1q,v1.1d,v2.1d */
+    emit(&p, 0x3D800040u);
+    emit(&p, 0x4EE2E024u);                  /* pmull2 v4.1q,v1.2d,v2.2d */
+    emit(&p, 0x3D800444u);                  /* str q4,[x2,#16] */
+    emit_exit(&p);
+    memset(e->mem + 0x8100, 0xAA, 32);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, exp_long, 16) == 0,
+          "pmull v0.1q,v1.1d,v2.1d：低 64 位进位无关长乘");
+    CHECK(memcmp(e->mem + 0x8110, exp_long2, 16) == 0,
+          "pmull2 v4.1q,v1.2d,v2.2d：高 64 位进位无关长乘");
+    emu64_free(e);
+}
+static void test_simd_shift_imm_w21(void) {
+    printf("== test_simd_shift_imm_w21\n");
+    /* 波21：USHR/SSHR/SHL 立即数移位与 MOVI 的译码分界。原 MOVI 门缺
+     * size=bits23:22==0 约束，把 ushr v0.2d,v1.2d,#63=0x6F410420 误吞为
+     * MOVI → BoringSSL gcm_init_neon Htable 错、AES-GCM KAT tag 不匹配。
+     * 期望值经 qemu-aarch64-static 8.2.2 对拍（build/w21-pmull-qemu.txt
+     * 同套工具链；见 docs/android/L4B-STATUS.md §18）。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, 0x3DC00021u);                  /* ldr q1,[x1] */
+    uint64_t lo = 0x0123456789ABCDEFull, hi = 0xFEDCBA9876543210ull;
+    memcpy(e->mem + 0x8000, &lo, 8);
+    memcpy(e->mem + 0x8008, &hi, 8);
+    emit(&p, 0x6F410420u);                  /* ushr v0.2d,v1.2d,#63 */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800040u);                  /* str q0,[x2] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    static const uint8_t exp_ushr[16] = {
+        0,0,0,0,0,0,0,0, 1,0,0,0,0,0,0,0};
+    CHECK(memcmp(e->mem + 0x8100, exp_ushr, 16) == 0,
+          "ushr v0.2d,v1.2d,#63：不再被 MOVI 门吞掉");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    memcpy(e->mem + 0x8000, &lo, 8);
+    memcpy(e->mem + 0x8008, &hi, 8);
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, 0x3DC00021u);
+    emit(&p, 0x4F210420u);                  /* sshr v0.4s,v1.4s,#31 */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800040u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    static const uint8_t exp_sshr[16] = {
+        0xff,0xff,0xff,0xff, 0,0,0,0, 0,0,0,0, 0xff,0xff,0xff,0xff};
+    CHECK(memcmp(e->mem + 0x8100, exp_sshr, 16) == 0,
+          "sshr v0.4s,v1.4s,#31：按 lane 算术右移");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    memcpy(e->mem + 0x8000, &lo, 8);
+    memcpy(e->mem + 0x8008, &hi, 8);
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, 0x3DC00021u);
+    emit(&p, 0x4F795420u);                  /* shl v0.2d,v1.2d,#57 */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800040u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    static const uint8_t exp_shl[16] = {
+        0,0,0,0,0,0,0,0xde, 0,0,0,0,0,0,0,0x20};
+    CHECK(memcmp(e->mem + 0x8100, exp_shl, 16) == 0,
+          "shl v0.2d,v1.2d,#57：size=01 仍由 SHL 专用门处理");
+    emu64_free(e);
+
+    e = mk();
+    p = (prog){0};
+    emit(&p, 0x4F07E420u);                  /* movi v0.16b,#0xe1 */
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800040u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    int ok = 1;
+    for (int i = 0; i < 16; i++)
+        if (e->mem[0x8100 + i] != 0xe1) ok = 0;
+    CHECK(ok, "movi v0.16b,#0xe1：真 MOVI 不受 size 约束影响");
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -5690,6 +5894,8 @@ int main(void) {
     test_simd_ld1_multi_w20();
     test_simd_shl_imm_w20();
     test_simd_inse_w20();
+    test_simd_pmull_w21();
+    test_simd_shift_imm_w21();
     test_simd_ushr();
     test_simd_ldst_post();
     printf("----\nfailures = %d\n", failures);

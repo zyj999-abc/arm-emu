@@ -585,3 +585,32 @@
   日志 `build/w20-android-full{,2,3,4}.log`、`build/w20-diag*.err`。
 - **风险**：PMULL/PMULL2/AES/SHA 未实现；跨页 store 的部分副作用顺序未做双向用例；
   INS(element) 仅 Q=1；SLI/SSHR/SRSHR/UMOV/SMOV 未实现；承波19 权限细化未建模。
+
+## 14. 波21 L4b 状态（2026-12-18）
+
+- **PMULL 两族语义纠正**：A 族 `.8H<-.8B`（size=00，mask `0xFFE0FC00` 值
+  `0x0E20E000/0x4E20E000`）是**逐字节 GF(2) 多项式乘**（等价 VMULL.P8）；
+  B 族 `.1Q<-.1D`（size=11，值 `0x0EE0E000/0x4EE0E000`）才是 64×64 长乘。
+  原实现把 A 族当 B 族；编码基准 GNU as + capstone，语义基准 qemu-aarch64-static
+  8.2.2（33/33，`build/w21-pmull-qemu.txt`）。
+- **MOVI/USHR 译码冲突修复**：MOVI 门缺 `bits23:22==0` 约束，误吞
+  `ushr v0.2d,v1.2d,#63`=0x6F410420 等立即数移位；neon_decode 与解释器 DISP_27
+  两处同补。修复前 BoringSSL AES-GCM KAT 密文 32B 正确、仅 tag 16B 错
+  （pre-kernel write 抓取，`build/w21-android5-diag.err`）；单指令对拍 6/6 一致。
+- **新增**：PMULL/PMULL2 A/B 四形式；单测 `test_simd_pmull_w21`（7 断言）、
+  `test_simd_shift_imm_w21`（4 断言）；随机差分 `tools/crypto_diff.py`
+  800/800（refmodel+Unicorn 双核对）。
+- **推进**：KAT 通过，init 到 libfs_mgr/SELinux；因镜像缺 default fstab、
+  vendor sepolicy/plat_sepolicy_vers.txt、apex SEPolicy.zip，按设计
+  `reboot('bootloader')`——非指令类阻塞（详见 L4B-STATUS §18.4）。
+- **回归**：`make check` RC=0（fpvec 941/941，`build/w21-regress2.log`）、
+  `make boottest` RC=0、`make android_check` RC=0、stress 4/4 PASS；Debian 真核
+  `--jit 0 --max 2e9`：cycles=1,999,999,790，去时间戳串口与基线
+  `build/w17-debian-stock.log` 逐行一致（239/239，归一化 sha 相同），
+  比对 `build/w21-debian-compare.txt`。
+- **工具/日志**：`core/arm64.c`、`tests/test_core.c`、`tools/crypto_diff.py`、
+  `tools/simd_ref.py`；`build/w21-android-full{4,5,6}.log`、
+  `build/w21-android5-diag.err`、`build/w21-pmull-qemu.txt`、
+  `build/w21-crypto-diff.log`、`build/w21-regress.log`。
+- **风险/未建模**：AESE/AESD/AESMC/AESIMC、SHA1*/SHA256* 未实现（本机
+  id_aa64isar0=0 未触发 hw 路径）；SLI/SRI 未实现；ghash 多块/4x 路径未单独对拍。
