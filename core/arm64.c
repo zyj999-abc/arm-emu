@@ -1186,6 +1186,10 @@ emu64 *emu64_new(size_t mem_size) {
      * → init 首指令 SIGILL）。位段：CRn=bits15:12，CRm=bits11:8。 */
     REG("far_el1",     0xD5386000u, 0xD5186000u, &e->far_el1);
     REG("esr_el1",     0xD5385200u, 0xD5185200u, &e->esr_el1);
+    /* 波25：PAR_EL1=S3_0_C7_C4_0（同族编码基准 midr=0xD5380000、
+     * far=0xD5386000、esr=0xD5385200 推得 mrs pat=0xD5387400）。只读语义：
+     * MSR PAR_EL1 架构 RAZ/WI，注册 msr=0 走忽略路径。 */
+    REG("par_el1",     0xD5387400u, 0,            &e->par_el1);
     REG("cntpct_el0",  0xD53BE020u, 0,            &e->cntpct_el0);
     REG("cntvct_el0",  0xD53BE040u, 0,            &e->cntvct_el0);
     /* architected timer寄存器族（r20：内核 arch_timer 实测编码对拍——
@@ -1564,6 +1568,48 @@ static int mmu_perm_check(const emu64 *e, const struct mmu_walk_info *wi,
     return !deny;
 }
 
+/* 波25：AT（Address Translate）stage1 翻译。编码：op0=01、L=0、CRn=0111、
+ * CRm=1000；op1 选 EL/域、op2 选方向（clang 实测：S1E1R=0xD5087800|Rt、
+ * S1E1W=+0x20、S1E0R=+0x40、S1E0W=+0x60；EL2/S12/EL3 变体同理）。
+ * 结果写 PAR_EL1：成功 F=0 且 PA[47:12] 有效；失败 F=1 | FST<<1，FST 取
+ * 与数据中止注入同口径的 DFSC（translation(level)；非规范/EPD/缺根为 L0）。
+ * 内核 is_spurious_el1_translation_fault() 正是靠该结果区分伪故障与真实
+ * translation fault——缺失时 PAR 恒 0（F=0）→ 全部误判伪故障 → WARN 后
+ * return 重放 → 活锁。 */
+static uint64_t rd_r(const emu64 *e, int r);   /* 定义在异常注入区，前向声明 */
+
+static int at_stage1(emu64 *e, uint32_t insn) {
+    if (((insn >> 19) & 0x3) != 1 || ((insn >> 21) & 1)) return 0;
+    if (((insn >> 12) & 0xF) != 7 || ((insn >> 8) & 0xF) != 8) return 0;
+    uint32_t op1 = (insn >> 16) & 7;
+    uint32_t op2 = (insn >> 5) & 7;
+    int known;
+    switch (op1) {
+        case 0: known = (op2 <= 3); break;                  /* EL1/EL0 */
+        case 4: known = (op2 <= 1) || (op2 >= 4 && op2 <= 7); break; /* EL2+S12 */
+        case 6: known = (op2 <= 1); break;                  /* EL3 */
+        default: known = 0; break;
+    }
+    if (!known) return 0;
+    uint64_t va = rd_r(e, insn & 31);
+    uint64_t par;
+    if (!(e->sctlr_el1 & 1)) {
+        /* MMU 关：stage1 禁用 → 恒等映射（该内核路径只在 M=1 下触达）。 */
+        par = va;
+    } else {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) == 0) {
+            par = wi.pa & 0x0000FFFFFFFFFFFFull;   /* F=0 */
+        } else {
+            int fsc = ARMEMU_FSC_TRANSLATION(wi.level);
+            if (!wi.canonical || wi.epd) fsc = ARMEMU_FSC_TRANSLATION(0);
+            par = 1ull | ((uint64_t)(fsc & 0x3Fu) << 1);
+        }
+    }
+    e->par_el1 = par;
+    return 1;
+}
+
 /* 数据中止按来源 EL 选 EC：来自 EL0=0x24，同 EL（EL1→EL1）=0x25。 */
 static void take_sync_data_abort(emu64 *e, uint64_t va, int is_write, int fsc) {
     int ec = ((e->el & 3) == 0) ? 0x24 : 0x25;
@@ -1750,6 +1796,18 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
         if (addr >= r->start && addr + bytes <= r->end) {
             if (!r->wr) { e->last_err = ARMEMU_ERR_MEM_FAULT; return -1; }
             return r->wr(addr - r->start, bytes, val, r->user) ? -1 : 0;
+        }
+    }
+    /* 波25 写点探针：只打印命中 ARMEMU_WATCH_VA 且值可疑（非内核高半
+     * 指针形态）的 guest 写，定位元数据污染者；正常 0xffff________ 指针
+     * 静默。 */
+    if (armemu_diag_on() && va == armemu_watch_va()) {
+        static int n_watch = 0;
+        if (val && ((val >> 48) != 0xffffULL) && n_watch < 200) {
+            fprintf(stderr, "[w-va %d] pc=%llx el=%d bytes=%d val=%llx\n",
+                    n_watch, (unsigned long long)e->pc, e->el & 3, bytes,
+                    (unsigned long long)val);
+            n_watch++;
         }
     }
     if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
@@ -3468,6 +3526,11 @@ static int step(emu64 *e) {
             if (op2 == 6)      e->daif = (uint64_t)((e->daif & 0xF) | imm);
             else if (op2 == 7) e->daif = (uint64_t)((e->daif & 0xF) & ~imm);
             else { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            e->pc = next; return 0;
+        }
+        /* 波25：AT 地址翻译——必须真实更新 PAR_EL1（内核 spurious-fault
+         * 判定依赖）；未识别的 AT 变体与 DC/IC/TLBI 仍走下方 nop 语义。 */
+        if (at_stage1(e, insn)) {
             e->pc = next; return 0;
         }
         /* AT/DC/IC/TLBI 系统维护指令（op0=01, L=0）：模型无 MMU/Cache 副作用，nop 语义。
@@ -6008,6 +6071,7 @@ uint64_t emu64_esr_el1(const emu64 *e) { return e ? e->esr_el1 : 0; }
 uint64_t emu64_elr_el1(const emu64 *e) { return e ? e->elr_el[1] : 0; }
 uint64_t emu64_far_el1(const emu64 *e) { return e ? e->far_el1 : 0; }
 uint64_t emu64_spsr_el1(const emu64 *e) { return e ? e->spsr_el[1] : 0; }
+uint64_t emu64_par_el1(const emu64 *e) { return e ? e->par_el1 : 0; }
 uint32_t emu64_el(const emu64 *e) { return e ? (uint32_t)(e->el & 3) : 0; }
 
 uint64_t emu64_cycles(const emu64 *e) { return e->cycles; }

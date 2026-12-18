@@ -19,6 +19,19 @@ static inline int armemu_diag_on(void) {
     return on;
 }
 
+/* 波25 限容写点探针：ARMEMU_WATCH_VA（十六进制）命中的每次 guest 写打印
+ * pc/值/字节数，用于定位被污染的内核元数据写入者。 */
+static inline unsigned long long armemu_watch_va(void) {
+    static unsigned long long va = 0;
+    static int init = 0;
+    if (!init) {
+        const char *s = getenv("ARMEMU_WATCH_VA");
+        if (s) va = strtoull(s, NULL, 16);
+        init = 1;
+    }
+    return va;
+}
+
 typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
 typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
 
@@ -81,6 +94,12 @@ struct emu64 {
      * （emu64_run 见 1 则从异常向量续跑而非停机）。L4A-02 起该标记泛化为
      * 「刚注入的同步异常，续跑时不得当作 fatal」。 */
     uint64_t far_el1, esr_el1;
+    /* 波25：PAR_EL1——AT 地址翻译指令结果（F=bit0、FST=bits[6:1]，
+     * PA=bits[47:12]）。内核 is_spurious_el1_translation_fault() 依赖
+     * AT S1E1R+PAR 区分「伪故障」与真实 translation fault；缺失时
+     * PAR 恒 0（F=0）把所有 EL1 translation fault 误判为伪故障 →
+     * __do_kernel_fault WARN 后 return 重放指令 → 活锁。 */
+    uint64_t par_el1;
     int      exc_injected;
     /* L4A-02：取指到的当前指令快照（非法指令注入 ISS 用） */
     uint32_t cur_insn;

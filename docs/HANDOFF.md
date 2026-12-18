@@ -2,7 +2,17 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-18（**波23：清除 init 读 /dev/null 的 AVC 拒绝**——根因三要素实证：
+> 最近更新：2026-12-19（**波25：清除 ueventd spurious-fault 活锁**——根因＝模拟器未实现
+> `AT` 地址翻译且 `PAR_EL1` 未注册（MRS 兜底读 0），Linux `__do_kernel_fault()` 的
+> `is_spurious_el1_translation_fault()` 因此把所有 EL1 translation fault 判为伪故障、
+> WARN 后 return 重放（非规范 FAR `0xfffead242fcb8bbf`，第一现场
+> `kmem_cache_alloc_bulk+0xcc`）。修复＝注册 PAR_EL1 + 实现 AT stage1 写 PAR。修后
+> 内核走真实 Oops（不再活锁）；用 `oops=warn`（vendor_boot DTB bootargs，未改
+> system.img）越过 panic 后推进到 42.8s（ueventd/apexd 运行），新阻塞＝init EL0
+> 未实现指令 `fcsel d8,d1,d0,lt`（波26）。上游 SLUB maple_node freelist 污染根因
+> 仍未定位（该轮未复现）。回归 make check/boottest/android_check/stress RC=0
+> （fpvec 941/941）、Debian raw sha 与归一化串口均一致。）
+> 前一轮 **2026-12-18（波23：清除 init 读 /dev/null 的 AVC 拒绝**——根因三要素实证：
 > ACK 内核 `CONFIG_DEVTMPFS=n` → GSI init 挂 tmpfs 于 `/dev` 并 mknod `/dev/null`
 > （二进制字符串实测）；plat_sepolicy.cil fsuse trans 把 tmpfs inode 标成 `tmpfs:s0`，
 > plat_file_contexts 的 `/dev/null→null_device` 仅 restorecon 生效；而 plat 对
@@ -44,6 +54,26 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-19 · **波25：清除 ueventd spurious-fault 活锁（模拟器 AT/PAR 缺失）**。
+  ① **第一现场**：`build/w25-fault.err` L17-L19——`cyc=2175029097 ec=25(FSC=0x04)
+  far=fffead242fcb8bbf elr=ffffffc00835e498(kmem_cache_alloc_bulk+0xcc) esr=96000004`，
+  故障指令 `ldr x10,[x10]`，`x10=sign_extend_56(cpu_slab->freelist)+0x80`，
+  freelist 值 `0xdcfead242fcb8b3f`；调用链 `mas_alloc_nodes←…←mmap`。
+  ② **根因**：`AT` 被当 nop、`PAR_EL1` 未注册恒 0；内核 v6.1
+  `is_spurious_el1_translation_fault()` 判 `!(par&F)` 恒真 → WARN 后 return 重放。
+  ③ **修复**：`core/arm64.c` 注册 PAR_EL1 + 新增 `at_stage1()`（stage1 变体，
+  写 PAR=PA 或 `1|DFSC<<1`）；ABI `emu64_par_el1()`；单测 `test_w25_at_par_spurious`
+  15 项（含非规范/EPD/重复 fault）。
+  ④ **推进**：修后 Android 不再出现 "Ignoring spurious"，内核走真实 Oops
+  （`build/w25-android-run.log` L284/L295/L300），但 `panic_on_oops=1` 停机（L333）。
+  ⑤ **越过 panic 的推进**：`oops=warn`（vendor_boot DTB bootargs，未改 system.img）
+  下系统推进到 42.8s（ueventd/apexd 运行），随后 init EL0 遇
+  `fcsel d8,d1,d0,lt`（`build/w25-sigill.err` #1）→ SIGILL → "Attempted to kill
+  init"。**波26 阻塞＝FCSEL 未实现**；上游 SLUB freelist 污染该轮未复现（写入者
+  仍未捕获）；vdb 根未打标签仍在。
+  ⑥ **回归**：make check/boottest/android_check/stress RC=0（asm 51/51、fpvec 941/941、
+  enc 53/53）；Debian `--jit 0 --max 2e9` rc=1 err=0、raw sha 与归一化串口均一致
+  （`build/w25-debian-run2.log`/`compare2.txt`）。详见 L4B-STATUS §22。
 - 2026-12-18 · **波23：清除 init 读 /dev/null 的 AVC 拒绝（根因修复）+ 补波22 遗漏回归**。
   ① **根因**：内核 `CONFIG_DEVTMPFS=n` → init 挂 tmpfs 于 `/dev`+mknod `/dev/null`
   （ramdisk init 二进制字符串实测）；plat fsuse trans 使节点 label=`tmpfs:s0`
@@ -713,3 +743,39 @@
   编码静态清单：fcsel/uaddw/cmhi/cmtst/uqsub/ucvtf/neg/ld4/fmax/ldadd 等）。
 - **风险/欠账**：MVN/XTN 为顺路修复；vdb 根 SELinux 标签缺失继续阻断早期服务；
   spurious-fault 活锁未定性到指令级（不虚构）。详见 L4B-STATUS §21。
+
+## 17. 波25 L4b 状态（2026-12-19）
+
+- **活锁定性（第一现场 + 源码对拍）**：FAR `0xfffead242fcb8bbf`（VA_BITS=39 非规范），
+  故障点 `kmem_cache_alloc_bulk+0xcc`（`ldr x10,[x10]`，`ELR=0xffffffc00835e498`，
+  `ESR=0x96000004` EC=0x25/FSC=0x04；`build/w25-fault.err` L17-L19）。指令语义：
+  `x10 = sign_extend_56(cpu_slab->freelist) + s->offset(0x80)`，freelist 值
+  `x9=0xdcfead242fcb8b3f`——**内核 SLUB 元数据污染，不是 uevent 载荷地址**。
+  调用链 `mas_alloc_nodes←mas_preallocate←__vma_adjust←__split_vma←mmap_region←mmap`
+  （修后 Oops trace，`build/w25-android-run.log` L313 起）。
+- **重放机制（根因）**：模拟器把 `AT` 当 nop、`PAR_EL1` 未注册恒读 0；Linux v6.1
+  `is_spurious_el1_translation_fault()` 的 `!(par & SYS_PAR_EL1_F)` 恒真 → 判伪故障
+  → `__do_kernel_fault()` WARN 后 `return` → ERET 重放同 PC（w24 串口同 FAR 10 次）。
+- **修复**：`core/arm64.c` 注册 `PAR_EL1`（0xD5387400）、新增 `at_stage1()`
+  （AT stage1 变体；成功写 PA、失败写 `F|FST<<1`，非规范/EPD/缺根 DFSC=0x04）；
+  `core/arm64.h` 加 `emu64_par_el1()`。单测 `test_w25_at_par_spurious` 15 项
+  （映射命中/未映射/非规范/EPD/内核谓词/重复 fault 注入）。
+- **推进**：修后活锁消失，内核走真实 Oops（`Unable to handle kernel paging request`/
+  `Internal error: Oops`），但 `panic_on_oops=1` → `Kernel panic` 停机（L333）。
+  用 vendor_boot DTB `/chosen/bootargs` 追加 `oops=warn`（未改 system.img）重跑：
+  系统推进到 42.8s——`ueventd started`/解析 ueventd.rc、`apexd ActivateFlattenedApex`
+  /Bind mount APEX，随后 init 在 EL0 遇未实现指令（undef→SIGILL，exitcode=0x4）→
+  `Kernel panic - not syncing: Attempted to kill init!`（`build/w25-oowarn.log`
+  L284-L319）。修复版探针第一现场（`build/w25-sigill.err` #1）：
+  `ELR=0x7ff20a87fc ESR=0x260bc28 insn=0x1e60bc28`＝**`fcsel d8,d1,d0,lt`**
+  （§21.5 已知缺口族）→ 新阻塞＝init 早期 EL0 `FCSEL`（波26）；该轮 SLUB 污染
+  未复现（疑 RNG/分配历史非确定），污染写入者仍待抓。vdb 根未打 SELinux 标签仍在。
+- **回归**：make check RC=0（asm 51/51、fpvec 941/941、enc 53/53）、boottest/
+  android_check/stress RC=0；Debian `--jit 0 --max 2e9` rc=1 err=0、raw sha 与基线相同
+  且归一化串口逐行一致（`build/w25-debian-run2.log`/`compare2.txt`）。
+- **工具/文件**：`tools/diag_w25_fault.c`、`build/w25-fault.err`、
+  `build/w25-android-run.log`、`build/w25-watch*.err`、
+  `build/android/vendor_boot-w25-{nooops,oowarn}.img`、
+  `build/w25-{make-check-final,boottest2,android-check2,stress2}.log`。
+- **风险/欠账**：SLUB 污染根因未定位（不虚构）；`diag_w25_fault` 首次命中即退出；
+  AT 仅覆盖 stage1 常见变体；Debian 基线为 JIT 关。详见 L4B-STATUS §22。

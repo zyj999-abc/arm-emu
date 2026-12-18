@@ -3698,6 +3698,120 @@ static void test_epd_halves(void) {
     emu64_free(e);
 }
 
+/* 波25：AT S1E1R + PAR_EL1 双向单测——内核 is_spurious_el1_translation_fault()
+ * 的判定输入。正向（已映射 VA → F=0）；反向（未映射/非规范/EPD → F=1 且
+ * FST 为 translation fault），并验证「重复 fault」注入语义：同一 PC 反复
+ * 执行反复注入，ELR/FAR 稳定，PC 每次推进到异常向量而非越级。 */
+static int w25_kernel_predicate(uint64_t par) {
+    /* !(par & SYS_PAR_EL1_F) || ((FST & ESR_ELx_FSC_TYPE) != ESR_ELx_FSC_FAULT) */
+    if (!(par & 1ull)) return 1;
+    return (((par >> 1) & 0x3Full) & 0x3Cull) != 0x04ull;
+}
+
+static void test_w25_at_par_spurious(void) {
+    printf("== test_w25_at_par_spurious\n");
+    const uint64_t tcr39 = 25ull | (25ull << 16) | (2ull << 30); /* VA_BITS=39, 4K */
+    const uint64_t hi = 0xFFFFFF8000000000ull;    /* 39-bit 高半 canonical */
+    const uint64_t bad = 0xfffead242fcb8bbfULL;   /* 活锁现场非规范 VA */
+
+    emu64 *e = mk();
+    /* TTBR0：代码页（pt_setup4）；TTBR1：L1[0]=2MB 块 */
+    e->sctlr_el1 |= 1;
+    e->tcr_el1 = tcr39;
+    pt_setup4(e);
+    e->ttbr1_el1 = 0x40000;
+    {
+        uint64_t *r = (uint64_t *)(e->mem + 0x40000);
+        uint64_t *l1 = (uint64_t *)(e->mem + 0x41000);
+        memset(l1, 0, 4096);
+        r[0] = 0x41003;
+        l1[0] = 0x200000 | 1 | (1u << 10) | (1ull << 53) | (1ull << 54);
+    }
+
+#define W25_LOAD_X0(p, v) do {                                  \
+        emit((p), movz(1, 0, (uint32_t)((v) & 0xFFFF), 0));     \
+        emit((p), movk(1, 0, (uint32_t)(((v) >> 16) & 0xFFFF), 1)); \
+        emit((p), movk(1, 0, (uint32_t)(((v) >> 32) & 0xFFFF), 2)); \
+        emit((p), movk(1, 0, (uint32_t)(((v) >> 48) & 0xFFFF), 3)); \
+    } while (0)
+
+    /* 正向：映射高半 VA → AT 成功 */
+    prog p = {0};
+    W25_LOAD_X0(&p, hi);
+    emit(&p, 0xD5087800u);            /* at s1e1r, x0 */
+    emit(&p, 0xD5387400u | 1u);       /* mrs x1, par_el1 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK((emu64_reg(e, 1) & 1u) == 0, "AT 命中映射：PAR.F=0");
+    CHECK(emu64_reg(e, 1) == 0x200000ull, "AT 命中映射：PAR.PA=叶子块 PA");
+    CHECK(w25_kernel_predicate(emu64_reg(e, 1)) == 1,
+          "伪故障判定：映射命中判为 spurious（返回重试语义）");
+
+    /* 反向一：未映射高半索引 → F=1、FST=translation(level1) */
+    p = (prog){0};
+    W25_LOAD_X0(&p, hi + 0x400000ull);
+    emit(&p, 0xD5087800u);
+    emit(&p, 0xD5387400u | 1u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK((emu64_reg(e, 1) & 1u) == 1, "AT 未映射：PAR.F=1");
+    CHECK((((emu64_reg(e, 1) >> 1) & 0x3Full) & 0x3Cull) == 0x04ull,
+          "AT 未映射：PAR.FST 类型=translation fault（level1=0x05）");
+    CHECK(w25_kernel_predicate(emu64_reg(e, 1)) == 0,
+          "伪故障判定：真实 translation fault 不得判为 spurious");
+
+    /* 反向二：非规范 VA（活锁 FAR）→ F=1、FST=0x04(level0)、PAR=0x9 */
+    p = (prog){0};
+    W25_LOAD_X0(&p, bad);
+    emit(&p, 0xD5087800u);
+    emit(&p, 0xD5387400u | 1u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x9ull, "非规范 VA：PAR=0x9（F=1|FST=0x04<<1）");
+    CHECK(w25_kernel_predicate(emu64_reg(e, 1)) == 0,
+          "伪故障判定：非规范 VA 不得判为 spurious");
+
+    /* 反向三：EPD1=1 → F=1、FST=0x04 */
+    e->tcr_el1 = tcr39 | TCR_EPD1;
+    p = (prog){0};
+    W25_LOAD_X0(&p, hi);
+    emit(&p, 0xD5087800u);
+    emit(&p, 0xD5387400u | 1u);
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(emu64_reg(e, 1) == 0x9ull, "EPD1 命中：PAR=0x9（翻译错误 L0）");
+    e->tcr_el1 = tcr39;
+
+    /* 重复 fault 语义：EL1 读非规范 VA 反复注入，ELR/FAR 稳定，
+     * PC 每次进入 VBAR+0x200（证明「同一 PC 重放→同址再故障」链）。 */
+    e->ttbr0_el1 = 0x20000;
+    pt_setup4(e);                      /* 代码页 0x1000 可取指 */
+    e->ttbr1_el1 = 0;
+    e->vbar_el1 = 0x9000;
+    prog vec = {0};
+    emit_exit(&vec);
+    emu64_load(e, vec.buf, vec.n, 0x9200);
+    p = (prog){0};
+    W25_LOAD_X0(&p, bad);
+    emit(&p, 0xF9400001u);             /* ldr x1,[x0] */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    uint64_t elr0 = ENTRY + 4 * 4;
+    /* 4×movz/movk + ldr；注入消费一步预算，budget=5 时恰好停在向量入口 */
+    int rc = emu64_run(e, ENTRY, 5);
+    CHECK(rc == 1 && e->pc == 0x9200, "重复 fault：首次注入进入 el1_sync");
+    CHECK(e->far_el1 == bad, "重复 fault：FAR_EL1=非规范 VA");
+    CHECK(e->elr_el[1] == elr0, "重复 fault：ELR=faulting ldr 地址");
+    CHECK(e->esr_el1 == ((1ull << 25) | (0x25ull << 26) | 0x04),
+          "重复 fault：ESR=EC0x25/IL=1/WnR=0/FSC=0x04");
+    uint64_t elr_seen = e->elr_el[1];
+    rc = emu64_run(e, elr_seen, 1);    /* 内核原样重放故障指令 */
+    CHECK(rc == 1 && e->pc == 0x9200, "重复 fault：第二次注入仍进 el1_sync");
+    CHECK(e->far_el1 == bad && e->elr_el[1] == elr_seen,
+          "重复 fault：二次注入 FAR/ELR 与首次一致");
+    emu64_free(e);
+#undef W25_LOAD_X0
+}
+
 static void test_esr_far_encoding(void) {
     printf("== test_esr_far_encoding\n");
     /* r28 根因：r26 把 FAR_EL1 注册成 0xD5388600、ESR_EL1 注册成 0xD5388280
@@ -6072,6 +6186,7 @@ int main(void) {
     test_el1_user_va_abort();
     test_tbi_address();
     test_epd_halves();
+    test_w25_at_par_spurious();
     test_esr_far_encoding();
     test_undef_el0_vector();
     test_serror_injection();

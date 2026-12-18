@@ -230,6 +230,8 @@ uint64_t emu64_esr_el1(const emu64 *e);
 uint64_t emu64_elr_el1(const emu64 *e);
 uint64_t emu64_far_el1(const emu64 *e);
 uint64_t emu64_spsr_el1(const emu64 *e);
+/* 波25：PAR_EL1（AT 地址翻译结果，F=bit0/FST=bits[6:1]/PA=bits[47:12]）。 */
+uint64_t emu64_par_el1(const emu64 *e);
 uint32_t emu64_el(const emu64 *e);
 
 /* Debug 注入最小骨架：kind 决定 EC（LOW/CUR 按来源 EL）。
