@@ -320,6 +320,52 @@ def csel(wide, rd, rn, rm, cond):
             (rn << 5) | rd)
 
 
+# ---- 波26：FCSEL / FMAX / FMIN / UCVTF(FP-lane) / AdvSIMD 加宽比较族 ----
+def fp_fcsel(wide, rd, rn, rm, cond):
+    return (0x1E200C00 | (wide << 22) | (rm << 16) | (cond << 12) |
+            (rn << 5) | rd)
+
+
+def fp_fmaxmin(mx, wide, rd, rn, rm):
+    return ((0x1E204800 if mx else 0x1E205800) | (wide << 22) |
+            (rm << 16) | (rn << 5) | rd)
+
+
+def fp_ucvtf_r(wide, rd, rn):
+    return 0x7E21D800 | (wide << 22) | (rn << 5) | rd
+
+
+def n_uaddw(sz, q, rd, rn, rm):
+    return 0x2E201000 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
+
+
+def n_cmhi(sz, q, rd, rn, rm):
+    return 0x2E203400 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
+
+
+def n_uqsub(sz, q, rd, rn, rm):
+    return 0x2E202C00 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
+
+
+def n_cmtst(sz, q, rd, rn, rm):
+    return 0x0E208C00 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
+
+
+def n_vneg(sz, q, rd, rn):
+    return 0x2E20B800 | (q << 30) | (sz << 22) | (rn << 5) | rd
+
+
+def ld234(nib, sz, q, load, post, rm, rn, rt):
+    return (0x0C000000 | (q << 30) | (load << 22) | (post << 23) |
+            (rm << 16) | (nib << 12) | (sz << 10) | (rn << 5) | rt)
+
+
+def ldadd(sz, a, l, rs, rt, rn):
+    # size 111000 A L 1 opc(6)=0 Rn Rt；bit21=1 为族内固定位（clang 基准）
+    return (((sz & 3) << 30) | (0x38 << 24) | (1 << 21) | (a << 23) |
+            (l << 22) | (rs << 16) | (rn << 5) | rt)
+
+
 MOVI_WORDS = [
     0x4F00E420, 0x4F00E667, 0x0F00E4A0, 0x4F008441, 0x4F000462,
     0x0F0226A4, 0x4F00C625, 0x0F01A446, 0x6F00E420,
@@ -842,8 +888,145 @@ def case_csel():
     return out
 
 
+def case_w26_fp_sel_max():
+    out = []
+    # FCSEL：subs 造 N=1（lt 真 / eq 假），再测 al/ne
+    for wide, tab in ((0, F32), (1, F64)):
+        for cond, cname in ((0, "eq"), (11, "lt"), (14, "al")):
+            for a, b in (("one", "two"), ("pi", "mone")):
+                p = P()
+                p.set_x(4, 5); p.set_x(5, 9)
+                p.w(subs_w(4, 5))
+                if wide:
+                    p.set_d(2, tab[a]); p.set_d(3, tab[b])
+                else:
+                    p.set_s(2, tab[a]); p.set_s(3, tab[b])
+                p.w(fp_fcsel(wide, 1, 2, 3, cond))
+                p.res_d(1) if wide else p.res_s(1)
+                out.append((f"fcsel.{'d' if wide else 's'} {cname}({a},{b})",
+                            p.finish()))
+    # FMAX/FMIN：数值、零符号、NaN 传播、SNaN
+    vals = ["one", "mone", "two", "inf", "ninf", "zero", "nz",
+            "qnan", "snan"]
+    for wide, tab in ((0, F32), (1, F64)):
+        for mx in (True, False):
+            for a in vals:
+                for b in vals[:7]:
+                    p = P()
+                    if wide:
+                        p.set_d(2, tab[a]); p.set_d(3, tab[b])
+                    else:
+                        p.set_s(2, tab[a]); p.set_s(3, tab[b])
+                    p.w(fp_fmaxmin(mx, wide, 1, 2, 3))
+                    p.res_d(1) if wide else p.res_s(1)
+                    out.append((f"{'fmax' if mx else 'fmin'}."
+                                f"{'d' if wide else 's'}({a},{b})", p.finish()))
+    # UCVTF（FP lane 位型→FP）：典型整数位型与随机位
+    for wide in (0, 1):
+        for u in (0, 1, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000,
+                  0x12345678, 0xDEADBEEF):
+            p = P()
+            if wide:
+                p.set_d(2, u)
+            else:
+                p.set_s(2, u & 0xFFFFFFFF)
+            p.w(fp_ucvtf_r(wide, 1, 2))
+            p.res_d(1) if wide else p.res_s(1)
+            out.append((f"ucvtf_r.{'d' if wide else 's'}({u:#x})", p.finish()))
+    return out
+
+
+def case_w26_neon_widen_cmp():
+    out = []
+    payloads = [bytes(range(16)), bytes((i * 13 + 7) & 0xFF for i in range(16)),
+                b"\xff" * 16, b"\x00" * 16]
+    for enc, nm in ((n_uaddw, "uaddw"), (n_cmhi, "cmhi"),
+                    (n_uqsub, "uqsub"), (n_cmtst, "cmtst")):
+        for sz, lanes in ((0, "16b/8h"), (1, "8h/4s"), (2, "4s/2d")):
+            for q in (0, 1):
+                for pay in payloads[:2]:
+                    p = P()
+                    p.set_q(2, pay)
+                    p.set_q(3, bytes((i * 5 + 3) & 0xFF for i in range(16)))
+                    p.w(enc(sz, q, 1, 2, 3))
+                    p.res_q(0, 1)
+                    out.append((f"{nm} sz={sz} q={q}", p.finish()))
+    for sz, lanes in ((0, "16b"), (1, "8h"), (2, "4s"), (3, "2d")):
+        for q in (0, 1):
+            if sz == 3 and not q:
+                continue
+            p = P()
+            p.set_q(2, bytes((i * 11 + 5) & 0xFF for i in range(16)))
+            p.w(n_vneg(sz, q, 1, 2))
+            p.res_q(0, 1)
+            out.append((f"vneg sz={sz} q={q}", p.finish()))
+    return out
+
+
+def case_w26_neon_ld234():
+    out = []
+    payload = bytes((i * 7 + 3) & 0xFF for i in range(64))
+    for nib, nstruct, lanes in ((8, 2, "2reg"), (4, 3, "3reg"), (0, 4, "4reg")):
+        for sz, esz in ((0, 1), (1, 2), (2, 4), (3, 8)):
+            for q in (0, 1):
+                if q == 0 and sz == 3:
+                    continue
+                # load
+                p = P()
+                buf = p.const(payload)
+                p.set_x(10, buf)
+                p.w(ld234(nib, sz, q, 1, 0, 0, 10, 5))
+                for s in range(nstruct):
+                    p.res_q(s, (5 + s) & 31)
+                out.append((f"ld{nstruct} sz={sz} q={q}", p.finish()))
+                # store + 回读
+                p = P()
+                buf = p.const(b"\x00" * 64)
+                p.set_x(10, buf)
+                for s in range(nstruct):
+                    p.set_q((5 + s) & 31,
+                             bytes(((i + s * 17 + 1) & 0xFF) for i in range(16)))
+                p.w(ld234(nib, sz, q, 0, 0, 0, 10, 5))
+                for s in range(nstruct):
+                    p.w(ldr_q((5 + s) & 31, 10))
+                    p.res_q(nstruct + s, (5 + s) & 31)
+                p.res_x(8, 10)
+                out.append((f"st{nstruct} sz={sz} q={q}", p.finish()))
+    return out
+
+
 CASES = []
 CASES += case_fmov_imm()
+CASES += case_w26_fp_sel_max()
+CASES += case_w26_neon_widen_cmp()
+CASES += case_w26_neon_ld234()
+
+
+def case_w26_ldadd():
+    out = []
+    for sz, name in ((2, "w"), (3, "x")):
+        for a in (0, 1):
+            for l in (0, 1):
+                for old, addv in ((0x11, 0x22), (0xFFFFFFFF, 1),
+                                  (0, 0xFFFFFFFFFFFFFFFF if sz == 3 else 0xFFFFFFFF)):
+                    p = P()
+                    raw = (old & ((1 << (8 * (1 << sz))) - 1)).to_bytes(8, "little")
+                    buf = p.const(raw + b"\x00" * 8)
+                    p.set_x(10, buf)
+                    p.set_x(11, addv)
+                    p.w(ldadd(sz, a, l, 11, 0, 10))     # ldadd rt=x0, rs=x11
+                    p.w(ldr_x(1, 10, 0))
+                    p.res_x(0, 0)                       # 旧值
+                    p.res_x(1, 1)                       # 新内存值
+                    out.append((f"ldadd{'al' if a and l else 'a' if a else 'l' if l else ''}"
+                                f".{name} old={old:#x} add={addv:#x}", p.finish()))
+    return out
+
+
+# LDADD 不列入 Unicorn 用例：实测 Unicorn 2.1.4 在任何 CPU 模型下均对 LSE
+# 原子抛 UC_ERR_EXCEPTION（build/w26-ldadd-unicorn.err），语义改由
+# tools/simd_ref._ldadd + difftest（tools/programs/w26_ldadd.asm）与
+# tests/test_core.c::test_w26_ldadd 覆盖。
 CASES += case_scalar_bin()
 CASES += case_fcvt_int()
 CASES += case_frint()

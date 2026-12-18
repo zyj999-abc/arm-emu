@@ -66,6 +66,21 @@ PLAT_PUB_VERSIONED_CIL = b"""; armemu wave22 placeholder plat_pub_versioned (emp
 (block plat_pub_versioned)
 """
 
+# 波26：vendor 文件上下文。此前自建 vendor.img 无 file_contexts，vdb 根
+# inode（ino=2）始终 tcontext=unlabeled，init/vendor_init/ueventd/apexd 遍历
+# "/" 持续 AVC denied（build/w25-oowarn.log）。libselinux 的
+# selinux_android_file_context_handle() 会加载 /vendor/etc/selinux/
+# vendor_file_contexts；条目按「先匹配先生效」排序，故具体路径置于 "/" 之前。
+# 标签全部复用 plat 已有类型，不引入新类型，避免与 GSI 策略符号集冲突。
+VENDOR_FILE_CONTEXTS = b"""# armemu wave26 minimal vendor file contexts
+/etc/selinux(/.*)?        u:object_r:sepolicy_file:s0
+/etc(/.*)?                u:object_r:vendor_configs_file:s0
+/dev/vdb[0-9]*            u:object_r:block_device:s0
+/dev/block(/.*)?          u:object_r:block_device:s0
+/dev(/.*)?                u:object_r:device:s0
+/                         u:object_r:vendor_file:s0
+"""
+
 
 def check_mapping(system_img: str, vers: str) -> bool:
     """用 debugfs 列 /system/etc/selinux/mapping，确认 <vers>.cil 存在。"""
@@ -107,6 +122,7 @@ def main() -> int:
         "etc/selinux/plat_sepolicy_vers.txt": (a.vers + "\n").encode(),
         "etc/selinux/vendor_sepolicy.cil": VENDOR_CIL,
         "etc/selinux/plat_pub_versioned.cil": PLAT_PUB_VERSIONED_CIL,
+        "etc/selinux/vendor_file_contexts": VENDOR_FILE_CONTEXTS,
     }
     for rel, data in files.items():
         p = os.path.join(stage, rel)
@@ -121,6 +137,29 @@ def main() -> int:
     cmd = ["mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096",
            "-L", "vendor", "-d", stage, out, "%dM" % a.size_mb]
     subprocess.run(cmd, cwd=ROOT, check=True)
+    # 波26：把 SELinux 上下文直接烧进 ext4 inode（xattr），不依赖 init
+    # restorecon。原因：本环境 init 第二阶段的 vendor_file_contexts 虽已加载
+    # （build/w26-android-run.log L272），但 vdb 根 inode(ino=2) 仍 unlabeled，
+    # 说明此路径不经过递归 restorecon（真实设备镜像由构建系统预置 xattr）。
+    # debugfs ea_set 会自行分配外部 xattr 块并维护 bitmap/checksum，
+    # 写后 e2fsck -fn 无告警（build/w26-vendor-xattr-test.img 实测）。
+    xattrs = [
+        ("<2>", "u:object_r:vendor_file:s0"),          # vendor 根
+        ("/etc", "u:object_r:vendor_configs_file:s0"),
+        ("/etc/selinux", "u:object_r:vendor_configs_file:s0"),
+        ("/etc/selinux/vendor_file_contexts", "u:object_r:file_contexts_file:s0"),
+        ("/etc/selinux/vendor_sepolicy.cil", "u:object_r:sepolicy_file:s0"),
+        ("/etc/selinux/plat_pub_versioned.cil", "u:object_r:sepolicy_file:s0"),
+        ("/etc/selinux/plat_sepolicy_vers.txt", "u:object_r:vendor_configs_file:s0"),
+    ]
+    for path, ctx in xattrs:
+        try:
+            subprocess.run(["debugfs", "-w", "-R",
+                            "ea_set %s security.selinux %s" % (path, ctx), out],
+                           check=True, capture_output=True)
+        except (FileNotFoundError, subprocess.CalledProcessError) as ex:
+            print("警告：debugfs ea_set %s 失败（%s），退回仅 file_contexts" % (path, ex),
+                  file=sys.stderr)
     sz = os.path.getsize(out)
     h = hashlib.sha256(open(out, "rb").read()).hexdigest()
     print("vendor 镜像: %s (%d bytes, sha256=%s)" % (a.o, sz, h))

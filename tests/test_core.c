@@ -6120,6 +6120,334 @@ static void test_simd_shift_imm_w21(void) {
     emu64_free(e);
 }
 
+/* 波26：FCSEL / UADDW(UADDW2) / CMHI / UQSUB / CMTST / NEG(向量) /
+ * LD4(ST4) / FMAX·FMIN / UCVTF(FP lane) / LDADD 单测。编码基准来自
+ * clang -target=aarch64（build/w26-enc*.S/.o）与 Unicorn/refmodel 对拍。 */
+static void w26_run(emu64 *e, prog *p) {
+    if (emu64_load(e, p->buf, p->n, 0x4000) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(e, 0x4000, 1000000);
+    if (rc == -1) { fprintf(stderr, "run error %d pc=%llx\n", emu64_last_error(e),
+                            (unsigned long long)e->pc); exit(2); }
+    if (rc != 0) { fprintf(stderr, "expected halt, got rc=%d\n", rc); exit(2); }
+}
+
+static void test_w26_isa_gaps(void) {
+    printf("== test_w26_isa_gaps\n");
+    emu64 *e;
+    prog p;
+    uint8_t *m;
+
+    /* --- FCSEL：subs 造 N=1,V=0；lt 真取 Rn=1.0，eq 假取 Rm=2.0 --- */
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0x1, 0));
+    emit(&p, 0x9E670000u | (4 << 5) | 2);          /* fmov d2,x4 */
+    emit(&p, movz(1, 5, 0x2, 0));
+    emit(&p, 0x9E670000u | (5 << 5) | 3);          /* fmov d3,x5 */
+    emit(&p, movz(1, 6, 0x5, 0));
+    emit(&p, movz(1, 7, 0x9, 0));
+    emit(&p, subs_reg(0, 31, 6, 7));                /* WZR: N=1 Z=0 V=0 */
+    emit(&p, 0x1E63BC41u);                          /* fcsel d1,d2,d3,lt */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);          /* fmov x29,d1 */
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x1ull,
+          "fcsel.d lt 取 Rn（位型 1）");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0x1, 0));
+    emit(&p, 0x9E670000u | (4 << 5) | 2);
+    emit(&p, movz(1, 5, 0x2, 0));
+    emit(&p, 0x9E670000u | (5 << 5) | 3);
+    emit(&p, movz(1, 6, 0x5, 0));
+    emit(&p, movz(1, 7, 0x9, 0));
+    emit(&p, subs_reg(0, 31, 6, 7));
+    emit(&p, 0x1E630C41u);                          /* fcsel d1,d2,d3,eq */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x2ull,
+          "fcsel.d eq 取 Rm（位型 2）");
+    emu64_free(e);
+
+    /* --- UADDW/UADDW2 .8h：目的占满 128 位；Q 只选 Vm 半区 --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    for (int i = 0; i < 16; i++) {
+        m[0x1000 + i] = (uint8_t)(i + 1);
+        m[0x1010 + i] = (uint8_t)(i * 5 + 3);
+    }
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x1010, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(4, 1, 0));                  /* v4 = 源宽 */
+    emit(&p, ldur_q_w24(5, 2, 0));                  /* v5 = 窄源 */
+    emit(&p, 0x2E251080u);                          /* uaddw v0.8h,v4.8h,v5.8b */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit(&p, 0x6E251081u);                          /* uaddw2 v1.8h,v4.8h,v5.16b */
+    emit(&p, str_q_w24(1, 3, 0x10));
+    emit_exit(&p);
+    w26_run(e, &p);
+    {
+        uint8_t exp0[16], exp1[16];
+        for (int i = 0; i < 8; i++) {
+            unsigned a = m[0x1000 + 2 * i] | (m[0x1000 + 2 * i + 1] << 8);
+            unsigned b0 = m[0x1010 + i];
+            unsigned b1 = m[0x1010 + 8 + i];
+            exp0[2 * i] = (uint8_t)(a + b0);
+            exp0[2 * i + 1] = (uint8_t)((a + b0) >> 8);
+            exp1[2 * i] = (uint8_t)(a + b1);
+            exp1[2 * i + 1] = (uint8_t)((a + b1) >> 8);
+        }
+        CHECK(memcmp(m + 0x2000, exp0, 16) == 0, "uaddw .8h 全 128 位（Vm 低半）");
+        CHECK(memcmp(m + 0x2010, exp1, 16) == 0, "uaddw2 .8h 全 128 位（Vm 高半）");
+    }
+    emu64_free(e);
+
+    /* --- UADDW .4s 抽验（lane0/lane3）与 size=11 非法反向 --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    for (int i = 0; i < 16; i++) {
+        m[0x1000 + i] = (uint8_t)(0x10 + i);
+        m[0x1010 + i] = (uint8_t)(i * 3 + 1);
+    }
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x1010, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(4, 1, 0));
+    emit(&p, ldur_q_w24(5, 2, 0));
+    emit(&p, 0x2E651080u);                          /* uaddw v0.4s,v4.4s,v5.4h */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    {
+        unsigned a0 = 0x13121110u, b0 = 0x0401u;
+        unsigned a3 = 0x1F1E1D1Cu, b3 = 0x1613u;
+        CHECK((uint32_t)(m[0x2000] | (m[0x2001] << 8) |
+                         (m[0x2002] << 16) | (m[0x2003] << 24)) == a0 + b0,
+              "uaddw .4s lane0");
+        CHECK((uint32_t)(m[0x200C] | (m[0x200D] << 8) |
+                         (m[0x200E] << 16) | (m[0x200F] << 24)) == a3 + b3,
+              "uaddw .4s lane3");
+    }
+    emu64_free(e);
+
+    /* size=11 未分配 → 显式非法 */
+    e = mk(); p = (prog){0};
+    emit(&p, 0x2EE31040u);                          /* uaddw size=11 */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    CHECK(emu64_run(e, ENTRY, 8) == -1 &&
+          emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "uaddw size=11 → 非法");
+    emu64_free(e);
+
+    /* --- CMHI .4s：无符号大于；.1d(Q=0) 非法反向 --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    memset(m + 0x1000, 0x01, 16);
+    memset(m + 0x1010, 0x02, 16);
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x1010, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(4, 1, 0));
+    emit(&p, ldur_q_w24(5, 2, 0));
+    emit(&p, 0x6EA53480u);                          /* cmhi v0.4s,v4.4s,v5.4s */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(m[0x2000] == 0 && m[0x2004] == 0 && m[0x201C] == 0,
+          "cmhi 1>2 为假（全零）");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, 0x2EE23440u);                          /* cmhi v0.1d,.,.（Q=0） */
+    emu64_load(e, p.buf, p.n, ENTRY);
+    CHECK(emu64_run(e, ENTRY, 8) == -1 &&
+          emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+          "cmhi .1d Q=0 → 非法");
+    emu64_free(e);
+
+    /* --- UQSUB .8h：下溢饱和 + FPSR.QC（bit27）置位且 sticky --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    memset(m + 0x1000, 0x00, 16);
+    memset(m + 0x1010, 0x05, 16);
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x1010, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(4, 1, 0));
+    emit(&p, ldur_q_w24(5, 2, 0));
+    emit(&p, 0x6E252C80u);                          /* uqsub v0.8h,v4.8h,v5.8h */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(m[0x2000] == 0 && m[0x2002] == 0 && m[0x200E] == 0,
+          "uqsub 下溢钳 0");
+    CHECK((e->fpsr & 0x08000000u) != 0, "uqsub 置 FPSR.QC(bit27)");
+    emu64_free(e);
+
+    /* --- CMTST .4s：按位与非零 --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    memset(m + 0x1000, 0x0F, 16);
+    memset(m + 0x1010, 0xF0, 16);
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x1010, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(4, 1, 0));
+    emit(&p, ldur_q_w24(5, 2, 0));
+    emit(&p, 0x4EA58C80u);                          /* cmtst v0.4s,v4.4s,v5.4s */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(m[0x2000] == 0 && m[0x2003] == 0, "cmtst 0x0F&0xF0=0 → 全零");
+    emu64_free(e);
+
+    /* --- NEG(向量) .4s --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    memset(m + 0x1000, 0, 16);
+    m[0x1000] = 0x01;
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, ldur_q_w24(2, 1, 0));
+    emit(&p, 0x6EA0B840u);                          /* neg v0.4s,v2.4s */
+    emit(&p, str_q_w24(0, 3, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(m[0x2000] == 0xFF && m[0x2001] == 0xFF &&
+          m[0x2002] == 0xFF && m[0x2003] == 0xFF,
+          "neg .4s lane0: 1 -> -1（0xFFFFFFFF）");
+    CHECK(m[0x2004] == 0 && m[0x2007] == 0, "neg .4s lane1: 0 -> 0");
+    emu64_free(e);
+
+    /* --- LD4：lane 交错（reg s lane i = mem[i*4+s]） --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    for (int i = 0; i < 64; i++)
+        m[0x1000 + i] = (uint8_t)(i * 7 + 3);
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 3, 0x2000, 0));
+    emit(&p, 0x4C400020u);                          /* ld4 {v0..v3}.16b,[x1] */
+    for (int s = 0; s < 4; s++)
+        emit(&p, str_q_w24(s, 3, s * 16));
+    emit_exit(&p);
+    w26_run(e, &p);
+    {
+        int ok = 1;
+        for (int s = 0; s < 4; s++)
+            for (int i = 0; i < 16; i++)
+                if (m[0x2000 + s * 16 + i] != (uint8_t)((i * 4 + s) * 7 + 3))
+                    ok = 0;
+        CHECK(ok, "ld4 .16b lane 交错布局");
+    }
+    emu64_free(e);
+
+    /* --- ST4：逆布局写回 --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    memset(m + 0x1000, 0, 64);
+    for (int s = 0; s < 4; s++)
+        for (int i = 0; i < 16; i++)
+            m[0x1000 + s * 16 + i] = (uint8_t)(s * 32 + i);
+    emit(&p, movz(1, 1, 0x1000, 0));
+    emit(&p, movz(1, 2, 0x3000, 0));
+    for (int s = 0; s < 4; s++)
+        emit(&p, ldur_q_w24(s, 1, s * 16));
+    emit(&p, 0x4C000040u);                          /* st4 {v0..v3}.16b,[x2] */
+    emit_exit(&p);
+    w26_run(e, &p);
+    {
+        int ok = 1;
+        for (int i = 0; i < 16; i++)
+            for (int s = 0; s < 4; s++)
+                if (m[0x3000 + i * 4 + s] != (uint8_t)(s * 32 + i))
+                    ok = 0;
+        CHECK(ok, "st4 .16b lane 交错写回");
+    }
+    emu64_free(e);
+
+    /* --- FMAX/FMIN：零符号与 SNaN 传播 --- */
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0, 0));
+    emit(&p, 0x9E670000u | (4 << 5) | 2);          /* d2 = +0 */
+    emit(&p, movz(1, 5, 0, 0));
+    emit(&p, movk(1, 5, 0x8000, 3));                /* x5 = 0x8000000000000000 */
+    emit(&p, 0x9E670000u | (5 << 5) | 3);          /* d3 = -0 */
+    emit(&p, 0x1E634841u);                          /* fmax d1,d2,d3 */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x0000000000000000ull, "fmax(+0,-0)=+0");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0, 0));
+    emit(&p, 0x9E670000u | (4 << 5) | 2);
+    emit(&p, movz(1, 5, 0, 0));
+    emit(&p, movk(1, 5, 0x8000, 3));
+    emit(&p, 0x9E670000u | (5 << 5) | 3);
+    emit(&p, 0x1E635841u);                          /* fmin d1,d2,d3 */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x8000000000000000ull, "fmin(+0,-0)=-0");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0x0001, 0));
+    emit(&p, movk(1, 4, 0x7FF0, 3));                /* x4 = 0x7FF0000000000001 */
+    emit(&p, 0x9E670000u | (4 << 5) | 2);          /* d2 = SNaN */
+    emit(&p, movz(1, 5, 0x1, 0));
+    emit(&p, 0x9E670000u | (5 << 5) | 3);          /* d3 = 1.0 */
+    emit(&p, 0x1E634841u);                          /* fmax d1,d2,d3 */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x7FF8000000000001ull,
+          "fmax SNaN 传播并 quiet（IOC）");
+    CHECK((e->fpsr & 0x1u) != 0, "fmax SNaN 置 IOC");
+    emu64_free(e);
+
+    /* --- UCVTF（标量 FP lane 位型→FP）：2 → 2.0f --- */
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0x2, 0));
+    emit(&p, 0x1E270000u | (4 << 5) | 2);          /* fmov s2,w4 */
+    emit(&p, 0x7E21D841u);                          /* ucvtf s1,s2 */
+    emit(&p, 0x1E260000u | (1 << 5) | 29);         /* fmov w29,s1 */
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x40000000u, "ucvtf_r.s: 2 → 2.0f");
+    emu64_free(e);
+
+    /* --- LDADD：旧值回写 + 内存加 Rs（64/32 位、A/L 变体） --- */
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    {
+        uint64_t *q = (uint64_t *)(m + 0x1000);
+        q[0] = 0x11;
+        emit(&p, movz(1, 10, 0x1000, 0));
+        emit(&p, movz(1, 0, 0x22, 0));
+        emit(&p, 0xF820014Bu);                      /* ldadd x0,x11,[x10] */
+        emit(&p, str_x(11, 10, 8));                 /* 旧值存到 +8 */
+        emit(&p, ldr_x(12, 10, 0));
+        emit(&p, str_x(12, 10, 16));                /* 新值存到 +16 */
+        emit_exit(&p);
+        w26_run(e, &p);
+        CHECK(*(uint64_t *)(m + 0x1000) == 0x33, "ldadd 64 位：mem 0x11+0x22");
+        CHECK(*(uint64_t *)(m + 0x1008) == 0x11, "ldadd 64 位：旧值回写 Rt");
+    }
+    emu64_free(e);
+
+    e = mk(); p = (prog){0}; m = emu64_mem(e);
+    {
+        uint32_t *w = (uint32_t *)(m + 0x1000);
+        w[0] = 0xFFFFFFFFu;
+        emit(&p, movz(1, 10, 0x1000, 0));
+        emit(&p, movz(1, 0, 0x1, 0));
+        emit(&p, 0xB8600141u);                      /* ldaddl w0,w1,[x10] */
+        emit(&p, str_w(1, 10, 8));
+        emit(&p, ldr_w(12, 10, 0));
+        emit(&p, str_w(12, 10, 16));
+        emit_exit(&p);
+        w26_run(e, &p);
+        CHECK(w[0] == 0, "ldaddl 32 位：0xFFFFFFFF+1 回绕");
+        CHECK(*(uint32_t *)(m + 0x1008) == 0xFFFFFFFFu, "ldaddl：旧值回写 Wt");
+    }
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -6219,6 +6547,7 @@ int main(void) {
     test_simd_shift_imm_w21();
     test_simd_ushr();
     test_simd_ldst_post();
+    test_w26_isa_gaps();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

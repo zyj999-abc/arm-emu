@@ -13,7 +13,7 @@
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
-| L4b-3 init/早期用户态 | **PARTIAL（波25）** | 第一/第二阶段均启动；波24 清除两级 SIGILL（UMIN/MVN/XTN，见 §21）；**波25 清除 ueventd spurious-fault 活锁**——根因是模拟器缺 `AT`/`PAR_EL1` 致内核把所有 EL1 translation fault 误判「spurious」而重放（修见 §22）；修后内核走真实 Oops，但 `panic_on_oops=1` 停机。下一阻塞＝上游 SLUB `maple_node` cache freelist 非规范污染 + panic-on-oops（另 vdb 根未打 SELinux 标签） |
+| L4b-3 init/早期用户态 | **PARTIAL（波26）** | 第一/第二阶段均启动；波24/25 清除 UMIN/MVN/XTN 与 spurious-fault 活锁；**波26 实现 FCSEL 及 uaddw/cmhi/uqsub/cmtst/neg(向量)/ucvtf/fmax/ld2-4/ldadd 等缺口**，init EL0 SIGILL 消除，推进到 47.36s（apexd-bootstrap 完成、linkerconfig 失败非致命、prng_seeder、servicemanager）；vdb 根 unlabeled AVC 经 vendor.img inode xattr 修复归零。下一阻塞＝`boringssl_self_test64` 干净退出非零触发重启（无 SIGILL，子项待捕；另 linkerconfig 配置缺口；见 §23） |
 | L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
 | L4b-4 virtio-blk + /system 挂载 | **PASS（波17，见 §14）** | slot1 `0x0A00_0200` virtio-blk 真核识别：Android GSI `[vda] 4023080×512B` 且 `EXT4-fs (vda): mounted filesystem`（FirstStageMount fatal 消失）；Debian `[vda] 16384×512B`。下一阻塞：clear_user 遍历失败未注入数据中止 → err=3 |
 
@@ -1662,3 +1662,140 @@ build/w25-debian-{run2.log,compare2.txt}
   保持到异常处理结束，step_hook 条件会把向量指令重复计为 undef
   （`build/w25-sigill.err` 仅 `#1` 有效）。
 - vdb 根标签缺失未修，仍是并行阻断项。
+
+## 23. 波26：FCSEL 及 init 路径剩余 ISA 缺口推进（本波）
+
+### 23.1 结论（先定性）
+
+- **FCSEL 实现后 init EL0 SIGILL 消除**：旧阻塞 `fcsel d8,d1,d0,lt`
+  （`build/w25-sigill.err` #1，ELR=0x7ff20a87fc）已按 ARMv8-A 语义实现
+  （cond→NZCV 判定、S/D 两宽、目的上半清零）。最终轮（新 vendor 镜像，
+  `--max 3200000000`，w26c）推进到 **47.36s**：`init second stage`、
+  secilc 策略编译、`apexd-bootstrap` exit 0、linkerconfig（失败但非致命）、
+  `prng_seeder` early-init、servicemanager/apexd ready；随后
+  `boringssl_self_test64` 干净退出非零 → init `reboot_on_failure
+  reboot,boringssl-self-check-failed` → `Reboot failed -- System halted`
+  （L330）。全程无 "Attempted to kill init"、无 SIGILL/undef 日志。
+- **vdb 根 unlabeled AVC 已消除**：把 SELinux 上下文直接烧进自建
+  vendor.img 的 ext4 inode xattr（根 ino=2 → `vendor_file`），并补
+  `vendor_file_contexts`。w26b/w26c 实测 `grep -c unlabeled` = **0**
+  （修复前 w25-oowarn 同 AVC 数十条）；`vendor_file_contexts` 文件改烧
+  `file_contexts_file` 后读取 AVC 亦消失（plat 策略允许 kernel/vendor_init
+  /init 读）。
+- **本波补齐指令族**：FCSEL、UCVTF（标量 FP-lane→FP）、FMAX/FMIN、
+  UADDW/UADDW2、CMHI、UQSUB（含 FPSR.QC）、CMTST、NEG(vector)、
+  LD2/LD3/LD4/ST2/ST3/ST4（lane 交错多结构）、LDADD/LDADDA/LDADDL/LDADDAL。
+  fpvec_diff 对 Unicorn 逐例对拍 **1316/1316**（较波25 的 941 新增 375 例，
+  TCG=1316 fallback=0）；difftest（core vs refmodel）**52/52 asm + 1316/1316
+  fpvec**。
+- **下一阻塞＝非指令类（两层）**：① `linkerconfig: Check failed:
+  !"undefined var" SANITIZER_DEFAULT_VENDOR is not defined`（43.3s）→
+  SIGABRT，init 记为 oneshot 失败后继续；② 更靠后的
+  `boringssl_self_test64` 干净退出非零，init 按 rc 的
+  `reboot_on_failure reboot,boringssl-self-check-failed` 触发重启
+  （47.36s，w26c L330）。两者均无非法指令证据（无 SIGILL/undef/crash_dump
+  日志），但 boringssl 具体失败子项尚未捕获，需后续用 diag 引导抓取。
+
+### 23.2 取证与定性证据链（实测）
+
+| 环节 | 命令 | 关键输出 |
+|---|---|---|
+| FCSEL 修复验证 | `python3 tools/boot_android_run.py ... --max 2600000000 --out build/w26-android-run.log` | rc=1 cycles=2,599,969,063 err=0；L317 `Service 'apexd-bootstrap' (pid 56) exited with status 0`；无 `Attempted to kill init` |
+| 最终推进 | 同上但 `--max 3200000000 --out build/w26c-android-run.log` | rc=1 cycles=3,199,968,888 err=0；L312 linkerconfig 失败、L318 init 记录失败、L325 prng_seeder、L330 `reboot: Restarting system with command 'boringssl-self-check-failed'` |
+| 新阻塞（linkerconfig） | `build/w26-android-run.log` | L321 `linkerconfig: Check failed: !"undefined var" SANITIZER_DEFAULT_VENDOR is not defined`；L322 SIGABRT；L325 init 记录 oneshot 失败后继续（旧 vendor 轮） |
+| vdb 根标签修复验证 | 同上但 `--disk2` 指向带 xattr 的新 vendor.img，`--out build/w26b-android-run.log` | L265-L267 加载 `/vendor/etc/selinux/vendor_file_contexts`；全文 `grep -c unlabeled` = 0；L279-L284 仅剩 file_contexts 文件读取 AVC（旧标签 sepolicy_file） |
+| file_contexts 文件标签修正验证 | 同最终轮 w26c（标签改 `file_contexts_file`） | `grep -c unlabeled` = 0；无 sepolicy_file/file_contexts_file 读取 AVC（残余仅 /dev tmpfs relabelto 与 kmsg_debug/prng_seeder 等策略层拒绝） |
+| xattr 注入一致性 | `debugfs -R "ea_list <2>" build/android/vendor.img; e2fsck -fn ...` | 根：`security.selinux (25) = "u:object_r:vendor_file:s0"`；e2fsck Pass5 无告警 |
+| Unicorn LSE 不可用 | 见 `build/w26-ldadd-unicorn.err` | default/A53/A72 均 `UC_ERR_EXCEPTION`；MAX 执行但 mem/x0 不变（非金标准），故 LDADD 以 refmodel+架构语义+单测覆盖 |
+| Unicorn 逐例对拍 | `python3 tools/fpvec_diff.py > build/w26-fpvec.log` | `1316 passed, 0 failed, 1316 total; TCG=1316 fallback=0` |
+| core vs refmodel | `python3 tools/difftest.py > build/w26-difftest.log` | `52/52 asm passed`（含新增 `w26_ldadd.asm`）；`1316/1316 fpvec passed` |
+
+### 23.3 修复内容（diff 摘要）
+
+- `core/arm64.c`
+  - 标量 FP：`fp_scalar_decode/one` 增 `FPF_FCSEL / FPF_UCVTF_R /
+    FPF_FMAX / FPF_FMIN`。FCSEL 读 `cond=bits[15:12]` 经既有 `cond_ok(nzcv)`；
+    FMAX/FMIN NaN 走 `fp{32,64}_nan_result`（SNaN quiet + IOC），零符号规则
+    （FMAX 仅两操作数同为 -0 才 -0；FMIN 任一 -0 即 -0）由 Unicorn 拟合。
+  - NEON/CSEL 层：新增 `NF_WIDEN/NF_CMHI/NF_UQSUB/NF_CMTST/NF_VNEG/
+    NF_LD234` 门与执行函数；`UQSUB` 下溢置 `FPSR.QC`（bit27，新常量），
+    与 Unicorn 一致；LD2/3/4 采用 lane 交错布局并明确该族无后变址形式。
+  - LSE：`DISP_62` 增 `LDADD/LDADDA/LDADDL/LDADDAL`（opc=000000，size≥2），
+    固定 bit21=1（防 STUR 同域误吞），Rt=31 为 STADD 别名。
+  - 编码门修正：FCSEL/FMAX/FMIN/UCVTF_R 的掩码已用 clang 全字段基准校准；
+    UADDW2 语义纠正为「目的占满 128 位、Q 只选 Vm 半区」。
+- `tools/simd_ref.py`：独立重写 `_widen_add/_cmhi/_uqsub/_cmtst/_vneg/
+  _ldst_multi/_ldadd` 及标量 FCSEL/UCVTF_R/FMAX/FMIN；编码门与内核一致，
+  供 difftest oracle。
+- `tools/fpvec_diff.py`：新增 375 个 CASES（编码器 + FCSEL/FMAX/FMIN/
+  UCVTF_R/加宽比较/LD234 用例），解释器与 JIT 双跑对 Unicorn。
+- `tests/test_core.c`：新增 `test_w26_isa_gaps`（FCSEL/UADDW/UADDW2/CMHI/
+  UQSUB+QC/CMTST/NEG/LD4/ST4/FMAX/FMIN/UCVTF_R/LDADD 及 size=.1d 反向）。
+- `tools/programs/w26_ldadd.asm`：LDADD 族 refmodel 差分语料（Unicorn 不支持
+  LSE，故只入 difftest）。
+- `tools/android/make_vendor_img.py`：新增 `etc/selinux/vendor_file_contexts`；
+  mke2fs 后用 `debugfs -w ea_set` 将根/`etc`/`etc/selinux` 及策略文件的
+  `security.selinux` 烧入镜像（不依赖 restorecon；写后 e2fsck 干净）。
+
+### 23.4 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `./build/test_core`（含 test_w26_isa_gaps） | 0 | `failures = 0` | `build/w26-testcore.log` |
+| `make check` | **0** | test_core failures=0；asm **52/52**；fpvec **1316/1316**；enc 53/53；memguard=0；ANDROID BOOTIMG PASS | `build/w26-make-check.log`（尾行 `RC=0`） |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w26-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w26-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w26-stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2000000000` | rc=1 err=0 | cycles=1,999,999,790；归一化串口 sha 双侧一致、239/239 行 identical | `build/w26-debian-run.log`、`build/w26-debian-compare.txt`、`build/w26-debian-diff-summary.txt` |
+
+### 23.5 新阻塞定性（非指令）
+
+- **linkerconfig 配置缺口**：`SANITIZER_DEFAULT_VENDOR is not defined`
+  来自 linkerconfig 的 vendor 默认配置（缺 `/vendor/etc/linker.config.pb`
+  或对应 property），SIGABRT 后被 init 记为 oneshot 失败；系统继续。
+  属环境/资产缺口，非模拟器 ISA/MMU 缺陷。
+- **boringssl 自检失败（更靠后）**：`boringssl_self_test64` 由 init rc
+  以 `reboot_on_failure reboot,boringssl-self-check-failed` 拉起；服务
+  **干净退出非零**（无 SIGILL/undef/crash_dump/tombstone 日志，w26c
+  L328-L330），故非未实现指令直接致死。libcrypto 内含 AES/PMULL NEON
+  路径且会调用 `CRYPTO_is_NEON_capable_at_runtime`；具体失败子项
+  （AES/GCM、RSA/ECDSA KAT 或 DRBG）尚未捕获，标注 skip，不虚构结论。
+  已确认本波新增指令与该路径无关（AES/SHA 向量指令仍未实现，若被执行
+  会立即 SIGILL 并留 crash_dump 日志，实际没有）。
+- **残余 AVC（策略层）**：`/dev` tmpfs 上 `vda/vdb` 节点的 `relabelto`
+  被拒（init 对 `device:s0` 无 relabelto 权限）；`vendor_file_contexts`
+  读取 AVC 已通过改烧 `file_contexts_file` 消除（w26c 实测）。
+- **上游 SLUB freelist 污染**：本轮未复现，根因未定位（沿用波25 欠账）。
+- **`oops=warn` 仍为推进实验**：bootargs 绕开 panic-on-oops，非保真度修复。
+
+### 23.6 工具/文件
+
+```
+build/w26-android-run.log        # FCSEL 修复后推进至 47s（旧 vendor 镜像）
+build/w26b-android-run.log       # xattr 标签轮：unlabeled AVC 归零
+build/w26c-android-run.log       # 最终长跑（file_contexts_file 标签）
+build/w26-testcore.log           # test_w26_isa_gaps 全绿
+build/w26-fpvec.log              # Unicorn 逐例 1316/1316
+build/w26-difftest.log           # core vs refmodel 52/52 + 1316/1316
+build/w26-make-check.log         # make check RC=0
+build/w26-boottest.log / w26-android-check.log / w26-stress.log
+build/w26-debian-{run.log,compare.txt,diff-summary.txt}
+build/w26-ldadd-unicorn.err      # Unicorn LSE 不支持证据
+build/android/vendor.img         # 带 vendor_file_contexts + inode xattr
+build/w26-enc*.S/.o              # clang 编码基准（波26）
+```
+
+### 23.7 风险/欠账
+
+- **Unicorn 不支持 LSE 原子**：default/A53/A72 抛异常、MAX 静默无效；
+  LDADD 语义仅由独立 refmodel、clang 编码基准与单测支撑（已在
+  `build/w26-ldadd-unicorn.err` 留证），不虚构 Unicorn 通过。
+- **FMAX/FMIN 仅默认 FPCR（FTZ 关）语义经 Unicorn 对拍**；FTZ/边界组合
+  用例有限。
+- **UADDW/比较族仅实现扫描命中的有符号/无符号子集**（SADDW/SUBW/SQ* 等未做）；
+  UQSUB 之外饱和指令的 QC 行为未覆盖。
+- **vendor xattr 为镜像预置**：真实设备由构建系统写入；`debugfs ea_set`
+  对本镜像实测一致（e2fsck 干净），但换 mke2fs/e2fsprogs 版本需复验。
+- **`/dev` 节点 relabelto AVC 未收**：属 plat 策略缺项，需另波以最小 allow
+  或 devtmpfs 方案处理。
+- SLUB 污染与 oops=warn 欠账沿用波25 §22.7。

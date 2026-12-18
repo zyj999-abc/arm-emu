@@ -838,6 +838,183 @@ def _addsubmul(m, w):
 _FAMILY += [_dup, _tbl, _sshl_ushl, _sshll_ushll, _zip, _rev, _addsubmul]
 _FAMILY += [_ld1r]
 
+# ================================================================ 波26：加宽/比较族
+# 与 core/arm64.c 的 neon_widen_add_one/neon_cmhi_one/neon_uqsub_one/
+# neon_cmtst_one/neon_vneg_one/neon_ldst_multi_one 独立重写；编码门一致，
+# 语义经 tools/fpvec_diff.py（Unicorn 2.x 金标准）逐例对拍。
+
+
+def _widen_add(m, w):
+    """UADDW/UADDW2：Vd.<2T> = Vn.<2T> + Vm.<T>（零扩展）。"""
+    if (w & 0xBF20FC00) != 0x2E201000:
+        return False
+    q = (w >> 30) & 1
+    size = (w >> 22) & 3
+    if size == 3:
+        raise RefError("UADDW size=11 无形式")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    wb = 2 << size
+    nb = wb // 2
+    dlanes = 16 // wb                 # 目的 lane 数 8/4/2，占满 128 位
+    off = 8 if q else 0               # Q=“2”：Vm 取高 8 字节
+    dst = _zeroed()
+    for i in range(dlanes):
+        a = int.from_bytes(m.fregs[rn][i * wb:i * wb + wb], "little")
+        b = int.from_bytes(m.fregs[rm][off + i * nb:off + i * nb + nb], "little")
+        r = (a + b) & ((1 << (8 * wb)) - 1)
+        dst[i * wb:(i + 1) * wb] = r.to_bytes(wb, "little")
+    m.fregs[rd][:] = dst
+    return True
+
+
+def _cmhi(m, w):
+    """CMHI：逐 lane 无符号大于比较。"""
+    if (w & 0xBF20FC00) != 0x2E203400:
+        return False
+    q = (w >> 30) & 1
+    lb = 1 << ((w >> 22) & 3)
+    if lb == 8 and not q:
+        raise RefError("CMHI .1d 需 Q=1")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    nlanes = (16 if q else 8) // lb
+    dst = _zeroed()
+    for i in range(nlanes):
+        if _lane(m.fregs[rn], i, lb) > _lane(m.fregs[rm], i, lb):
+            dst[i * lb:(i + 1) * lb] = b"\xff" * lb
+    m.fregs[rd][:] = dst
+    return True
+
+
+def _uqsub(m, w):
+    """UQSUB：逐 lane 无符号饱和减（下溢钳 0）。"""
+    if (w & 0xBF20FC00) != 0x2E202C00:
+        return False
+    q = (w >> 30) & 1
+    lb = 1 << ((w >> 22) & 3)
+    if lb == 8 and not q:
+        raise RefError("UQSUB .1d 需 Q=1")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    nlanes = (16 if q else 8) // lb
+    dst = _zeroed()
+    qc = False
+    for i in range(nlanes):
+        d = _lane(m.fregs[rn], i, lb) - _lane(m.fregs[rm], i, lb)
+        if d < 0:
+            qc = True
+            d = 0
+        _set_lane(dst, i, lb, d)
+    m.fregs[rd][:] = dst
+    if qc:
+        _fpsr(m, FP_QC)
+    return True
+
+
+def _cmtst(m, w):
+    """CMTST：逐 lane (Vn & Vm) != 0 则全 1。"""
+    if (w & 0xBF20FC00) != 0x0E208C00:
+        return False
+    q = (w >> 30) & 1
+    lb = 1 << ((w >> 22) & 3)
+    if lb == 8 and not q:
+        raise RefError("CMTST .1d 需 Q=1")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    nlanes = (16 if q else 8) // lb
+    dst = _zeroed()
+    for i in range(nlanes):
+        if _lane(m.fregs[rn], i, lb) & _lane(m.fregs[rm], i, lb):
+            dst[i * lb:(i + 1) * lb] = b"\xff" * lb
+    m.fregs[rd][:] = dst
+    return True
+
+
+def _vneg(m, w):
+    """NEG（向量整数）：逐 lane 二进制补码取负。"""
+    if (w & 0xBF20FC00) != 0x2E20B800:
+        return False
+    q = (w >> 30) & 1
+    lb = 1 << ((w >> 22) & 3)
+    if lb == 8 and not q:
+        raise RefError("NEG .1d 需 Q=1")
+    rd = w & 31
+    rn = (w >> 5) & 31
+    nlanes = (16 if q else 8) // lb
+    dst = _zeroed()
+    for i in range(nlanes):
+        _set_lane(dst, i, lb, (-_lane(m.fregs[rn], i, lb)) & ((1 << (8 * lb)) - 1))
+    m.fregs[rd][:] = dst
+    return True
+
+
+def _ldst_multi(m, w):
+    """LD2/LD3/LD4/ST2/ST3/ST4 多结构交错（nib 8/4/0）。"""
+    if (w & 0xBFBF0000) != 0x0C000000 and (w & 0xBF800000) != 0x0C800000:
+        return False
+    nib = (w >> 12) & 0xF
+    if nib not in (0, 4, 8):
+        return False
+    q = (w >> 30) & 1
+    L = (w >> 22) & 1
+    nstruct = {8: 2, 4: 3, 0: 4}[nib]
+    esz = 1 << ((w >> 10) & 3)
+    nlanes = (16 if q else 8) // esz
+    rt = w & 31
+    rn = (w >> 5) & 31
+    base = _base(m, rn)
+    rm = (w >> 16) & 31
+    # LD2/LD3/LD4 多结构形式无后变址变体（与 core 同门）
+    if (w >> 23) & 1 or rm != 0:
+        raise RefError("LD234 无后变址且 Rm 必须为 0")
+    if L:
+        for s in range(nstruct):
+            m.fregs[(rt + s) & 31][:] = _zeroed()
+    for i in range(nlanes):
+        for s in range(nstruct):
+            reg = (rt + s) & 31
+            addr = (base + (i * nstruct + s) * esz) & M64
+            if L:
+                v = m._rd(addr, esz)
+                m.fregs[reg][i * esz:(i + 1) * esz] = v.to_bytes(esz, "little")
+            else:
+                v = int.from_bytes(m.fregs[reg][i * esz:(i + 1) * esz], "little")
+                m._wr(addr, esz, v)
+    return True
+
+
+_FAMILY += [_widen_add, _cmhi, _uqsub, _cmtst, _vneg, _ldst_multi]
+
+
+def _ldadd(m, w):
+    """LDADD/LDADDA/LDADDL/LDADDAL（LSE 原子加，opc=0）。
+
+    与 core/arm64.c 的 DISP_62 新增块同门：size 111000 A L 1 opc Rn Rt。
+    单核语义：旧值回写 Rt，内存加上 Rs（模 2^size）。"""
+    if ((w >> 24) & 0x3F) != 0x38 or not (w & 0x00200000) or (w >> 10) & 0x3F:
+        return False
+    sz = (w >> 30) & 3
+    if sz < 2:
+        raise RefError("LDADD 仅 32/64 位形式")
+    nbytes = 1 << sz
+    rs = (w >> 16) & 31
+    rt = w & 31
+    rn = (w >> 5) & 31
+    addr = (_base(m, rn)) & M64
+    old = m._rd(addr, nbytes)
+    m._wr(addr, nbytes, (old + _gpr(m, rs)) & ((1 << (8 * nbytes)) - 1))
+    if rt != 31:
+        m.x[rt] = old & M64
+    return True
+
+
+_FAMILY += [_ldadd]
+
 # ================================================================ 波7a：标量 FP / 关键 NEON
 # 与 core/arm64.c 的共享语义层独立重写，用于 difftest oracle；编码门与内核
 # wave7a_decode/neon_decode 对齐。已用 tools/fpvec_diff.py（Unicorn 金标准）
@@ -852,6 +1029,7 @@ FP_OFC = 0x04
 FP_UFC = 0x08
 FP_IXC = 0x10
 FP_IDC = 0x80
+FP_QC = 0x08000000          # 饱和进位（UQSUB 等，波26）
 FP_FTZ = 0x01000000
 
 NAN32 = 0x7FC00000
@@ -1198,8 +1376,11 @@ def _fp_cmp_nib(fa, fb, a_nan, b_nan):
 
 
 def _scalar_fp(m, w):
-    """标量 FP/CVT/FRINT/FCMP/FCCMP。返回 True=消费；False=不属于本族。"""
-    if (w & 0x7F000000) != 0x1E000000:
+    """标量 FP/CVT/FRINT/FCMP/FCCMP/FCSEL/FMAX。返回 True=消费；False=不属于本族。
+
+    波26：顶字节 0x7E 仅接纳 UCVTF <Sd>,<Sn>（源为 FP lane 的整数位型），
+    其余 0x7E 词交回后续族。"""
+    if (w & 0x7F000000) != 0x1E000000 and (w & 0xFF000000) != 0x7E000000:
         return False
     sf = (w >> 31) & 1
     typ = (w >> 22) & 3
@@ -1361,6 +1542,62 @@ def _scalar_fp(m, w):
             nib = _fp_cmp_nib(fa, fb, False, False)
         _fpsr(m, fl)
         m.nzcv = nib
+        return True
+    # 波26：UCVTF（标量，FP lane 位型按无符号整数解释）
+    if (w & 0xFF3FFC00) == 0x7E21D800 and typ < 2:
+        u = _scalar_lane(m, rn, wide)
+        fl = 0
+        if wide:
+            f = float(u)
+            r = _f64u(f)
+            ixc = int(f) != u if math.isfinite(f) else True
+        else:
+            rf = struct.unpack("<f", struct.pack("<f", float(u)))[0]
+            r = _f32u(rf)
+            ixc = int(rf) != u if math.isfinite(rf) else True
+        _fpsr(m, FP_IXC if ixc else 0)
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    # 波26：FCSEL（FP 条件选择）
+    if (w & 0xFF200C00) == 0x1E200C00 and typ < 2:
+        cond = (w >> 12) & 0xF
+        a = _scalar_lane(m, rn, wide)
+        b = _scalar_lane(m, rm, wide)
+        r = a if m._cond(cond) else b
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    # 波26：FMAX/FMIN（标量）。NaN 传播与零符号经 Unicorn 对拍。
+    if (w & 0xFF20FC00) in (0x1E204800, 0x1E205800) and typ < 2:
+        mx = (w & 0xFF20FC00) == 0x1E204800
+        a = _scalar_lane(m, rn, wide)
+        b = _scalar_lane(m, rm, wide)
+        an = _isnan64(a) if wide else _isnan32(a)
+        bn = _isnan64(b) if wide else _isnan32(b)
+        fl = 0
+        if an or bn:
+            sn = (_snan64(a) or _snan64(b)) if wide else \
+                (_snan32(a) or _snan32(b))
+            if sn:
+                fl |= FP_IOC
+            r = _nan_result64(a, b) if wide else _nan_result32(a, b)
+        else:
+            fa = _u64f(a) if wide else _u32f(a)
+            fb = _u64f(b) if wide else _u32f(b)
+            pick_a = (fa > fb) if mx else (fa < fb)
+            pick_b = (fb > fa) if mx else (fb < fa)
+            if pick_a:
+                r = a
+            elif pick_b:
+                r = b
+            elif fa == 0.0 and fb == 0.0:
+                na = (a >> 63) & 1 if wide else (a >> 31) & 1
+                nb = (b >> 63) & 1 if wide else (b >> 31) & 1
+                neg = (na and nb) if mx else (na or nb)
+                r = (0x8000000000000000 if wide else 0x80000000) if neg else 0
+            else:
+                r = a
+        _fpsr(m, fl)
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
         return True
     if (w & 0x7F000C00) == 0x1E000400:              # FCCMP/FCCMPE
         cond = (w >> 12) & 0xF
