@@ -36,8 +36,28 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 # 注意：secilc 的 CIL 词法只认 ';' 行注释；AOSP 源码里的 "(comment ...)" 是
 # checkpolicy/CIL 扩展形式，实测本机 GSI 的 secilc 报 "Unknown keyword comment"
 # （build/w22-android-full.log），故不使用。
-VENDOR_CIL = b"""; armemu wave22 minimal vendor policy (empty vendor domain)
+#
+# 波23 增补（根因修复，见 docs/android/L4B-STATUS.md §20）：
+#   ACK android14-6.1 内核 CONFIG_DEVTMPFS=n（build/android/kconfig.txt），
+#   GSI ramdisk 的 /init 只能 fallback：mount("tmpfs","/dev","tmpfs",...) +
+#   mknod("/dev/null",S_IFCHR|0666,makedev(1,3))（字符串实测于 ramdisk /init）。
+#   plat_sepolicy.cil 用 fsuse trans 把 tmpfs/devtmpfs inode 分别标成
+#   tmpfs:s0 / device:s0（L69-70），因此 /dev/null 失去 file_contexts 里
+#   null_device 标签；而 plat 对 kernel->tmpfs chr_file 仅有 write/getattr/
+#   relabelto（L13127/L23423），无 read/open/ioctl。init(pid=1) 在
+#   enforcing 开启后首次读 /dev/null 即被拒 -> panic exitcode=0x100
+#   （build/w22-android-full2.log L35.591018）。
+#   此处补 kernel 域对 tmpfs 的常规文件权限（仅模拟器环境；等价于真实设备
+#   ueventd/restorecon 完成前的早期窗口）。理想根治是启用 devtmpfs + 预置
+#   节点 restorecon，但本内核 config 不可改，故以最小 allow 收口。
+VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
+; kernel-domain early /dev access on tmpfs (no CONFIG_DEVTMPFS -> init mounts tmpfs)
 (block vendor)
+(allow kernel tmpfs (chr_file (read write open getattr ioctl)))
+(allow kernel tmpfs (blk_file (read write open getattr ioctl)))
+(allow kernel tmpfs (lnk_file (read getattr)))
+(allow kernel tmpfs (file (read write open getattr append)))
+(allow kernel tmpfs (dir (read write open getattr search add_name remove_name)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/

@@ -2,7 +2,17 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-17（**波17：virtio-blk 设备 + Android /system 挂载**——slot1 `0x0A00_0200` virtio-mmio modern transport 落地 REQ_READ/WRITE/FLUSH，后端为宿主 raw image（pread/pwrite）；真核 ACK GSI 识别 `[vda] 4023080×512B` 并经 DT fstab/ramdisk fstab 挂载 GSI system.img（`EXT4-fs (vda): mounted filesystem without journal.`），波16 的 `Failed to mount required partitions early` 消失；Debian 真核同样识别 `[vda] 16384×512B`。顺带修复 AdvSIMD 标量 `movi d0,#imm`（0x2F 组，init 实测）与 cpio newc 对齐缺陷。下一阻塞：挂载后内核 `__arch_clear_user` 遍历失败未注入数据中止，模拟器恒等回落把用户 VA 当 PA → fatal err=3（详见 L4B-STATUS §14）。回归 make check/diff/boottest/android_check/stress RC=0、Debian 无盘基线 serial sha 逐字节一致。
+> 最近更新：2026-12-18（**波23：清除 init 读 /dev/null 的 AVC 拒绝**——根因三要素实证：
+> ACK 内核 `CONFIG_DEVTMPFS=n` → GSI init 挂 tmpfs 于 `/dev` 并 mknod `/dev/null`
+> （二进制字符串实测）；plat_sepolicy.cil fsuse trans 把 tmpfs inode 标成 `tmpfs:s0`，
+> plat_file_contexts 的 `/dev/null→null_device` 仅 restorecon 生效；而 plat 对
+> kernel→tmpfs chr_file 只有 write/getattr/relabel，无 read/open/ioctl → enforcing 后
+> init(pid=1, kernel domain，正常) 首读即 denied。修复＝自建 vendor_sepolicy.cil 补
+> `allow kernel tmpfs {chr_file,blk_file,lnk_file,file,dir}`，重建 vendor.img；未改
+> system.img、未用 permissive。推进：AVC 消失，init 越过 enforcing，随即 SIGILL
+> exitcode=0x4 panic（新阻塞，详见 L4B-STATUS §20.4）。回归 make check/diff/boottest/
+> android_check/stress RC=0（fpvec 941/941）、Debian 归一化串口 239/239 一致。）
+> 前一轮 **2026-12-17（波17：virtio-blk 设备 + Android /system 挂载**——slot1 `0x0A00_0200` virtio-mmio modern transport 落地 REQ_READ/WRITE/FLUSH，后端为宿主 raw image（pread/pwrite）；真核 ACK GSI 识别 `[vda] 4023080×512B` 并经 DT fstab/ramdisk fstab 挂载 GSI system.img（`EXT4-fs (vda): mounted filesystem without journal.`），波16 的 `Failed to mount required partitions early` 消失；Debian 真核同样识别 `[vda] 16384×512B`。顺带修复 AdvSIMD 标量 `movi d0,#imm`（0x2F 组，init 实测）与 cpio newc 对齐缺陷。下一阻塞：挂载后内核 `__arch_clear_user` 遍历失败未注入数据中止，模拟器恒等回落把用户 VA 当 PA → fatal err=3（详见 L4B-STATUS §14）。回归 make check/diff/boottest/android_check/stress RC=0、Debian 无盘基线 serial sha 逐字节一致。
 > 前一轮 **2026-12-17（波16：清除 init 第一阶段 SIGSEGV**——根因是 IRQ/FIQ 异常进入时
 > `take_exception()` 把 ELR/SPSR 写入来源 EL 银行（`elr_el[0]/spsr_el[0]`），内核在 EL1 `eret`
 > 读到陈旧 `elr_el[1]`，落回用户指令中段（init!memset 跳过序言、x3 残留致 far=0x20 致命中止）；
@@ -34,6 +44,23 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-18 · **波23：清除 init 读 /dev/null 的 AVC 拒绝（根因修复）+ 补波22 遗漏回归**。
+  ① **根因**：内核 `CONFIG_DEVTMPFS=n` → init 挂 tmpfs 于 `/dev`+mknod `/dev/null`
+  （ramdisk init 二进制字符串实测）；plat fsuse trans 使节点 label=`tmpfs:s0`
+  （`null_device` 仅 restorecon 生效）；plat 未给 kernel→tmpfs chr_file read/open。
+  scontext=kernel domain 属第一阶段正常。证据 `build/w23-plat_sepolicy.cil`（fsuse L69-70、
+  allow L13127/L23423）、`build/android/kconfig.txt`、`build/w23-plat_file_contexts.txt` L397。
+  ② **修复**：`tools/android/make_vendor_img.py::VENDOR_CIL` 增
+  `(allow kernel tmpfs ...)`；重建 `build/android/vendor.img`（sha256 7b0aa199…19cac6）；
+  不改 GSI system.img、未用 permissive。
+  ③ **推进**：AVC 消失，init 越过 enforcing=1；新阻塞 SIGILL exitcode=0x4
+  （`build/w23-android-full.log` L265-266，cyc 1.2e10，wall 5237.97s；现场
+  `build/w23-sigill{4,5}.err`：ELR=0x7ff2b87280、panic 时 TTBR0 对 ELR/FAR 表项为 0；
+  探针未捕获模拟器 undef 注入）。位置＝SELinux 加载完成后的 init 早期用户态。
+  ④ **回归**：make check/diff/boottest/android_check/stress RC=0（asm 51/51、
+  fpvec 941/941、enc 53/53）；Debian `--jit 0 --max 2e9` rc=1 err=0、归一化串口
+  239/239 一致（`build/w23-debian-{regress.log,compare.txt}`）。
+  ⑤ **欠账**：kernel 域对 tmpfs 权限放宽（模拟器环境）；SIGILL 待下波信号路径取证。
 - 2026-12-17 · **波17：virtio-blk 设备 + Android /system 挂载**。
   ① **设备**：`core/virtio.c` transport 泛化（dev_id/num_queues/config_len），新增 blk（槽1 `0x0A00_0200`，IRQ49）：REQ_READ(0)/WRITE(1)/FLUSH(4)，config=capacity u64/size_max/seg_max/blk_size，后端宿主 raw image（pread/pwrite）；CLI `--disk`，machine `blk.*` dbg/`armemu_machine_blk_attach`。修复 config 按访问宽度小端拼装（真核 `invalid block size: 0x0` 根因）。单测 25 项全过（`tests/test_virtio.c::test_virtio_blk_read_write`）。
   ② **Android**：DT `--fstab-entry` + ramdisk 追加 fstab（`tools/android/add_fstab.py`/`ramdisk.py::cpio_flatten`，修复 cpio_pack 110B 对齐缺陷与字符设备重建问题）→ GSI `[vda] 4023080×512B`、`EXT4-fs (vda): mounted filesystem without journal.`；波16 fatal `Failed to mount required partitions early` 消失。日志 `build/w17-android-full.log`（rc=-1 err=3 cycles=469,526,259 fault_addr=0x55557f60d8）。
@@ -614,3 +641,43 @@
   `build/w21-crypto-diff.log`、`build/w21-regress.log`。
 - **风险/未建模**：AESE/AESD/AESMC/AESIMC、SHA1*/SHA256* 未实现（本机
   id_aa64isar0=0 未触发 hw 路径）；SLI/SRI 未实现；ghash 多块/4x 路径未单独对拍。
+
+## 15. 波23 L4b 状态（2026-12-18）
+
+- **根因（实证）**：AVC `denied { read } name="null" dev="tmpfs"
+  scontext=u:r:kernel:s0 tcontext=u:object_r:tmpfs:s0` 由三要素构成——
+  ① ACK android14-6.1 `CONFIG_DEVTMPFS=n`，GSI ramdisk `/init` fallback
+  `mount("tmpfs","/dev",...)` + `mknod("/dev/null",S_IFCHR|0666,makedev(1,3))`
+  （二进制字符串实测）；② plat_sepolicy.cil L69-70 fsuse trans 将 tmpfs inode
+  标成 `tmpfs:s0`（`plat_file_contexts` L397 的 `null_device` 仅 restorecon 生效）；
+  ③ plat 对 kernel→tmpfs chr_file 只有 write/getattr/relabel（L13127/L23423），无
+  read/open/ioctl。`scontext=u:r:kernel:s0` 为第一阶段 init 正常上下文（system init
+  ELF 含 setexeccon/u:r:init:s0，后续切换）。
+- **修复**：`tools/android/make_vendor_img.py::VENDOR_CIL` 增
+  `(allow kernel tmpfs (chr_file/blk_file/lnk_file/file/dir ...))`；重建
+  `build/android/vendor.img`（sha256 `7b0aa199…19cac6`）；未改 GSI system.img、
+  **未使用 permissive**（精确 allow，非规避）。
+- **推进**：AVC 消失，`audit 1404 enforcing=1` 后无 denied；但 0.08s 后
+  **SIGILL exitcode=0x4** panic（`build/w23-android-full.log` L265-266；cycles
+  1.2e10，wall 5237.97s，serial sha da1c86bc…70e4a）。位置＝SELinux 策略加载完成
+  并进入 enforcing 后的 init 早期用户态（第一→第二阶段窗口）；property/service/
+  zygote 未达。
+- **新阻塞取证**：`build/w23-sigill{4,5}.err`——panic 点 ELR=0x7ff2b87280、
+  ESR=0x2a16c00、FAR=0x7ff7fd7bf4；pre-el0 环末段 `0x7ff7ef9e14→0x7ff7ff0878→
+  0x7ff2b87280`；探针（`tools/diag_w23_sigill.c`，UART panic 触发即停，cyc≈1.976e9）
+  **全程未捕获模拟器 EL0 undef 注入**，且 panic 时用户页表对 ELR/FAR 的 L2 项为 0
+  （mm 疑已切换），指令编码未能取到——下波需在内核信号路径（do_group_exit/get_signal
+  断点读 signr + 故障前用户态 backtrace）或绕过 printk ratelimit 的早期 UART 取证。
+- **回归（补齐波22 欠账）**：`make check` RC=0（test_core/test_virtio failures=0、
+  asm 51/51、fpvec **941/941**、enc 53/53、memguard=0、SELFTEST/ANDROID BOOTIMG
+  PASS）、`make diff` RC=0（同上计数无回退）、`make boottest` RC=0、
+  `make android_check` RC=0、stress 4/4 PASS；Debian 真核 `--jit 0 --max 2e9`
+  rc=1 err=0、cycles=1,999,999,790、5 条 L4-REAL-USERLAND、去时间戳串口与基线
+  `build/w17-debian-stock.log` 逐行一致（239/239，`build/w23-debian-compare.txt`）。
+- **工具/文件**：`tools/android/make_vendor_img.py`、`tools/diag_w23_sigill.c`、
+  `build/android/vendor.img`、`build/w23-android-full.log`、`build/w23-sigill{4,5}.err`、
+  `build/w23-{make-check,boottest,android-check,stress}.log`、
+  `build/w23-debian-{regress.log,compare.txt}`。
+- **风险/欠账**：kernel 域对 tmpfs 权限放宽仅限模拟器环境（真实设备有 devtmpfs+
+  ueventd restorecon）；/dev 节点仍无 null_device 标签，后续程序可能再暴露同类缺口；
+  SIGILL 未定位到指令级根因（不虚构）。详见 L4B-STATUS §20。

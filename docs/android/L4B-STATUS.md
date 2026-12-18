@@ -1225,3 +1225,162 @@ build/w21-pmull-qemu.txt / w21-crypto-diff.log / w21-android-full{4,5,6}.log / w
   对拍（KAT 32B 明文覆盖 2 块 ghash）。
 - MOVI 门新约束依据 GNU as 全形式（.8b/.4h/.2s/.1d/.2d）bits23:22 恒 00；
   SLI/SRI 等其它「size≠0 立即数」族仍未实现（保持显式非法，不伪装覆盖）。
+
+---
+
+## 19. 波22：vendor 镜像 / fstab / sepolicy 补齐——SELinux 进入 enforcing=1（补记）
+
+> 本节为波22（HEAD=51b97c2）补记；该波未在当轮写文档，证据以
+> `build/w22-run.json`、`build/w22-android-full.log`、`build/w22-android-full2.log`
+> 与 commit message 为准。
+
+### 19.1 结论（先定性）
+
+- **新增自建 vendor 分区**（不改 GSI `system.img`）：`tools/android/make_vendor_img.py`
+  以 staging + `mke2fs -d` 生成 raw ext4 `build/android/vendor.img`，提供
+  `/vendor/etc/selinux/{plat_sepolicy_vers.txt, vendor_sepolicy.cil,
+  plat_pub_versioned.cil}`；作为第二 virtio-blk（`vdb`）挂载。
+- init 由此越过 FirstStageMount 与 `Missing ...` 系列 fatal，`/system/bin/secilc`
+  自行编译策略并加载 `/system/etc/selinux/plat_file_contexts`，
+  `audit: type=1404 enforcing=1 enabled=1`——**SELinux 首次进入 enforcing**。
+- **下一阻塞（本波 23 处理）**：enforcing 开启后立即
+  `avc: denied { read } for pid=1 comm="init" name="null" dev="tmpfs"
+  scontext=u:r:kernel:s0 tcontext=u:object_r:tmpfs:s0 tclass=chr_file permissive=0`
+  → init `exit_group` → `Kernel panic ... exitcode=0x00000100`（日志 L273、L276）。
+
+### 19.2 实测证据
+
+| 运行 | 摘要 | 关键行 |
+|---|---|---|
+| `build/w22-android-full.log` | rc=1 cycles=7999988071 err=0 wall 3700.491s | `[21.820822] init: /system/bin/secilc: Error: Unknown keyword comment` → secilc 退出 255 → `InitFatalReboot` → `reboot(...,'bootloader')`（vendor CIL 误用 `(comment ...)` 语法所致） |
+| `build/w22-android-full2.log` | rc=1 cycles=11999976771 err=0 wall 5334.576s | `[8.063389] init: Compiling SELinux policy`；`[35.558071] selinux: Loaded file context from: /system/etc/selinux/plat_file_contexts`；`[35.562761] audit 1404 enforcing=1`；`[35.591018] avc denied { read } ... name="null" ... tmpfs`；`[35.593356] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000100` |
+
+运行命令（复现口径）：`tools/boot_android_run.py --boot build/android/boot-cmdline.img
+--vendor-boot build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img
+--disk tools/assets/gsi-system.img --disk2 build/android/vendor.img`。
+
+### 19.3 风险/欠账
+
+- vendor_sepolicy.cil 为空 block + 占位 plat_pub_versioned，非真实设备策略；
+  仅保证 secilc 可编译，不含任何 allow。
+- `plat_sepolicy_vers.txt` 固定 `34.0`（与模拟器 vendor.img 一致，GSI mapping/34.0.cil
+  存在）；换 GSI 版本需同步核对。
+- 该波未跑 `make check/diff/boottest/android_check/stress` 回归（由波23 补齐）。
+
+---
+
+## 20. 波23：清除 init 读 /dev/null 的 AVC 拒绝 + 补全套回归（本波）
+
+### 20.1 结论（先定性）
+
+- **根因（三要素实证，非推测）**：
+  1. ACK `android14-6.1` 内核 **`CONFIG_DEVTMPFS is not set`**
+     （`build/android/kconfig.txt` 实测），GSI ramdisk 的 `/init` 只能走 fallback：
+     二进制内嵌字符串 `mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755") failed.`
+     与 `mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3)) failed.`——即
+     **`/dev` 挂的是 tmpfs，`/dev/null` 由 init mknod 提供**（审计 `name="null"` 证明节点存在）。
+  2. `plat_sepolicy.cil` 用 **fsuse trans**（L69-70）把 `tmpfs`/`devtmpfs` inode 分别
+     标成 `tmpfs:s0`/`device:s0`；`plat_file_contexts` L397 虽有
+     `/dev/null u:object_r:null_device:s0`，但那是 restorecon 才生效的路径规则。
+     ueventd/restorecon 未及运行时，节点实际上下文就是 `tmpfs:s0`。
+  3. plat 对 **`kernel -> tmpfs` chr_file 只有 write/getattr/relabelto**
+     （L13127 `(allow kernel tmpfs (chr_file (write)))`、L23423 relabel），
+     **没有 read/open/ioctl**——故 enforcing 开启后 init(pid=1) 首次读 `/dev/null` 被拒。
+- **scontext=`u:r:kernel:s0` 属正常**：Android init 第一阶段 pid=1 由内核 exec，
+  尚未切到 init domain；system init ELF 内含 `setexeccon`/`u:r:init:s0`（实测字符串），
+  切换发生在后续阶段。故不是域错误，不接受「init 不该是 kernel」的修法。
+- **修复（策略层根因，不用 permissive）**：扩充自建 vendor 策略
+  （`tools/android/make_vendor_img.py::VENDOR_CIL`），新增
+  `(allow kernel tmpfs (chr_file/blk_file/lnk_file/file/dir ...))`，
+  重建 `build/android/vendor.img`（sha256 `7b0aa199…19cac6`）。
+  **不改 GSI `system.img`**（运行前后 sha256 不变）；**未使用
+  `androidboot.selinux=permissive`**——本次是精确 allow，不是全局规避。
+- **推进**：AVC 消失，init 越过 SELinux enforcing（`audit 1404 enforcing=1`），
+  但 0.08s 后被 **SIGILL** kill：`Kernel panic ... exitcode=0x00000004`
+  （`build/w23-android-full.log` L265-266）。新阻塞定性见 §20.4。
+
+### 20.2 修复方式与镜像改动
+
+| 项 | 内容 |
+|---|---|
+| 修改文件 | `tools/android/make_vendor_img.py`（仅 `VENDOR_CIL` 常量） |
+| 权限集 | chr_file(read/write/open/getattr/ioctl)、blk_file 同、lnk_file(read/getattr)、file(read/write/open/getattr/append)、dir(read/write/open/getattr/search/add_name/remove_name) |
+| 依据 | plat 既有权限名全部先经 grep 校验存在；secilc 逐文件合并编译，引用 plat 的 `kernel`/`tmpfs` 类型合法 |
+| vendor.img | `mke2fs -d` 重建，16 MiB ext4；mapping/34.0.cil 校验通过；`plat_sepolicy_vers.txt=34.0` |
+| system.img | 未改（只读挂载；sha256 `98fc0b02…06343d` 运行前后一致） |
+| 回退预案 | 若精确 allow 不足，退路是 bootconfig `androidboot.selinux=permissive`（本波未启用；如启用须在文档列欠账） |
+
+### 20.3 推进（当次日志）
+
+命令（`build/w23-android-run.out`）：
+```
+python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img \
+  --vendor-boot build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img \
+  --disk tools/assets/gsi-system.img --disk2 build/android/vendor.img \
+  --max 12000000000 --out build/w23-android-full.log
+```
+摘要：`rc=1 err=0 cycles=11999976752 wall_s=5237.972 serial_sha256=da1c86bc…70e4a`
+（预算耗尽；无模拟器 fatal）。
+
+| 行 | 关键内容 |
+|---|---|
+| L240 | `[8.061130] init: Compiling SELinux policy`（无 `Unknown keyword comment`） |
+| L265 | `[35.577057] audit: type=1404 enforcing=1 old_enforcing=0 enabled=1` |
+| —— | **全程无 `avc: denied`**（对照 §19.2 的 w22 L273） |
+| L266 | `[35.657018] Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000004` |
+| L267-279 | call trace：`do_exit ← do_group_exit ← get_signal ← do_notify_resume ← el0_undef ← el0t_64_sync` |
+
+即：**位置推进 = SELinux 策略加载完成并进入 enforcing 后的 init 早期用户态**
+（仍处第一阶段向第二阶段切换窗口）；property/service/zygote 未达。
+
+### 20.4 新阻塞定性（SIGILL）
+
+- 现场取证 `build/w23-sigill4.err` / `w23-sigill5.err`（探针
+  `tools/diag_w23_sigill.c`，UART 命中 panic 即停，cyc≈1.976e9，wall≈19min）：
+  - panic 时 `esr=0x2a16c00`（EC=0、IL=1、ISS=0x0A16C00）、
+    `elr=0x7ff2b87280`、`far=0x7ff7fd7bf4`；pre-el0 PC 环末段
+    `… 0x7ff7ef9e14 → 0x7ff7ff0874 → 0x7ff7ff0878 → 0x7ff2b87280`。
+  - **探针全程未捕获模拟器的 EL0 undef 注入**（hook 条件 `ESR.EC=0 && el=1 &&
+    ELR∈用户地址 && cyc>1e7` 一次未触发）——说明该 SIGILL 不是模拟器
+    ILLEGAL_INSN 注入路径，`esr/elr/far` 在 panic 点已非故障时刻原值。
+  - 尝试读取 `ELR/FAR` 处指令编码失败：panic 时用户页表（TTBR0=0x41ae3000）
+    对两地址的 L2 表项均为 0（`w23-sigill5.err` 逐级打印），疑 mm 已切换/
+    映射不可翻译，无法据此取编码。
+- **结论（有限）**：SIGILL 发生在 enforcing 后第一阶段 init 的上下文/库初始化
+  窗口（跳转目标 0x7ff2b87280 位于与 init 主映射 0x7ff7xxxxxx 不同的映射），
+  非 ISA 缺口的证据不足；需下波在内核信号路径（`do_group_exit`/`get_signal`
+  断点读 signr、故障前完整用户态 backtrace）或早期 UART（绕过 printk ratelimit）
+  取证。**不虚构为「某条未实现指令」。**
+
+### 20.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；test_virtio failures=0；asm **51/51**（jit_fail=0）；fpvec **941/941**；enc **53/53**；memguard failures=0；SELFTEST PASS；ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | `build/w23-make-check.log`（含 `RC=0`） |
+| `make diff` | 0 | 含于 make check：asm 51/51、fpvec 941/941 无回退 | 同上 L870-871 |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w23-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w23-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w23-stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；5 条 `L4-REAL-USERLAND`；去 printk 时间戳后串口与基线 `build/w17-debian-stock.log` 逐行一致（239/239，归一化 sha 均为 `4a9c3c34…dd404`；当次口径，raw sha `f9d4cc18…d7aef` 与波20/21 相同；终止 PC 差 192B 承波7c 已知现象） | `build/w23-debian-regress.log`、`build/w23-debian-compare.txt` |
+
+### 20.6 工具/文件
+
+```
+tools/android/make_vendor_img.py   # VENDOR_CIL 增 kernel->tmpfs allow（波23 修复）
+tools/diag_w23_sigill.c            # 本波新增：UART panic 触发 + 用户页表/PC 环取证
+build/android/vendor.img           # 重建（sha256 7b0aa199…19cac6）
+build/w23-android-full.log         # 推进主日志（cycles 1.2e10）
+build/w23-{make-check,boottest,android-check,stress}.log
+build/w23-debian-{regress.log,compare.txt}
+build/w23-sigill{4,5}.err          # SIGILL 现场/页表逐级
+```
+
+### 20.7 风险/欠账
+
+- **策略放宽**：`kernel` 域对 tmpfs 获得完整文件权限。仅用于模拟器本地引导资产；
+  真实设备对应「devtmpfs + ueventd restorecon」无需此规则。理想根治是内核开
+  `CONFIG_DEVTMPFS`（本内核镜像不可改 config），当前为策略层等价收口。
+- **/dev 节点仍为 tmpfs+mknod**：`/dev/null` 等未带 `null_device` 标签；
+  其它依赖标签的程序（如 `restorecon`、`ueventd` 后续逻辑）可能再暴露同类缺口。
+- **SIGILL 未定位到指令级根因**：仅给到 panic 点现场与排除项，见 §20.4。
+- 波22 遗留回归已在本波补齐（§20.5）。
