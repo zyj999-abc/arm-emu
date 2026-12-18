@@ -38,6 +38,7 @@ static int failures = 0;
 
 #define VNET_BASE   0x0A000000ull
 #define VNET_BLK_BASE 0x0A000200ull
+#define VNET_BLK2_BASE 0x0A000600ull
 
 #define VRING_DESC_F_NEXT_   1
 #define VRING_DESC_F_WRITE_  2
@@ -299,6 +300,15 @@ static void test_transport(void) {
           "blk DeviceFeatures[1] = VIRTIO_F_VERSION_1(bit32)");
     CHECK(mmio_rd(e, VNET_BLK_BASE + VM_REG_QUEUE_NUM_MAX) == 256,
           "blk QueueNumMax = 256");
+
+    /* 波22：第二 blk 槽（vendor/vdb，0x0A00_0600）已注册，默认 capacity=0。 */
+    CHECK(find_region(e, VNET_BLK2_BASE) >= 0, "blk2 槽 0x0A00_0600 已注册 MMIO");
+    CHECK(mmio_rd(e, VNET_BLK2_BASE + VM_REG_DEVICE_ID) == 2,
+          "blk2 DeviceID = 2 (block)");
+    CHECK(armemu_machine_dbg(m, "blk2_base", &v) == 0 && v == VNET_BLK2_BASE,
+          "blk2_base = 0x0A00_0600");
+    CHECK(armemu_machine_dbg(m, "blk2.capacity", &v) == 0 && v == 0,
+          "blk2 默认无镜像 capacity=0");
 
     /* ---- 协商 ---- */
     mmio_wr(e, VNET_BASE + VM_REG_STATUS, 0);

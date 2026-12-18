@@ -29,6 +29,7 @@ def main():
     ap.add_argument("--init-boot", default="")
     ap.add_argument("--dtb", default="")
     ap.add_argument("--disk", default="")
+    ap.add_argument("--disk2", default="", help="第二 virtio-blk（vendor 分区，vdb）")
     ap.add_argument("--max", type=lambda x: int(x, 0), default=900_000_000)
     ap.add_argument("--jit", type=int, default=0)
     ap.add_argument("--out", required=True)
@@ -43,6 +44,8 @@ def main():
     lib.armemu_machine_default.argtypes = [ctypes.c_void_p]
     lib.armemu_machine_blk_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.armemu_machine_blk_attach.restype = ctypes.c_int
+    lib.armemu_machine_blk2_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.armemu_machine_blk2_attach.restype = ctypes.c_int
     lib.armemu_boot_android_setup.restype = ctypes.c_int
     lib.armemu_boot_android_setup.argtypes = [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
@@ -78,6 +81,10 @@ def main():
         rc = lib.armemu_machine_blk_attach(m, a.disk.encode())
         if rc != 0:
             raise SystemExit("blk attach failed: %s" % a.disk)
+    if a.disk2:
+        rc = lib.armemu_machine_blk2_attach(m, a.disk2.encode())
+        if rc != 0:
+            raise SystemExit("blk2 attach failed: %s" % a.disk2)
 
     cboot = ctypes.create_string_buffer(boot, len(boot))
     cvb = ctypes.create_string_buffer(vb, len(vb)) if vb else None
@@ -103,6 +110,7 @@ def main():
         "serial_bytes": len(serial.encode()),
         "serial_sha256": hashlib.sha256(serial.encode()).hexdigest(),
         "disk": a.disk,
+        "disk2": a.disk2,
     }
     with open(os.path.join(ROOT, a.out), "w") as f:
         f.write(json.dumps(summary, ensure_ascii=False) + "\n")

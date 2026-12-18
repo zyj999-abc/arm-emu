@@ -101,7 +101,7 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
           cma_base: int = CMA_BASE, cma_size: int = CMA_SIZE,
           dmabuf_base: int = DMABUF_BASE, dmabuf_size: int = DMABUF_SIZE,
           extra_mem=None, virtio: bool = True, fb: bool = True,
-          fstab=None) -> bytes:
+          fstab=None, virtio_blk2: bool = False) -> bytes:
     extra_mem = list(extra_mem or [])
     fstab = list(fstab or [])
     # ---- 地址规划断言：冲突必须在生成期暴露，不得静默产出坏 DTB ----
@@ -277,6 +277,17 @@ def build(mem_size: int, bootargs: str, mem_base: int = PHYS_BASE,
             st += prop("dma-coherent", b"")
             st += prop("status", b"okay\0")
             st += node_close()
+        # 波22：第二 virtio-blk（vendor 盘 vdb），槽3 @0x0A00_0600，
+        # DT hwirq = SPI19 → Linux 全局 IRQ 51，与 core/machine.c ARMEMU_IRQ_VIRTIO_BLK2 一致。
+        if virtio_blk2:
+            idx = 3
+            st += node_open(("virtio-blk@%08x\0" % (VIRTIO_BASE + idx * VIRTIO_SLOT_SZ)).encode())
+            st += prop("compatible", b"virtio,mmio\0")
+            st += prop("reg", cells1(VIRTIO_BASE + idx * VIRTIO_SLOT_SZ, VIRTIO_SLOT_SZ))
+            st += prop("interrupts", gic_spi_irq(VIRTIO_SPI_BASE + idx))
+            st += prop("dma-coherent", b"")
+            st += prop("status", b"okay\0")
+            st += node_close()
 
     # /soc/framebuffer@0a005000（波9 DEV-05：寄存器窗 + 扫描区，自研兼容串。
     # 注意 simple-framebuffer/simpledrm 只取 reg[0]，故扫描区必须由下面的
@@ -374,6 +385,8 @@ def main():
                     default=[], metavar="NAME,DEV,MNT,TYPE,MNTFLAGS,FSFLAGS",
                     help="追加 /firmware/android/fstab 分区（如 system,/dev/block/vda,/system,ext4,ro,first_stage_mount）")
     ap.add_argument("--disable-virtio", action="store_true")
+    ap.add_argument("--virtio-blk2", action="store_true",
+                    help="追加第二 virtio-blk 槽3 @0x0A00_0600（IRQ SPI19=51，vendor/vdb）")
     ap.add_argument("--disable-fb", action="store_true")
     ap.add_argument("--bootargs", default="console=ttyAMA0 earlycon=pl011,mmio,0x09000000 random.trust_cpu=on random.trust_bootloader=on norandmaps")
     a = ap.parse_args()
@@ -388,7 +401,7 @@ def main():
                  cma_size=a.cma_size, dmabuf_base=dmabuf_base,
                  dmabuf_size=dmabuf_size, extra_mem=a.mem_node,
                  virtio=not a.disable_virtio, fb=not a.disable_fb,
-                 fstab=a.fstab_entry)
+                 fstab=a.fstab_entry, virtio_blk2=a.virtio_blk2)
     with open(a.o, "wb") as f:
         f.write(blob)
     print(f"DTB {a.o}: {len(blob)} bytes (mem={a.mem_mb}MB sp804={a.sp804_base:#x})")

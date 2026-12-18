@@ -42,6 +42,11 @@ typedef struct {
      * 镜像文件不在此结构（经 armemu_machine_blk_attach 绑定，避免 cfg 持有指针生命周期）。 */
     uint64_t virtio_blk_base;
     int      virtio_blk_off;
+    /* 波22 第二 virtio-blk（vendor 分区，/dev/vdb）：槽3 transport
+     * @默认 0x0A00_0600（0x200），IRQ SPI19=51。base==0 时取默认；
+     * virtio_blk2_off 非 0 显式禁用（测试隔离用）。 */
+    uint64_t virtio_blk2_base;
+    int      virtio_blk2_off;
 } armemu_machine_cfg;
 
 typedef struct armemu_machine armemu_machine;
@@ -57,6 +62,7 @@ enum {
     ARMEMU_IRQ_VIRTIO_NET    = 48,   /* SPI16，DTB hwirq=16 */
     ARMEMU_IRQ_VIRTIO_BLK    = 49,   /* SPI17 */
     ARMEMU_IRQ_VIRTIO_CONSOLE= 50,   /* SPI18 */
+    ARMEMU_IRQ_VIRTIO_BLK2   = 51,   /* SPI19，波22 vendor 盘 */
     ARMEMU_IRQ_FB            = 52,   /* SPI20，预留 */
 };
 
@@ -86,5 +92,8 @@ void armemu_machine_net_attach(armemu_machine *m, virtio_net_backend *be);
 /* 波17：为 virtio-blk 绑定宿主 raw image 后端；成功返回 0，失败 -1。
  * 设备本身在 machine_new 时创建（DTB 已声明该槽）。 */
 int  armemu_machine_blk_attach(armemu_machine *m, const char *path);
+
+/* 波22：为第二 virtio-blk（vdb）绑定宿主 raw image 后端；成功 0，失败 -1。 */
+int  armemu_machine_blk2_attach(armemu_machine *m, const char *path);
 
 #endif

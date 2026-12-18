@@ -83,7 +83,7 @@ func parseU64(s string) uint64 {
 // androidBootCmd — 波11 L4b：Android boot/vendor_boot/init_boot 装载与启动
 func androidBootCmd(args []string) {
 	path := args[0]
-	vendorPath, initPath, dtbPath, diskPath := "", "", "", ""
+	vendorPath, initPath, dtbPath, diskPath, disk2Path := "", "", "", "", ""
 	maxInsns := uint64(200_000_000)
 	traceEvery := uint64(0)
 	for i := 1; i < len(args); i++ {
@@ -100,6 +100,9 @@ func androidBootCmd(args []string) {
 		case "--disk":
 			i++
 			diskPath = args[i]
+		case "--disk2":
+			i++
+			disk2Path = args[i]
 		case "--max":
 			i++
 			maxInsns = parseU64(args[i])
@@ -157,6 +160,15 @@ func androidBootCmd(args []string) {
 		C.free(unsafe.Pointer(cdisk))
 		if rc != 0 {
 			fmt.Fprintln(os.Stderr, "virtio-blk 磁盘打开失败:", diskPath)
+			os.Exit(1)
+		}
+	}
+	if disk2Path != "" {
+		cdisk2 := C.CString(disk2Path)
+		rc := C.armemu_machine_blk2_attach(m, cdisk2)
+		C.free(unsafe.Pointer(cdisk2))
+		if rc != 0 {
+			fmt.Fprintln(os.Stderr, "virtio-blk2 磁盘打开失败:", disk2Path)
 			os.Exit(1)
 		}
 	}

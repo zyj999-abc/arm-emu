@@ -34,6 +34,9 @@ def main() -> int:
     ap.add_argument("--type", default="ext4")
     ap.add_argument("--mnt-flags", default="ro")
     ap.add_argument("--fs-mgr-flags", default="first_stage_mount")
+    ap.add_argument("--entry", action="append", default=[],
+                    metavar="DEV,MNT,TYPE,MNTFLAGS,FSFLAGS",
+                    help="追加其它分区行（如 /dev/block/vdb,/vendor,ext4,ro,first_stage_mount）")
     ap.add_argument("--busybox", default="",
                     help="可选：静态 busybox 拷入 /bin/busybox，并生成诊断脚本 "
                          "/first_stage.sh（init 会执行，打印 DT fstab/设备节点/手动挂载结果）")
@@ -44,9 +47,16 @@ def main() -> int:
         print("输入不是 cpio newc", file=sys.stderr)
         return 2
 
-    content = ("# <dev>\t<mnt_point>\t<type>\t<mnt_flags>\t<fs_mgr_flags>\n"
-               "%s\t%s\t%s\t%s\t%s\n" %
-               (a.dev, a.mnt, a.type, a.mnt_flags, a.fs_mgr_flags)).encode()
+    lines = ["%s\t%s\t%s\t%s\t%s" %
+             (a.dev, a.mnt, a.type, a.mnt_flags, a.fs_mgr_flags)]
+    for ent in a.entry:
+        parts = [p.strip() for p in ent.split(",")]
+        if len(parts) != 5:
+            print("--entry 需为 DEV,MNT,TYPE,MNTFLAGS,FSFLAGS", file=sys.stderr)
+            return 2
+        lines.append("\t".join(parts))
+    content = ("# <dev>\t<mnt_point>\t<type>\t<mnt_flags>\t<fs_mgr_flags>\n" +
+               "\n".join(lines) + "\n").encode()
 
     entries = []
     seen_dirs = set()
