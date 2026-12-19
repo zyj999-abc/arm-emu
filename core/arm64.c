@@ -4666,6 +4666,20 @@ static int step(emu64 *e) {
             rd_w(e, rt, v);
             e->pc = next; return 0;
         }
+        /* 波29：NZCV（S3_3_C4_C2_0）。libcrypto BN_mod_mul 的进位链用
+         * `mrs x10, nzcv` 读回 ADCS/CMN 的标志（bn_mul_comba8 循环），
+         * 未注册时落入下方“未注册 sysreg 读 0”分支：x10 恒 0 → 高位进位
+         * 丢失 → RSA KAT 模幂结果错。MRS/MSR 都是伪寄存器，直接映射内部
+         * nibble 与架构位 [31:28]。编码基准 clang --target=aarch64：
+         * mrs x10,nzcv=0xD53B420A、msr nzcv,x10=0xD51B420A。 */
+        if (pat == 0xD53B4200u) {                 /* MRS Xt, NZCV */
+            rd_w(e, rt, (uint64_t)(e->nzcv & 0xF) << 28);
+            e->pc = next; return 0;
+        }
+        if (pat == 0xD51B4200u) {                 /* MSR NZCV, Xt */
+            e->nzcv = (rd_r(e, rt) >> 28) & 0xF;
+            e->pc = next; return 0;
+        }
         int found = -1;
         for (int i = 0; i < e->nsysregs; i++)
             if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||
@@ -5042,9 +5056,14 @@ static int step(emu64 *e) {
             carry = (int)((s >> (is64 ? 64 : 32)) & 1);
             ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
         } else {                                    /* SBC(S)：带借位减（借位=进位取反） */
-            uint64_t sub = b + (uint64_t)(cin ^ 1);
-            res = a - sub;
-            carry = a >= sub;
+            /* 波29：sub = b + (1-Cin) 可能达到 2^64（b=全 1、Cin=0），
+             * 旧写法用 uint64 相加回绕为 0，丢失借位：C 误报 1。ECDSA
+             * 自检 BN 减法链实测首分歧即 sbcs x5,x5,x7（x7=~0）。用
+             * 128 位算 subtrahend 与比较，结果仍按操作数宽度回绕。 */
+            unsigned __int128 sub128 = (unsigned __int128)b +
+                                       (unsigned __int128)(cin ^ 1);
+            res = (uint64_t)((unsigned __int128)a - sub128) & mask;
+            carry = ((unsigned __int128)a >= sub128) ? 1 : 0;
             ovf = ((((a ^ b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
         }
         res &= mask;
@@ -5132,6 +5151,11 @@ static int step(emu64 *e) {
         uint32_t rn = fld(insn, 9, 5), rd = insn & 31;
         int w = is64 ? 64 : 32;
         uint64_t m = (w == 64) ? ~0ull : 0xFFFFFFFFull;
+        /* ARM ARM：N 必须等于 sf，否则 UNDEFINED（QEMU disas_bitfield 同判）。 */
+        if ((uint32_t)is64 != fld(insn, 22, 22) || imr >= (uint32_t)w ||
+            ims >= (uint32_t)w) {
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
         uint64_t src = rd_r(e, rn) & m;
         uint64_t dst = rd_r(e, rd) & m;
         uint64_t res;
@@ -5145,8 +5169,12 @@ static int step(emu64 *e) {
                 res = field << lsb;
             } else if (opc == 0) {                        /* SBFIZ：域外按符号位扩展 */
                 res = field << lsb;
-                if ((field >> (width - 1)) & 1)
-                    res |= m & ~((1ull << (lsb + width)) - 1);
+                int top = lsb + width;
+                /* 仅当位域未顶到最高位（lsb+width < w）才向上符号扩展；
+                 * 旧实现用 1ull << (lsb+width)，顶格时移位量=64 溢出，
+                 * 把整位置成符号位（实测 sbfm #25,#24 分歧）。 */
+                if (top < w && ((field >> (width - 1)) & 1))
+                    res |= m & ~((1ull << top) - 1);
             } else {                                      /* BFI：保留域外 dst 位 */
                 uint64_t fm = ((1ull << width) - 1) << lsb;
                 res = (dst & ~fm) | (field << lsb);
@@ -5166,11 +5194,19 @@ static int step(emu64 *e) {
             } else if (opc == 0) {                        /* SBFM：按位域最高位符号扩展 */
                 uint64_t sfield = (src >> imr) & fmask;
                 int sbit_pos = ims - imr;
-                uint64_t hi = (sbit_pos >= 63) ? m : (m ^ ((1ull << (sbit_pos + 1)) - 1));
+                /* 域宽 == w（sbit_pos == w-1）时无需向高位符号扩展；
+                 * 旧代码在 64 位下 1ull<<64 溢出得 hi=m，SBFM #0,#63
+                 * 被误符号扩展成全 1（实测与 Unicorn 分歧）。 */
+                uint64_t hi = (sbit_pos >= w - 1) ? 0 :
+                    (m ^ ((1ull << (sbit_pos + 1)) - 1));
                 res = ((sfield >> sbit_pos) & 1) ? (sfield | hi) : sfield;
-            } else {                                      /* BFM/BFXIL：dst 域内替换 */
-                uint64_t dm = (width >= 64) ? m : (fmask << imr);
-                res = (dst & ~dm & m) | ((src & fmask) << imr);
+            } else {                                      /* BFM/BFXIL：抽取源位 [imms:immr] 插入 dst 低 width 位 */
+                /* BFXIL＝Bitfield extract and insert at low end：
+                 * dst[width-1:0] = src[imms:immr]，dst 高位不变。
+                 * 旧实现误把 src 低位左移 imr，BN 路径 bfxil x8,x13,#1,#63
+                 * 因此算错（波29 step-diff 首个分歧指令即此）。
+                 * QEMU：tmp=src>>imr; deposit(rd,tmp,pos=0,len=width)。 */
+                res = (dst & ~fmask & m) | ((src >> imr) & fmask);
             }
         }
         rd_w(e, rd, res & mask);
@@ -6672,8 +6708,9 @@ static int step(emu64 *e) {
     if (((insn >> 21) & 0xFF) == 0xD8) {
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint32_t ra = fld(insn, 14, 10);   /* Ra=bits14-10；bit15 是 MSUB op 位 */
-        if (ra == 0x1F) { /* MUL */
+        if (ra == 0x1F) { /* MUL / MNEG：bit15=MSUB 且 Ra=XZR 是 MNEG 别名 */
             uint64_t res = rd_r(e, rn) * rd_r(e, rm);
+            if ((insn >> 15) & 1) res = (uint64_t)(0 - res);   /* MNEG：取负 */
             rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));
             e->pc = next; return 0;
         }

@@ -907,3 +907,32 @@
   `tools/scalar_isa_diff.py`、`tools/scalar_enc.S`、
   `tools/boot_android_run.py`（磁盘不再整读，防 OOM）。
 - **风险/欠账**：AArch32 完全缺失；规避不修复自检；init 晚期 exit 127 链未查。
+
+## 21. 波29（续）RSA KAT 根因收口（2026-12-20）
+
+- **check2(RSA)=1**：手工装载器直跑 libcrypto `BORINGSSL_self_test`，trace
+  `[selftest] ret check2 w0=1`（`build/w29b/check3-fixed.log`）；BN 模幂矩阵
+  （512/1024/2048，e=0x10001/3）对拍 Python pow 全 MATCH，Unicorn 复核 MATCH。
+- **根因【已钉死】**：`MRS Xt,NZCV`/`MSR NZCV,Xt`（0xD53B4200/0xD51B4200）
+  未注册 → MRS 恒 0、MSR 忽略；BN 乘加链 `mrs x10,nzcv` 丢进位致 RSA 模幂错。
+  修复前逐指令差分首分歧＝第 10,809,596 条 @`0xfc1d0 mrs x10,nzcv`
+  （arm x10=0 vs UC 0x80000000）；修复后 30M 步寄存器/NZCV/内存 CRC 与
+  Unicorn 全程全等（`tools/rsa_step_diff.py`，`build/w29b/rsa-step-final.log`）。
+- **最小复现**：`subs x0,x0,#1; mrs x1,nzcv` → 修复前 arm=0x0 / UC=0x80000000，
+  修复后两侧 0x80000000；单测 `test_mrs_msr_nzcv`。
+- **附带修复（check3 ECDSA 路径）**：SBC(S) 的 `b+(1-Cin)` 达 2^64 回绕丢借位；
+  MNEG 别名被当 MUL 丢取负。修复后 **Android 自检四个子项全过**
+  （check1 14 KAT、check2 RSA、check3 ECDSA、check4 FFDH，`epilogue w0=1`）；
+  手工装载器直跑 check3 仍 0（C/UC 全等，疑 RNG 输入缺欠，仅影响实验工具）。
+- **Android 新位置**：自检全过后 `cycles=5,199,922,375`、串口 55,701B 至
+  **93.997s**，无 reboot/panic；servicemanager/tombstoned/bpfloader/gsid
+  运行，keystore2 一次 SIGSEGV 被 crash_dump 正常处理，未达 zygote
+  （`build/w29b/android-final.{log,stderr}`）。
+- **回归**：`make check` RC=0（fpvec 1316/1316、asm 52/52、enc 53/53）、
+  `make boottest` RC=0、`make android_check` RC=0、stress 4/4 PASS、
+  Debian `--jit 0 --max 2e9` rc=1 err=0 归一化串口 identical（239/239）；
+  bfm_diff 2448/0、scalar_isa_diff 800/0。日志 `build/w29b/`。
+- **工具**：新增 `tools/rsa_step_diff.py`；`selftest_guest.py` 补直跑子检查
+  库初始化与 check1-skip 隔离补丁；`rsa_kat_guest.py` 标注剩余缺口。
+- **风险/欠账**：AArch32 缺失；手工装载器 check1 AES-GCM 不可保真；
+  check3 ECDSA 环境性失败；qemu 运行期金标不可用。

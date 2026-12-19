@@ -219,6 +219,7 @@ def main():
                      0xD503209F, 0xD50320BF, 0xD50320DF):
                 img[i:i + 4] = (0xD503201F).to_bytes(4, "little")
         uc.mem_write(0, bytes(img))
+        uc.mem_write(BASE, prog)   # 波29：原工具漏写测试程序，导致 UC 在 0x1000 执行零指令异常
         uc.reg_write(UC_ARM64_REG_SP, 0x7F0000)
         uc.reg_write(UC_ARM64_REG_X21, OUT_META)
         # 停机地址：程序末尾 svc；用 emu_start 到 svc 地址

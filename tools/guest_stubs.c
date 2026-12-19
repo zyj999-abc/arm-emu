@@ -92,7 +92,8 @@ unsigned long getauxval(unsigned long type) {
 }
 int *__errno(void) { static int e = 0; return &e; }
 void __stack_chk_fail(void) {}
-void abort(void) { for (;;) {} }
+volatile unsigned long abort_lr;
+void abort(void) { abort_lr = (unsigned long)__builtin_return_address(0); for (;;) {} }
 void __cxa_finalize(void *p) { (void)p; }
 
 /* ---- 其余导入的通用桩（KAT 路径多数不会走到） ---- */

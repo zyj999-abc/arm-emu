@@ -2024,3 +2024,151 @@ SHA1C/P/M 的 Vn.S[0] 回写、SHA256SU1 的顺序依赖。
 - 32 位 ABI 缺失是结构性缺口；若要让 32 位服务真正通过，需实现 AArch32
   （或令 `ro.product.cpu.abilist32` 为空——依赖属性加载顺序，未验证）。
 - 规避后 init 晚期 exit 127 的链未查；推进目标（zygote/系统服务）未达成。
+
+## 26. 波29（续）：钉死 RSA KAT 根因（MRS/MSR NZCV）并收口（本波）
+
+### 26.1 结论（先定性）
+
+- **【实测】check2(RSA)=1**：手工装载器直跑 libcrypto 自身 `BORINGSSL_self_test`
+  的 check2（`RSA-sign KAT`），trace 关键行 `[selftest] ret  check2 w0=1`
+  （`build/w29b/check3-fixed.log`；Android 侧见 §26.6）。这是 boringssl 自检
+  RSA 子项首次通过。
+- **【实测，已钉死】根因＝`MRS Xt, NZCV` / `MSR NZCV, Xt` 未实现**：编码
+  `0xD53B4200|Rt` / `0xD51B4200|Rt` 未注册，落入“未注册系统寄存器”分支
+  （MRS 恒读 0、MSR 忽略；日志可见大量
+  `[armemu] mrs x/w10, unregistered sysreg pat=0xd53b4200 -> 0`）。
+  BN 大数乘加链（`bn_mul_comba8` 风格）在循环里用 `mrs x10, nzcv` 读回
+  ADCS/CMN 的标志，恒 0 直接丢进位 → RSA 模幂结果错。
+- **【实测】首个分歧指令**：修复前对 check2 全路径逐指令二分差分，首分歧在
+  第 10,809,596 条指令、PC=`0xfc1d0` 的 `mrs x10, nzcv`；同址 arm 侧
+  `x10=0x0`、Unicorn 侧 `x10=0x80000000`（`build/w29b/rsa-step-check2d.log`
+  的 `diff@10809596 ... x10 a=0x0 b=0x80000000`）。
+- **【实测】修复后同一工具全路径一致**：30,000,000 条指令内寄存器/NZCV/
+  64MB 内存 CRC 与 Unicorn 全程相等（`TRACE IDENTICAL`，`RESULT MATCH`，
+  `build/w29b/rsa-step-final.log`）。
+- **【实测】附带钉死 check3(ECDSA) 路径两个真实指令缺陷**（本波顺手收口）：
+  ① `SBC(S)` 的 `subtrahend=b+(1-Cin)` 在 `b=~0 && Cin=0` 时按 uint64 相加
+  回绕为 0，丢失借位 → C 误报 1（首分歧 `sbcs x5,x5,x7` @`0x135c00`）；
+  ② `MNEG` 别名（MSUB 且 Ra=XZR、bit15=1）被旧实现当 MUL，丢失取负
+  （首分歧 `mneg x13,x9,x9` @`0x130694`）。修复后 check3 全路径与
+  Unicorn 逐指令全等（`build/w29b/ecdsa-step-fixed2.log`）。
+- **【实测】check3(ECDSA) 在 Android 真实环境通过**：SBCS/MNEG 修复后
+  Android trace `ret check3 w0=1`（ECDSA-sign signature + Z Computation
+  Result）（§26.6）。手工装载器直跑 check3 仍返回 0，但 C 引擎与 Unicorn
+  在该路径全程全等（含内存），说明是手工环境输入/辅助状态缺欠（疑 RNG），
+  不影响真机结论；列欠账。
+
+### 26.2 最小复现（修复前后对照）
+
+程序（自包含，`tools/fpvec_diff` 编码器）：
+`subs x0,x0,#1`（置 N=1）→ `mrs x1,nzcv`；另 `msr nzcv,xzr` 清零后再 `mrs`。
+
+| 引擎 | 修复前 | 修复后 |
+|---|---|---|
+| core/arm64.c | `mrs x1,nzcv = 0x0`（未注册 sysreg） | `0x80000000` |
+| Unicorn 2.1.4 | `0x80000000` | `0x80000000` |
+
+命令：`python3`（内联编码，重定向 `build/w29b/nzcv-minimal.log`，修复后两侧
+一致；修复前实测 C=0x0/UC=0x80000000 见 `build/w29b/rsa-step-check2d.log`
+与 `build/w29/rsa-guest.log` 的失败链）。单测
+`tests/test_core.c::test_mrs_msr_nzcv`（含 `msr` 写回与内部 nibble 同步）。
+
+### 26.3 修复内容（core/arm64.c + 双向单测）
+
+1. `MRS/MSR NZCV`：`pat==0xD53B4200` 读 `(e->nzcv&0xF)<<28`；
+   `pat==0xD51B4200` 写 `(rd_r(rt)>>28)&0xF`（伪寄存器，不进 sysreg 表）。
+   编码基准 clang `--target=aarch64-linux-gnu`：`mrs x10,nzcv=0xD53B420A`、
+   `msr nzcv,x10=0xD51B420A`。
+2. `SBC(S)`：`unsigned __int128 sub128 = b + (cin^1)`，`res=(a-sub128)&mask`，
+   `carry = a>=sub128`；32 位形式同样按宽度回绕。修掉 `b=~0 && Cin=0` 回绕。
+3. `MNEG`：Ra==XZR 且 bit15(MSUB)=1 时结果取负（`res = 0-res`）。
+4. 单测：`test_mrs_msr_nzcv`（新）、`test_adc_sbc` 追加 SBCS 2^64 借位用例、
+   `test_muldiv` 追加 MNEG 64/32 位用例。`./build/test_core` failures=0
+   （`build/w29b/testcore6.log`）。
+5. 复用半成品已修的位域语义（BFXIL/BFXIL 低位插入、SBFM 域宽==w 不外延、
+   SBFIZ 顶格、N!=sf UNDEFINED）；该部分经 `tools/bfm_diff.py` 2448 例对拍
+   Unicorn 0 差异，保留。
+
+### 26.4 交叉验证（可复核）
+
+- **逐步差分**：`tools/rsa_step_diff.py`（本波新增，二分首个分歧＋快照对齐，
+  停机语义归一；端点一致时再抽 10 个检查点复核防“中途收敛”）。check2：
+  修复前首分歧 `mrs x10,nzcv`（§26.1）；修复后 `TRACE IDENTICAL`、
+  `RESULT MATCH`（`build/w29b/rsa-step-check2d.log`、`rsa-step-grid.log`）。
+  check3：`ecdsa-step{,-fixed2}.log`、`ecdsa-step-grid.log` 同样全等。
+- **BN 模幂矩阵**：`tools/bn_diff_test.py` nbits=512/1024(e=0x10001)、
+  1024/2048(e=3) 全 MATCH；`--engine-uc` 1024/e=3 亦 MATCH
+  （`build/w29b/bn-final.log`、`bn-uc.log`）。
+- **合成 BN_mod_exp_mont 逐步差分**：`tools/bn_step_diff.py` 69,179 步
+  TRACE IDENTICAL（`build/w29b/bn-step-post.log`）。
+- **位域/标量**：`bfm_diff.py 400` 2448/0；`scalar_isa_diff.py 800` 800/0
+  （`build/w29b/bfm-final.log`、`scalar-final.log`）。
+
+### 26.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；asm 52/52；fpvec 1316/1316；enc 53/53；SELFTEST PASS；BOOTIMG PASS；fdt/memguard PASS | `build/w29b/check-final.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w29b/boottest-final.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w29b/android-check-final.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w29b/stress-final.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；归一化串口 identical（239/239），rc/cycles/err 与基线一致 | `build/w29b/debian-run.summary`、`debian-diff-summary.txt` |
+| `ARMEMU_TRACE_SELFTEST=1 ... selftest_guest.py --entry 0x126a38（skip-check1）` | 0 | check1 env 失败→继续；**check2 w0=1**；check3 w0=0（C/UC 全等，环境问题） | `build/w29b/check3-fixed.log` |
+| Android GSI（trace+suppression，final lib） | rc=1 err=0 | cycles=5,199,922,375；check1/2/3/4 全 w0=1、epilogue=1；串口 55,701B 至 93.997s 无 panic | `build/w29b/android-final.log`、`.stderr` |
+
+### 26.6 Android 继续启动的新位置
+
+- 命令：`ARMEMU_TRACE_SELFTEST=1 ARMEMU_SUPPRESS_SELFTEST_REBOOT=1
+  python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img
+  --vendor-boot build/android/vendor_boot-blk3.img --init-boot
+  build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img
+  --disk2 build/android/vendor.img --max 5200000000
+  --out build/w29b/android-final.log`
+- **自检结果【实测】**：Android 侧 64 位 boringssl 自检 **四个子项全过**：
+  `ret check1 w0=1`（14 KAT）、`ret check2 w0=1`（RSA-sign KAT）、
+  `ret check3 w0=1`（ECDSA-sign signature + Z Computation Result）、
+  `ret check4 w0=1`（FFC DH），`epilogue w0=1`
+  （`build/w29b/android-final.stderr`）。即 RSA/ECDSA/FFDH 全部通过，
+  上一轮 §25 的「check2(RSA)=0」阻塞已消除。
+- **继续启动位置【实测】**：`cycles=5,199,922,375`、`err=0`、
+  `serial_bytes=55,701`（上一轮 w29 为 31,848），串口最后时间戳
+  **93.997s**；自检通过后无 `Restarting system`／无 `Kernel panic`。
+  期间里程碑：servicemanager 持续运行（VINTF manifest 缺失告警，非致命）、
+  `vdc checkpoint prepareCheckpoint`、`bpfloader`、`tombstoned` 多次拉起、
+  `gsid run-startup-tasks` oneshot 退出码 0、keystore2 触发一次 SIGSEGV
+  并由 crash_dump64/tombstoned 正常处理。未出现 `zygote`（预算止于 94s）。
+  对比 §25 的 49.6s init panic，本波越过自检阻塞后推进约一倍时长。
+  证据：`build/w29b/android-final.log`（串口）、`build/w29b/android-final.stderr`
+  （自检 trace）、该日志尾行 JSON 摘要。
+
+### 26.7 工具/文件
+
+- `core/arm64.c`：NZCV 伪寄存器读写、SBC(S) 借位修正、MNEG 别名修正（本波）；
+  上一轮半成品的 BFXIL/SBFM/SBFIZ/N 检查修复经复核保留。
+- `tests/test_core.c`：`test_mrs_msr_nzcv` 新增；`test_adc_sbc`/`test_muldiv`
+  追加 SBCS/MNEG 边界用例。
+- `tools/rsa_step_diff.py`（新增）：check2/check3 任意入口的逐指令二分差分
+  （首个分歧指令＋操作数现场＋内存 CRC；停机语义归一）。
+- `tools/selftest_guest.py`：直跑子检查前补库初始化（0x88f48+0x1297c4）；
+  新增 `ARMEMU_SELFTEST_SKIP_CHECK1` 仅内存补丁（把 check1 返回值 cbz 改
+  NOP，便于隔离 RSA；不改 GSI system.img）；修 UC 停机 epilogue 读取。
+- `tools/rsa_kat_guest.py`：补库初始化；剩余缺口（FIPS service_indicator
+  直驱 abort，UC 同样失败）已在文件头标注为待办脚手架。
+- `tools/bn_diff_test.py`：补 `uc.mem_write(BASE, prog)`（原漏写测试程序）。
+- `tools/bfm_diff.py` / `bfm_oracle.py`：位域差分/金标准（qemu 运行期仍
+  BLOCKED，未用作判据）。
+
+### 26.8 风险/欠账
+
+- **check1 手工装载器不可保真**：直跑完整自检在 AES-GCM 段中断（C/UC 各自
+  表现不同），故用 skip-check1 内存补丁隔离 check2/check3；Android 真实
+  环境 `ret check1 w0=1`（14 KAT 全过，§26.6）。
+- **check3(ECDSA) 手工环境仍失败（真机已通过）**：修复 SBCS/MNEG 后
+  Android `ret check3 w0=1`；手工装载器直跑仍 0 且 C/Unicorn 逐指令全等，
+  疑 RNG/辅助状态输入缺欠，仅影响该实验性工具。
+- **32 位 ABI/AArch32 仍缺失**（结构性的 boringssl_self_test32 execve ENOEXEC）。
+- **rsa_kat_guest 随机密钥直驱未通**：abort 调用点栈上 LR=0xede8c
+  （service_indicator.c 路径），需自检构造器设置指示器状态；端到端 RSA
+  已由 check2 + 逐步差分覆盖。
+- qemu-aarch64-static 运行期金标仍不可用（QEMU-BLOCKED），本轮金标准为
+  Unicorn 2.1.4 + Python pow/refmodel。

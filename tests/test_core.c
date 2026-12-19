@@ -291,6 +291,46 @@ static void test_flags(void) {
     emu64_free(e);
 }
 
+/* ---------- 2b. MRS/MSR NZCV（波29 RSA KAT 根因）----------
+ * BN_mod_mul 的进位链在 bn_mul_comba8 循环里用 `mrs x10, nzcv` 读回
+ * ADCS/CMN 的标志；旧实现把 0xD53B4200 当未注册 sysreg 恒读 0，且
+ * MSR NZCV（0xD51B4200）被忽略，导致高位进位丢失、RSA 模幂结果错。
+ * 金标准：Unicorn 同程序 mrs=0x80000000（N=1）/0x60000000（Z|C）。 */
+static void test_mrs_msr_nzcv(void) {
+    printf("== test_mrs_msr_nzcv\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x9000, 0));       /* x21 = 暂存基址 */
+    emit(&p, movz(0, 0, 0, 0));
+    emit(&p, 0xF1000400u);                  /* subs x0, x0, #1 → N=1,Z=0,C=0,V=0 */
+    emit(&p, 0xD53B4201u);                  /* mrs x1, nzcv */
+    emit(&p, str_x(1, 21, 0));
+    emit(&p, 0xD51B421Fu);                  /* msr nzcv, xzr → 清标志 */
+    emit(&p, 0xD53B4202u);                  /* mrs x2, nzcv */
+    emit(&p, str_x(2, 21, 8));
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, movz(1, 2, 7, 0));
+    emit(&p, 0xEB02003Fu);                  /* cmp x1, x2（subs xzr,x1,x2）→ Z=1,C=1 */
+    emit(&p, 0xD53B4203u);                  /* mrs x3, nzcv */
+    emit(&p, str_x(3, 21, 16));
+    emit(&p, 0xD51B4203u);                  /* msr nzcv, x3（写回） */
+    emit(&p, 0xD53B4204u);                  /* mrs x4, nzcv */
+    emit(&p, str_x(4, 21, 24));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r1, r2, r3, r4;
+    memcpy(&r1, emu64_mem(e) + 0x9000, 8);
+    memcpy(&r2, emu64_mem(e) + 0x9008, 8);
+    memcpy(&r3, emu64_mem(e) + 0x9010, 8);
+    memcpy(&r4, emu64_mem(e) + 0x9018, 8);
+    CHECK(r1 == 0x80000000ull, "mrs x1,nzcv（subs 后 N=1）= 0x80000000");
+    CHECK(r2 == 0, "msr nzcv,xzr 后 mrs x2,nzcv = 0");
+    CHECK(r3 == 0x60000000ull, "cmp 相等后 mrs x3,nzcv（Z|C）= 0x60000000");
+    CHECK(r4 == 0x60000000ull, "msr nzcv,x3 写回后 mrs x4,nzcv 保持 0x60000000");
+    CHECK(emu64_nzcv(e) == 0x6, "emu64_nzcv 内部 nibble 同步为 0x6");
+    emu64_free(e);
+}
+
 /* ---------- 3. 乘除 ---------- */
 static void test_muldiv(void) {
     printf("== test_muldiv\n");
@@ -321,6 +361,23 @@ static void test_muldiv(void) {
     run_prog(e, &m, 1);
     CHECK((emu64_reg(e, 3) & 0xFFFFFFFF) == 85,
           "msub 32 位（madd 覆写后 100-3*5=85）");
+    emu64_free(e);
+
+    /* 波29 ECDSA：MNEG = MSUB 且 Ra=XZR（bit15=1、Ra=11111）。旧实现把
+     * Ra==XZR 一律当 MUL，丢失取负；Unicorn 差分实测 check3 首分歧
+     * mneg x13,x9,x9（x9=0xffffffff）。 */
+    e = mk();
+    prog n = {0};
+    emit(&n, movz(1, 1, 0xFFFF, 0));
+    emit(&n, movk(1, 1, 0xFFFF, 1));        /* x1 = 0xFFFFFFFF */
+    emit(&n, 0x9B01FC22u);                  /* mneg x2,x1,x1 */
+    emit(&n, 0x1B01FC23u);                  /* mneg w3,w1,w1 */
+    emit_exit(&n);
+    run_prog(e, &n, 1);
+    CHECK(emu64_reg(e, 2) == 0x00000001FFFFFFFFull,
+          "mneg x2,x1,x1 = -(0xffffffff^2) mod 2^64");
+    CHECK((emu64_reg(e, 3) & 0xFFFFFFFFu) == 0xFFFFFFFFu,
+          "mneg w3,w1,w1 = -(0xffffffff^2) mod 2^32");
     emu64_free(e);
 
     /* MADD/MSUB 32 位乘积高 32 位必须丢弃（put_dec 十进制取余场景） */
@@ -3983,9 +4040,10 @@ static void test_logical_sp(void) {
 
 static void test_bfm_bfxil(void) {
     printf("== test_bfm_bfxil\n");
-    /* BFM/BFXIL 连续位域（imms>=immr）：dst[imms:immr] = src[width-1:0]，
-     * width=imms-immr+1；不得右移源、也不得把字段放在 bit0。
-     * ACK calculate_sizes 的 bfxil w11,w9,#14,#1 即此形态。 */
+    /* BFM/BFXIL 连续位域（imms>=immr）：BFXIL＝Bitfield extract and insert at
+     * low end，即 dst[width-1:0] = src[imms:immr]，dst 高位保留，width=imms-immr+1。
+     * 波29：旧实现误为 dst[imms:immr]=src[width-1:0]（把源低位左移 imr），
+     * 与 Unicorn/QEMU disas_bitfield 分歧并导致 RSA KAT 失败。 */
     emu64 *e = mk();
     prog p = {0};
     emit(&p, movz(1, 21, 0x8000, 0));
@@ -4010,9 +4068,20 @@ static void test_bfm_bfxil(void) {
     emit(&p, str_x(0, 21, 16));
     /* 64 位顶位：bfxil x0,x1,#63,#1 */
     emit(&p, movz(1, 0, 0, 0));
-    emit(&p, movz(1, 1, 1, 0));
+    emit(&p, movz(1, 1, 0, 0));
+    emit(&p, movk(1, 1, 0x8000, 3));       /* x1 = 1<<63 */
     emit(&p, 0xB37FFC20u);                 /* bfxil x0,x1,#63,#1 */
     emit(&p, str_x(0, 21, 24));
+    /* SBFM 域宽 == 位宽（#0,#63）：结果即源，不得向“自身以上”符号扩展 */
+    emit(&p, movz(1, 1, 0, 0));
+    emit(&p, movk(1, 1, 0x8000, 3));       /* x1 = 0x8000_0000_0000_0000 */
+    emit(&p, 0x9340FC20u);                 /* sbfm x0,x1,#0,#63 */
+    emit(&p, str_x(0, 21, 48));
+    /* SBFIZ 顶格（#25,#24）：lsb+width == w，无高位可扩展，零扩展即结果 */
+    emit(&p, movz(0, 1, 0xFFFF, 0));
+    emit(&p, movk(0, 1, 0x01FF, 1));       /* w1 = 0x01FF_FFFF */
+    emit(&p, 0x13196020u);                 /* sbfm w0,w1,#25,#24（Rn=1,Rd=0） */
+    emit(&p, str_x(0, 21, 56));
     /* UBFM/SBFM 连续分支不变（回归）：ubfm w0,w1,#4,#9 = (w1>>4)&0x3F */
     emit(&p, movz(1, 0, 0, 0));
     emit(&p, movz(1, 1, 0xF01, 0));        /* w1=0xF01 */
@@ -4027,18 +4096,31 @@ static void test_bfm_bfxil(void) {
     run_prog(e, &p, 1);
     uint64_t cell;
     memcpy(&cell, emu64_mem(e) + 0x8000, 8);
-    CHECK(cell == 0, "bfxil w0,w1,#14,#1：src bit0=0 → dst bit14 清零且域外保留");
+    CHECK(cell == 0x4000, "bfxil w0,w1,#14,#1：src bit14=0 → dst bit0=0，高位（含 bit14）保留");
     memcpy(&cell, emu64_mem(e) + 0x8008, 8);
-    CHECK(cell == 0x4000, "bfxil w0,w1,#14,#1：src bit0=1 → dst bit14 置位");
+    CHECK(cell == 0, "bfxil w0,w1,#14,#1：src bit14=0 → dst bit0=0（不写 bit14）");
     memcpy(&cell, emu64_mem(e) + 0x8010, 8);
-    CHECK((uint32_t)cell == 0xFFFFFC0F, "bfm w0,w1,#4,#9：dst[9:4]=src[5:0]=0，域外保留");
+    CHECK((uint32_t)cell == 0xFFFFFFCCu, "bfm w0,w1,#4,#9：dst[5:0]=src[9:4]=0x0C，dst[31:6]保留");
     memcpy(&cell, emu64_mem(e) + 0x8018, 8);
-    CHECK(cell == 0x8000000000000000ull, "bfxil x0,x1,#63,#1：顶位置位");
+    CHECK(cell == 1, "bfxil x0,x1,#63,#1：dst bit0=src bit63=1（width=1 插到低端的 bit0）");
+    memcpy(&cell, emu64_mem(e) + 0x8030, 8);
+    CHECK(cell == 0x8000000000000000ull, "sbfm x0,x1,#0,#63：域宽 64 不外延");
+    memcpy(&cell, emu64_mem(e) + 0x8038, 8);
+    CHECK((uint32_t)cell == 0xFFFFFF80u, "sbfm w0,w1,#25,#24：顶格 SBFIZ 零扩展");
     memcpy(&cell, emu64_mem(e) + 0x8020, 8);
     CHECK((uint32_t)cell == ((0xF01u >> 4) & 0x3F), "ubfm w0,w1,#4,#9 回归");
     memcpy(&cell, emu64_mem(e) + 0x8028, 8);
     CHECK((uint32_t)cell == 0xFFFFFFE0u, "sbfx w0,w1,#4,#6：负字段符号扩展");
     emu64_free(e);
+    /* 非法：sf=0 但 N=1（0x3341FDA8 = bfm w8,w13,#1,#63 带错误 N） */
+    emu64 *q = mk();
+    prog r = {0};
+    emit(&r, 0x3341FDA8u);
+    if (emu64_load(q, r.buf, r.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    int rc = emu64_run(q, ENTRY, 100);
+    CHECK(rc == -1 && emu64_last_error(q) == ARMEMU_ERR_ILLEGAL_INSN,
+          "位域指令 N != sf 报非法");
+    emu64_free(q);
 }
 
 static void test_adc_sbc(void) {
@@ -4072,6 +4154,22 @@ static void test_adc_sbc(void) {
     CHECK(emu64_reg(e, 17) == 7, "adcs x17,x1,x2：7（C=0）");
     CHECK(emu64_reg(e, 15) == 2, "sbc x15,x1,x2：5-2-借位(1)=2");
     CHECK(emu64_reg(e, 8) == 7, "adcs w8：32 位形式结果 7");
+
+    /* 波29 ECDSA 根因：SBCS 的 subtrahend=b+(1-Cin) 可达 2^64。
+     * 旧实现 uint64 相加回绕为 0 → 借位丢失、C 误报 1（Unicorn 差分
+     * 在 check3 BN 减法链实测首分歧 sbcs x5,x5,x7，x7=~0）。 */
+    prog r = {0};
+    emit(&r, 0xB1000012u);                  /* adds x18,xzr,#0：清 C */
+    emit(&r, movz(1, 1, 0, 0));             /* x1 = 0 */
+    emit(&r, movz(1, 2, 0xFFFF, 0));
+    emit(&r, movk(1, 2, 0xFFFF, 1));
+    emit(&r, movk(1, 2, 0xFFFF, 2));
+    emit(&r, movk(1, 2, 0xFFFF, 3));        /* x2 = ~0 */
+    emit(&r, 0xFA020063u);                  /* sbcs x3,x1,x2：0-(~0)-1 借位，res=0 */
+    emit_exit(&r);
+    run_prog(e, &r, 1);
+    CHECK(emu64_reg(e, 3) == 0, "sbcs x3,0,~0：subtrahend=2^64，res=0");
+    CHECK(emu64_nzcv(e) == 0x4, "sbcs 全 1 借位：Z=1,C=0（旧实现 C=1）");
     emu64_free(e);
 }
 
@@ -6785,6 +6883,7 @@ int main(void) {
     test_mov_wide();
     test_add_reg_wrap();
     test_flags();
+    test_mrs_msr_nzcv();
     test_muldiv();
     test_signext_load();
     test_signext_imm9();

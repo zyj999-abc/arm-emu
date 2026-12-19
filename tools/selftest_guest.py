@@ -262,6 +262,13 @@ def main():
     apply_jump_slots(mem, ld, lsecs, resolver)
     patch_stubs_relocs(mem, sd, ssecs)
 
+    # 波29：实验开关——手工装载器在 check1 的 AES-GCM 段不可保真（见 §26），
+    # 直跑完整自检无法到达 check2。置位后把 check1 返回值的 cbz 改成 NOP，
+    # 使流程继续进入 check2(RSA)，仅用于隔离 RSA 路径（不改 GSI system.img）。
+    if os.environ.get("ARMEMU_SELFTEST_SKIP_CHECK1"):
+        struct.pack_into("<I", mem, 0x126a44, 0xD503201F)  # cbz w0,… -> nop
+        print("[selftest] skip-check1 patch applied at 0x126a44")
+
     # 栈 / TLS / 入口
     sp = 0x7F0000
     entry = int(a.entry, 0)
@@ -293,7 +300,13 @@ def main():
             if fn == 0:
                 continue
             if fn == 0x12979c and entry != 0x126a38:
-                continue            # 直跑子检查时跳过整体自检构造器
+                # 波29：该构造器前半是库初始化（CRYPTO_library_init=0x88f48 +
+                # CPU 特性=0x1297c4），后半才跑 check1/abort。直跑子检查时必须
+                # 执行前半，否则 EVP/BN 初始化缺失（实测 check2 两侧都失败）。
+                lib.emu64_set_reg(e, 30, halt)
+                lib.emu64_run(e, 0x88f48, 2000000)
+                lib.emu64_run(e, 0x1297c4, 2000000)
+                continue
             lib.emu64_set_reg(e, 30, halt)
             lib.emu64_run(e, fn, 2000000)
     lib.emu64_set_reg(e, 30, halt)
@@ -306,14 +319,21 @@ def main():
         from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
         from unicorn.arm64_const import UC_ARM64_REG_SP, UC_ARM64_REG_PC, \
             UC_ARM64_REG_X0, UC_ARM64_REG_X21, UC_ARM64_REG_X30
+        import fpvec_diff as F
         uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         uc.mem_map(0, MEMSZ)
         uc.mem_write(0, bytes(mem[:MEMSZ]))
         uc.reg_write(UC_ARM64_REG_SP, sp)
         uc.reg_write(UC_ARM64_REG_X21, save_x0)
         uc.reg_write(UC_ARM64_REG_X30, halt)
+
+        def stop_at_svc(u, address, size, ud):
+            if address == halt + 8:          # 停机码的 svc（保存 x0 之后）
+                u.emu_stop()
+        uc.hook_add(F.UC_HOOK_CODE, stop_at_svc)
         try:
-            uc.emu_start(entry, halt, count=200000000)
+            # until=0：靠 hook 在停机 svc 处停，确保 str x0,[x21] 已执行
+            uc.emu_start(entry, 0, count=2000000000)
         except Exception as ex:
             print("uc exc:", ex)
         saved = struct.unpack_from("<Q", uc.mem_read(save_x0, 8))[0] \
