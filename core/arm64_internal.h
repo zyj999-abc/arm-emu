@@ -32,6 +32,10 @@ static inline unsigned long long armemu_watch_va(void) {
     return va;
 }
 
+/* 波28 诊断/单测钩子：预置「刚发生失败的 boringssl_self_test32 execve」状态，
+ * 用于验证 exit_group(127)→0 规避（仅 test_core/诊断工具使用）。 */
+void armemu_selftest_prime_bad_exec(uint64_t cyc);
+
 typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
 typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
 

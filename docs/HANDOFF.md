@@ -879,3 +879,31 @@
   `docs/research/simd-diff.md` §9、`build/w27-*`。
 - **风险/欠账**：qemu 运行期金标缺失；SHA 调度 OpenSSL 窗口序列未复算；
   SM3/SM4/SHA512 未实现（显式非法）；SLUB/oops=warn 沿用旧欠账。
+
+## 20. 波28 L4b 状态（2026-12-19）
+
+- **定位到具体失败子项**：① 第一现场是 **32 位 `boringssl_self_test32`**
+  execve ENOEXEC（模拟器 `id_aa64pfr0_el1=0x1111` 仅 64 位 EL0、无 AArch32），
+  随后 init 子进程 `_exit(127)` → reboot_on_failure。② 抑制重启后 64 位自检
+  首次执行：check1 全 14 KAT 通过，**check2(RSA) 返回 0**；失败链
+  `RSA_sign→RSA_private_encrypt→rsa_mod_exp→BN_mod_exp_mont`，模幂结果与
+  预期不等（st5/st6/st7）。ECDSA/FFDH 未执行到。
+- **修复**：ADCS(W) 进位在和越过 2^32 时漏报 C（Unicorn 差分命中；
+  `tools/scalar_isa_diff.py` 修复后 800/800 无差异）；单测
+  `test_w28_selftest_service_ok/reboot`。
+- **规避（env 门控，欠账）**：`ARMEMU_SUPPRESS_SELFTEST_REBOOT=1` 把 32 位
+  exec 失败后的 `exit_group(127)` 改写为 0 并继续向量化，init 视为成功；
+  实测越过 48.15s 到 **49.6s**（servicemanager 启动），但 init 随后自行
+  exit 127 panic（`st6.log`），未达 zygote。**RSA 根因未修复**，64 位自检仍失败。
+- **回归**：make check RC=0（failures=0、asm 52/52、fpvec 1316/1316）、
+  test_core RC=0、scalar_isa_diff 800/800；boottest/android_check/stress/
+  Debian 基线见 `build/w28/`。日志：`build/w28/st2.err`、`st6.log`、
+  `st7.err`、`scalar-diff.log`、`make-check.log`。
+- **下一阻塞**：钉死 BN 除法/模幂首个分歧指令（实验性复现：
+  `tools/bn_diff_test.py` 直驱 `BN_mod_exp_mont` 对拍 Python pow，e=1 即不一致；
+  保真度待 Android/Unicorn 双重确认）。
+- **工具/文件**：`core/arm64.c`（探针/规避/ADCS 修复）、
+  `tools/selftest_guest.py`、`tools/guest_stubs.c`、`tools/bn_diff_test.py`、
+  `tools/scalar_isa_diff.py`、`tools/scalar_enc.S`、
+  `tools/boot_android_run.py`（磁盘不再整读，防 OOM）。
+- **风险/欠账**：AArch32 完全缺失；规避不修复自检；init 晚期 exit 127 链未查。

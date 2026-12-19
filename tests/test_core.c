@@ -1,4 +1,5 @@
 /* test_core.c — arm64 内核单元测试（手工编码，编码公式均与 clang aarch64 基准一致） */
+#define _GNU_SOURCE
 #include "../core/arm64.h"
 #include "../core/arm64_internal.h"
 #include "../core/machine.h"
@@ -6693,7 +6694,80 @@ static void test_w27_crypto(void) {
     emu64_free(e);
 }
 
+/* ---------- 波28：boringssl 自检失败重启请求的精确抑制 ----------
+ * init 对 boringssl_self_test* 设 reboot_on_failure，32 位服务在模拟器
+ * （无 AArch32）必然失败并触发 restart2("reboot,boringssl-self-check-failed")。
+ * ARMEMU_SUPPRESS_SELFTEST_REBOOT=1 时该 syscall 应在 SVC 边界返回成功。 */
+static uint32_t adr_x(int rd, int64_t byte_imm) {
+    uint32_t immlo = (uint32_t)(byte_imm & 3) << 29;
+    uint32_t immhi = (uint32_t)((byte_imm >> 2) & 0x7FFFF) << 5;
+    return 0x10000000u | immlo | immhi | (uint32_t)rd;
+}
+
+static void test_w28_selftest_service_ok(void) {
+    printf("== test_w28_selftest_service_ok\n");
+    armemu_selftest_prime_bad_exec(1);      /* 预置「刚 execve 32 位自检失败」 */
+    emu64 *e = mk();
+    /* 异常向量：记录 x0 后退出一一验证改写后的 exit_group 状态 */
+    uint32_t handler[4] = {
+        str_x(0, 21, 0),                    /* str x0,[x21]（x21=0x9000） */
+        movz(1, 0, 0x18, 0),                /* x0 = SYS_EXIT */
+        0xD4000001u,                        /* svc #0 */
+        0xD503201Fu,
+    };
+    memcpy(emu64_mem(e) + 0x2400, handler, sizeof handler);  /* VBAR+0x400（低 EL 同步） */
+    prog p = {0};
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, movz(1, 5, 0x2000, 0));
+    emit(&p, 0xD518C000u | 5u);             /* msr vbar_el1, x5 */
+    emit(&p, movz(0, 8, 94, 0));            /* w8 = __NR_exit_group */
+    emit(&p, movz(0, 0, 127, 0));           /* x0 = 127 */
+    emit(&p, 0xD4000001u);                  /* svc → 向量 → 处理器 */
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    e->el = 0;
+    int rc = emu64_run(e, ENTRY, 12);
+    uint64_t got = 0;
+    memcpy(&got, emu64_mem(e) + 0x9000, 8);
+    CHECK(rc == 0, "exit_group 已向量并由处理程序停机");
+    CHECK(got == 0, "exit_group 状态被改写为 0（内核据此终止任务）");
+    emu64_free(e);
+}
+
+static void test_w28_selftest_reboot(void) {
+    printf("== test_w28_selftest_reboot\n");
+    setenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT", "1", 1);
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(0, 0, 0xDEAD, 0));
+    emit(&p, movk(0, 0, 0xFEE1, 1));        /* w0 = 0xFEE1DEAD */
+    emit(&p, movz(0, 1, 0x1969, 0));
+    emit(&p, movk(0, 1, 0x2812, 1));        /* w1 = 0x28121969 */
+    emit(&p, movz(0, 2, 0xC3D4, 0));
+    emit(&p, movk(0, 2, 0xA1B2, 1));        /* w2 = RESTART2 */
+    emit(&p, adr_x(3, 44 - 24));            /* x3 = 字符串（位于 11*4 处） */
+    emit(&p, movz(0, 8, 142, 0));           /* w8 = __NR_reboot（asm-generic） */
+    emit(&p, 0xD4000001u);                  /* svc #0 */
+    emit(&p, movz(1, 4, 0x1234, 0));        /* 抑制后应继续执行到此 */
+    emit(&p, 0x14000000u);                  /* b . */
+    /* 实测 init 传给 syscall 的实参是拆掉 "reboot," 前缀的 reason */
+    const char *s = "boringssl-self-check-failed";
+    memcpy(p.buf + p.n, s, strlen(s) + 1);
+    p.n += (size_t)strlen(s) + 1;
+    if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+    e->el = 0;                              /* 用户态 */
+    int rc = emu64_run(e, ENTRY, 11);
+    CHECK(rc == 1, "restart2 抑制：预算耗尽而非停机/错误");
+    /* 11 步后执行的是 `b .`（ENTRY+40），故 PC 停在 b 自身 */
+    CHECK(emu64_pc(e) == ENTRY + 10 * 4, "抑制后 PC 越过 svc 继续执行");
+    CHECK(e->x[0] == 0, "restart2 伪装成功（x0=0）");
+    CHECK(e->x[4] == 0x1234, "svc 后的下一条指令已执行");
+    emu64_free(e);
+}
+
 int main(void) {
+    setenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT", "1", 1);
+    test_w28_selftest_service_ok();
+    test_w28_selftest_reboot();
     test_va_bits_walk();
     test_fcvt_round_w15();
     test_jit_infra();

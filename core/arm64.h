@@ -43,6 +43,7 @@ int     emu64_last_error(const emu64 *e);      /* 最近一次错误码 */
 
 uint64_t emu64_reg(const emu64 *e, int i);         /* X0..X30 */
 void     emu64_set_reg(emu64 *e, int i, uint64_t v);
+void     emu64_set_tpidr_el0(emu64 *e, uint64_t v);
 uint64_t emu64_pc(const emu64 *e);
 void     emu64_set_pc(emu64 *e, uint64_t pc);
 uint64_t emu64_sp(const emu64 *e);

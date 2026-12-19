@@ -1366,6 +1366,8 @@ size_t emu64_memsize(const emu64 *e) { return e->memsz; }
 
 uint64_t emu64_reg(const emu64 *e, int i) { return (i >= 0 && i < 31) ? e->x[i] : 0; }
 void emu64_set_reg(emu64 *e, int i, uint64_t v) { if (i > 0 && i < 31) e->x[i] = v; }
+/* 波28 诊断/单测：设置 TLS 基址（stack canary 读取 [tpidr_el0+0x28]）。 */
+void emu64_set_tpidr_el0(emu64 *e, uint64_t v) { e->tpidr_el0 = v; }
 uint64_t emu64_pc(const emu64 *e) { return e->pc; }
 void emu64_set_pc(emu64 *e, uint64_t pc) { e->pc = pc; }
 uint64_t emu64_sp(const emu64 *e) { return e->sp[e->el & 3]; }
@@ -3973,6 +3975,373 @@ static int wave7a_claim(uint32_t insn) {
     return 0;
 }
 
+/* ---- 波28：boringssl_self_test64 失败子项定位（限容探针）----
+ * 背景：Android init.rc 对 boringssl_self_test64 设了
+ *   reboot_on_failure reboot,boringssl-self-check-failed，
+ * 服务非零退出即触发 kernel_restart；但失败子项不打印，串口只剩 reboot 行。
+ *
+ * libcrypto.so 的 BORINGSSL_self_test()（文件偏移 0x126a38）顺序调用四个
+ * 子检查（0x126a6c AES/DRBG/HKDF/HMAC/SHA/TLS-KDF 套件、0x12744c RSA、
+ * 0x1276a4 ECDSA、0x128088 FFDH），任一返回 0 即整体失败。
+ *
+ * 开关（全部默认关，无行为/性能影响）：
+ *   ARMEMU_TRACE_SELFTEST=1 记录四个子检查的调用点/返回点与 w0，并统计
+ *        [0x126a6c,0x128300) 的 4 字节槽覆盖（判定实际走到哪个 KAT）。
+ *   ARMEMU_TRACE_SVC=1     窗口内记录 EL0 syscall（号+参数+[openat 路径]）。
+ *   ARMEMU_TRACE_CYC_LO/HI 跟踪窗口（十进制或 0x 十六进制），缺省全窗口。
+ *   ARMEMU_TRACE_MAX       单个开关最多输出行数，默认 20000。
+ * libcrypto 基址运行时按 BORINGSSL_self_test 的 16 字节代码签名识别
+ * （Android PIE/ASLR 下不假设固定基址）。 */
+struct st_probe_cfg {
+    int init, on, svc;
+    uint64_t lo, hi;
+    long max;
+};
+static struct st_probe_cfg g_st;
+/* 覆盖位图：自检代码区 [0x126a6c,0x128300)，每 4 字节槽一位 */
+#define ST_COV_BASE  0x126a6cull
+#define ST_COV_SIZE  (0x128300ull - ST_COV_BASE)
+#define ST_COV_BYTES ((ST_COV_SIZE / 4 + 7) / 8)
+/* 波28：整段 .text 覆盖，用于定位 RSA_sign 内部停点 */
+#define ST_COV2_BASE 0x70000ull
+#define ST_COV2_SIZE (0x140b70ull - ST_COV2_BASE)
+#define ST_COV2_BYTES ((ST_COV2_SIZE / 4 + 7) / 8)
+static uint8_t g_st_cov[ST_COV_BYTES];
+static uint8_t g_st_cov2[ST_COV2_BYTES];
+static uint64_t g_st_base;         /* 装载基址（可为 0，另有 valid 标记） */
+static int g_st_base_valid;        /* 基址是否已识别 */
+static uint64_t g_st_base_hint;    /* ARMEMU_TRACE_SELFTEST_BASE：直跑子检查时显式给定 */
+static int g_st_hint_valid;
+static int64_t g_st_delta;         /* 构建偏移：system=0，conscrypt APEX=-0x7B440 */
+static long g_st_n;                /* selftest 事件行数 */
+static int g_st_active, g_st_svc_active;  /* emu64_run 入口缓存的开关 */
+
+static void st_probe_init(void) {
+    memset(&g_st, 0, sizeof g_st);
+    g_st.on = getenv("ARMEMU_TRACE_SELFTEST") ? 1 : 0;
+    g_st.svc = getenv("ARMEMU_TRACE_SVC") ? 1 : 0;
+    const char *lo = getenv("ARMEMU_TRACE_CYC_LO");
+    const char *hi = getenv("ARMEMU_TRACE_CYC_HI");
+    g_st.lo = lo ? strtoull(lo, NULL, 0) : 0ull;
+    g_st.hi = hi ? strtoull(hi, NULL, 0) : ~0ull;
+    const char *m = getenv("ARMEMU_TRACE_MAX");
+    g_st.max = m ? atol(m) : 20000L;
+    const char *hint = getenv("ARMEMU_TRACE_SELFTEST_BASE");
+    if (hint && !g_st_base_hint) {
+        g_st_base_hint = strtoull(hint, NULL, 0);
+        g_st_hint_valid = 1;
+    }
+    g_st.init = 1;
+    fprintf(stderr, "[st] cfg on=%d svc=%d lo=%llu hi=%llu max=%ld\n",
+            g_st.on, g_st.svc, (unsigned long long)g_st.lo,
+            (unsigned long long)g_st.hi, g_st.max);
+}
+
+static int st_window(emu64 *e) {
+    return e->cycles >= g_st.lo && e->cycles <= g_st.hi;
+}
+
+/* 波28 规避开关：ARMEMU_SUPPRESS_SELFTEST_REBOOT=1 时，把 init 因
+ * reboot_on_failure 发起的、命令串恰为 "reboot,boringssl-self-check-failed"
+ * 的 restart2 请求在 SVC 边界伪造成成功返回（x0=0），让启动继续。
+ * 仅匹配该精确命令；其余 reboot/shutdown/poweroff 语义不变。
+ * 欠账：32 位 boringssl_self_test32 仍无法执行（模拟器无 AArch32），
+ * 因此自检失败本身未被修复，只是不再重启——见 docs/android/L4B-STATUS.md §25。 */
+static int st_suppress_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT") ? 1 : 0;
+    return v;
+}
+
+static int st_guest_str(emu64 *e, uint64_t va, char *buf, int cap);
+
+/* 另一条更靠前的规避路径：32 位 boringssl_self_test32 在模拟器的失败点是
+ * execve(ENOEXEC，内核见 id_aa64pfr0.EL0=1 不支持 AArch32)，init 子进程随后
+ * _exit(127) 触发 reboot_on_failure。这里记录该 execve，并在紧随其后的
+ * exit_group(127) 上把退出状态改写为 0——注意必须继续向量化让内核真正终止
+ * 该任务（此前直接跳过向量导致子进程存活并引发后续崩溃/崩溃转储链，见 §25）。
+ * 返回值：0=无需处理；2=已改写 x0，调用方应继续走正常异常向量。 */
+static uint64_t g_st_bad_exec_cyc;
+
+void armemu_selftest_prime_bad_exec(uint64_t cyc) {  /* 仅 test_core/诊断用 */
+    g_st_bad_exec_cyc = cyc;
+}
+
+static int st_try_service_ok(emu64 *e) {
+    if (!st_suppress_on()) return 0;
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    if (nr == 221) {                             /* execve */
+        char path[160]; path[0] = 0;
+        if (e->x[0]) st_guest_str(e, e->x[0], path, sizeof path);
+        if (strstr(path, "boringssl_self_test32")) {
+            g_st_bad_exec_cyc = e->cycles;
+            static long n = 0;
+            if (n < 4)
+                fprintf(stderr, "[st] note failed execve "
+                                "boringssl_self_test32 cyc=%llu\n",
+                        (unsigned long long)e->cycles);
+            n++;
+        }
+        return 0;
+    }
+    if (nr == 94) {                              /* exit_group */
+        if (g_st_bad_exec_cyc && e->cycles - g_st_bad_exec_cyc < 200000000ull &&
+            (uint8_t)e->x[0] == 127) {
+            fprintf(stderr, "[st] fake ok exit_group 127->0 cyc=%llu\n",
+                    (unsigned long long)e->cycles);
+            g_st_bad_exec_cyc = 0;
+            e->x[0] = 0;                         /* 内核将以此状态终止任务 */
+            return 2;
+        }
+    }
+    return 0;
+}
+
+static int st_try_suppress_reboot(emu64 *e, uint64_t next) {
+    if (!st_suppress_on()) return 0;
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    if (nr != 142) return 0;                     /* asm-generic __NR_reboot */
+    uint32_t m1 = (uint32_t)e->x[0], m2 = (uint32_t)e->x[1];
+    uint32_t cmd = (uint32_t)e->x[2];
+    if (m1 != 0xfee1deadu) return 0;
+    /* init 传 LINUX_REBOOT_MAGIC2；其余合法 magic2 一并接受 */
+    if (m2 != 0x28121969u && m2 != 0x05121996u &&
+        m2 != 369367448u && m2 != 537993216u) return 0;
+    if (cmd != 0xA1B2C3D4u) return 0;            /* LINUX_REBOOT_CMD_RESTART2 */
+    char c[80]; c[0] = 0;
+    if (e->x[3]) st_guest_str(e, e->x[3], c, sizeof c);
+    /* init 把 rc 里的 "reboot,<reason>" 拆成动作与原因，syscall 实参只有
+     * "<reason>"（串口亦只打印 reason）；兼容整串写法。 */
+    const char *reason = c;
+    if (strncmp(reason, "reboot,", 7) == 0) reason += 7;
+    if (strcmp(reason, "boringssl-self-check-failed") != 0) {
+        static long n_miss = 0;
+        if (n_miss < 4)
+            fprintf(stderr, "[st] reboot arg mismatch: '%s'\n", c);
+        n_miss++;
+        return 0;
+    }
+    static long n_suppressed = 0;
+    if (n_suppressed < 8)
+        fprintf(stderr, "[st] suppress boringssl self-test reboot cyc=%llu\n",
+                (unsigned long long)e->cycles);
+    n_suppressed++;
+    e->x[0] = 0;                                 /* 伪装 restart2 成功 */
+    e->pc = next;
+    return 1;
+}
+
+static uint64_t st_translate(emu64 *e, uint64_t va) {
+    if (!(e->sctlr_el1 & 1)) return mmu_boot_translate(e, va);
+    struct mmu_walk_info wi;
+    if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) != 0) return 0;
+    return wi.pa;
+}
+
+/* 安全读客户机 C 串（只走页表，不注入异常）；失败返回 -1 */
+static int st_guest_str(emu64 *e, uint64_t va, char *buf, int cap) {
+    int n = 0;
+    while (n < cap - 1) {
+        uint64_t pa = st_translate(e, va);
+        if (!pa || pa >= e->memsz) break;
+        char c = (char)e->mem[pa];
+        if (!c) break;
+        buf[n++] = c;
+        va++;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+static void st_log_svc(emu64 *e) {
+    static long n = 0;
+    if (n >= g_st.max || !st_window(e)) return;
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    char path[160]; path[0] = 0;
+    /* arm64 generic：openat=56（路径 x1）、execve=221（路径 x0）。 */
+    if (nr == 56 && e->x[1]) st_guest_str(e, e->x[1], path, sizeof path);
+    else if (nr == 221 && e->x[0]) st_guest_str(e, e->x[0], path, sizeof path);
+    fprintf(stderr,
+            "[svc %ld] cyc=%llu pc=%llx nr=%u x0=%llx x1=%llx x2=%llx "
+            "x3=%llx x4=%llx x5=%llx%s%s\n",
+            n, (unsigned long long)e->cycles,
+            (unsigned long long)e->pc, nr,
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+            path[0] ? " path=" : "", path);
+    n++;
+}
+
+/* 每条指令后调用（fetch 之后）：基址识别 + 子检查返回点 + 覆盖位图 */
+static void st_probe_insn(emu64 *e, uint32_t insn, uint64_t pa) {
+    if (!g_st.init) st_probe_init();
+    if (!g_st.on) return;
+    if (!g_st_base_valid && g_st_hint_valid) {
+        g_st_base = g_st_base_hint;
+        uint32_t pre = 0;
+        uint64_t pa2 = st_translate(e, g_st_base + 0x126a34);
+        if (pa2 && pa2 + 4 <= e->memsz)
+            __builtin_memcpy(&pre, e->mem + pa2, 4);
+        g_st_delta = (pre == 0x9402556f) ?
+                     ((int64_t)0x1267b4 - (int64_t)0xab374) : 0;
+        g_st_base_valid = 1;
+        fprintf(stderr, "[selftest] base=%llx (hint) delta=%lld\n",
+                (unsigned long long)g_st_base, (long long)g_st_delta);
+    }
+    /* 基址识别：BORINGSSL_self_test 入口前 16 字节签名 */
+    if (!g_st_base_valid) {
+        static const unsigned char sig[16] = {
+            0xfd,0x7b,0xbf,0xa9,0xfd,0x03,0x00,0x91,0x0b,0x00,0x00,0x94,
+            0x00,0x01,0x00,0x34
+        };
+        if (insn == 0xa9bf7bfdu) {
+            static long cand = 0;
+            if (cand < 8 && st_window(e) && pa + 16 <= e->memsz)
+                fprintf(stderr, "[selftest] sig-candidate pc=%llx pa=%llx "
+                                "b0..15=%02x%02x%02x%02x %02x%02x%02x%02x "
+                                "%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                        (unsigned long long)e->pc, (unsigned long long)pa,
+                        e->mem[pa+0], e->mem[pa+1], e->mem[pa+2], e->mem[pa+3],
+                        e->mem[pa+4], e->mem[pa+5], e->mem[pa+6], e->mem[pa+7],
+                        e->mem[pa+8], e->mem[pa+9], e->mem[pa+10], e->mem[pa+11],
+                        e->mem[pa+12], e->mem[pa+13], e->mem[pa+14], e->mem[pa+15]);
+            cand++;
+        }
+        if (insn == 0xa9bf7bfdu && pa + sizeof sig <= e->memsz &&
+            memcmp(e->mem + pa, sig, sizeof sig) == 0) {
+            /* 同一 16 字节体在 system 与 conscrypt APEX 两个 libcrypto 构建里
+             * 相同，但装载偏移不同（system entry=0x126a38，APEX=0xab5f8）。
+             * 用入口前一条 BL 的编码区分构建：两者 imm 不同。 */
+            uint32_t pre = 0;
+            if (pa >= 4) __builtin_memcpy(&pre, e->mem + pa - 4, 4);
+            uint64_t entry = 0x126a38ull;
+            if (pre == 0x9402556fu) {          /* conscrypt APEX 构建 */
+                entry = 0xab5f8ull;
+                /* sys = apex + 0x7B440，故 actual + delta = sys 等价偏移 */
+                g_st_delta = (int64_t)0x1267b4 - (int64_t)0xab374;
+            } else {
+                g_st_delta = 0;
+            }
+            g_st_base = e->pc - entry;
+            g_st_base_valid = 1;
+            fprintf(stderr, "[selftest] base=%llx enter build=%s delta=%lld\n",
+                    (unsigned long long)g_st_base,
+                    g_st_delta ? "apex" : "system", (long long)g_st_delta);
+        } else if (insn != 0xa9bf7bfdu) {
+            return;
+        }
+    }
+    uint64_t off = (uint64_t)((int64_t)(e->pc - g_st_base) + g_st_delta);
+    /* 覆盖：自检代码区 + 整段 .text */
+    if (off >= ST_COV_BASE && off < ST_COV_BASE + ST_COV_SIZE) {
+        uint64_t slot = (off - ST_COV_BASE) >> 2;
+        g_st_cov[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+    }
+    if (off >= ST_COV2_BASE && off < ST_COV2_BASE + ST_COV2_SIZE) {
+        uint64_t slot = (off - ST_COV2_BASE) >> 2;
+        g_st_cov2[slot >> 3] |= (uint8_t)(1u << (slot & 7));
+    }
+    if (g_st_n >= g_st.max) return;
+    /* KAT 比较器（0x1267b4）入口：x3 = 测试名（.rodata），解析后打印；
+     * 其 ret（0x126800）处 w0=1 表示该 KAT 通过、0 失败。 */
+    if (off == 0x1267b4 && e->x[3]) {
+        char name[128]; name[0] = 0;
+        st_guest_str(e, e->x[3], name, sizeof name);
+        fprintf(stderr, "[selftest] kat begin %s\n", name);
+        g_st_n++;
+        return;
+    }
+    if (off == 0x126800) {
+        fprintf(stderr, "[selftest] kat ret w0=%llu\n",
+                (unsigned long long)e->x[0]);
+        g_st_n++;
+        return;
+    }
+    switch (off) {
+    case 0x126a40: fprintf(stderr, "[selftest] call check1(AES/DRBG/HKDF/HMAC/SHA/TLS)\n"); g_st_n++; break;
+    case 0x126a44: fprintf(stderr, "[selftest] ret  check1 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x126a48: fprintf(stderr, "[selftest] call check2(RSA)\n"); g_st_n++; break;
+    case 0x126a4c: fprintf(stderr, "[selftest] ret  check2 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x126a50: fprintf(stderr, "[selftest] call check3(ECDSA)\n"); g_st_n++; break;
+    case 0x126a54: fprintf(stderr, "[selftest] ret  check3 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x126a58: fprintf(stderr, "[selftest] call check4(FFDH)\n"); g_st_n++; break;
+    case 0x126a5c: fprintf(stderr, "[selftest] ret  check4 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x126a64: fprintf(stderr, "[selftest] epilogue w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    /* RSA_sign（0x122b74）内部失败分支探针 */
+    case 0x122bcc: fprintf(stderr, "[rsa] after 0x122a6c w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x122c54: fprintf(stderr, "[rsa] after add_pkcs1_prefix w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x122c84: fprintf(stderr, "[rsa] after meth+0x28 call w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x122c94: fprintf(stderr, "[rsa] fallback -> 0x124ad4\n"); g_st_n++; break;
+    case 0x122c98: fprintf(stderr, "[rsa] after 0x124ad4 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    /* BN_mod_exp_mont（0xf6650）内部关键调用/失败点 */
+    case 0xf6a70: fprintf(stderr, "[bn] mont0 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0xf6aa0: fprintf(stderr, "[bn] mont1 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0xf6ae0: fprintf(stderr, "[bn] mont2 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0xf6b4c: fprintf(stderr, "[bn] mont3 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0xf6f28: fprintf(stderr, "[bn] ucmp ret w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0xf6f70: fprintf(stderr, "[bn] fail path (w27=0)\n"); g_st_n++; break;
+    case 0xf6f8c: fprintf(stderr, "[bn] from_mont w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x1248f4: fprintf(stderr, "[rsa] mod_exp_mont ret w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x124904: fprintf(stderr, "[rsa] free_1248f8 w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    case 0x124938: fprintf(stderr, "[rsa] bn2bin_padded ret w0=%llu\n", (unsigned long long)e->x[0]); g_st_n++; break;
+    default: break;
+    }
+}
+
+void st_probe_dump_coverage(void) {
+    if (!g_st.init) st_probe_init();
+    if (!g_st.on) return;
+    if (!g_st_base_valid) {
+        fprintf(stderr, "[selftest] coverage: base not found, no self-test run in window\n");
+        return;
+    }
+    fprintf(stderr, "[selftest] base=%llx build=%s coverage slots:\n",
+            (unsigned long long)g_st_base, g_st_delta ? "apex" : "system");
+    /* off 是「系统构建等价偏移」；实际 PC = base + off - delta。 */
+#define ST_EFF_PC(sysoff) ((g_st_base + (uint64_t)((int64_t)(sysoff) - g_st_delta)))
+    int run = -1;
+    for (uint64_t slot = 0; slot < ST_COV_SIZE / 4; slot++) {
+        int hit = (g_st_cov[slot >> 3] >> (slot & 7)) & 1;
+        uint64_t sysaddr = ST_COV_BASE + slot * 4;
+        if (hit && run < 0) run = (int)slot;
+        if (!hit && run >= 0) {
+            fprintf(stderr, "[selftest]   cov %#llx-%#llx\n",
+                    (unsigned long long)ST_EFF_PC(ST_COV_BASE + (uint64_t)run * 4),
+                    (unsigned long long)ST_EFF_PC(sysaddr - 4));
+            run = -1;
+            if (g_st_n++ > 4096) break;
+        }
+    }
+    if (run >= 0)
+        fprintf(stderr, "[selftest]   cov %#llx-%#llx\n",
+                (unsigned long long)ST_EFF_PC(ST_COV_BASE + (uint64_t)run * 4),
+                (unsigned long long)ST_EFF_PC(ST_COV_BASE + ST_COV_SIZE - 4));
+#undef ST_EFF_PC
+    /* 整段 .text 覆盖（定位 RSA_sign 内部路径） */
+    fprintf(stderr, "[selftest] text coverage slots:\n");
+#define ST_EFF_PC2(sysoff) ((g_st_base + (uint64_t)((int64_t)(sysoff) - g_st_delta)))
+    run = -1;
+    long printed = 0;
+    for (uint64_t slot = 0; slot < ST_COV2_SIZE / 4; slot++) {
+        int hit = (g_st_cov2[slot >> 3] >> (slot & 7)) & 1;
+        uint64_t sysaddr = ST_COV2_BASE + slot * 4;
+        if (hit && run < 0) run = (int)slot;
+        if (!hit && run >= 0) {
+            fprintf(stderr, "[selftest]   tcov %#llx-%#llx\n",
+                    (unsigned long long)ST_EFF_PC2(ST_COV2_BASE + (uint64_t)run * 4),
+                    (unsigned long long)ST_EFF_PC2(sysaddr - 4));
+            run = -1;
+            if (++printed > 8192) break;
+        }
+    }
+    if (run >= 0)
+        fprintf(stderr, "[selftest]   tcov %#llx-%#llx\n",
+                (unsigned long long)ST_EFF_PC2(ST_COV2_BASE + (uint64_t)run * 4),
+                (unsigned long long)ST_EFF_PC2(ST_COV2_BASE + ST_COV2_SIZE - 4));
+#undef ST_EFF_PC2
+}
+
 static int step(emu64 *e) {
     /* r50 D13：每条指令默认非 unprivileged；LDTR/STTR 解码时置位，
      * mem_read/mem_write 据此选择 EL0 翻译域与 AP 权限。 */
@@ -4035,6 +4404,8 @@ static int step(emu64 *e) {
     uint32_t insn;
     __builtin_memcpy(&insn, e->mem + pa, 4);
     e->cur_insn = insn;   /* L4A-02：非法指令注入时作为 ESR.ISS */
+    if (__builtin_expect(g_st_active, 0))
+        st_probe_insn(e, insn, pa);
     uint64_t next = e->pc + 4;
     int is64 = (insn >> 31) & 1;
     uint64_t mask = is64 ? ~0ull : 0xFFFFFFFFull;
@@ -4147,6 +4518,14 @@ static int step(emu64 *e) {
          * 向量 = VBAR_EL1+0x400（来自低 EL 的同步异常），ESR_EL1 =
          * EC=0x15(SVC64) | IL=1 | ISS=imm16，ELR = SVC+4，入口屏蔽 D/A/I/F。 */
         if ((e->el & 3) == 0) {
+            if (__builtin_expect(g_st_svc_active, 0)) st_log_svc(e);
+            /* 波28：32 位自检服务 exit_group(127)→0（继续向量化，返回 2）
+             * + 精确匹配的失败重启请求伪装（见两个 st_try_* 与 §25）。 */
+            int sr = st_try_service_ok(e);
+            if (sr == 1) return 0;
+            if (sr == 2) goto vector_svc;        /* x0 已改写，走正常向量 */
+            if (st_try_suppress_reboot(e, next)) return 0;
+            vector_svc:
             /* L4A-02：统一走 take_sync_exception（EC=0x15, IL=1, ISS=imm16,
              * ELR=SVC+4）；目标 EL1、向量 VBAR_EL1+0x400。 */
             take_sync_exception(e, 0x15, (insn >> 5) & 0xFFFF, next, 1);
@@ -4655,8 +5034,12 @@ static int step(emu64 *e) {
         int cin = (e->nzcv >> 1) & 1, carry, ovf;
         if (!is64) a &= 0xFFFFFFFFu, b &= 0xFFFFFFFFu;
         if (opc < 2) {                              /* ADC(S)：带进位加 */
-            res = a + b + cin;
-            carry = (res < a) || (cin && res == a);
+            /* 进位须按操作数宽度取位：32 位形式要用 33 位和，旧写法
+             * (res<a)||(cin&&res==a) 在 a+b 越过 2^32（如 0xFFFFFFFF+1）
+             * 时漏报 C——Unicorn 差分实测 adcs w 命中。 */
+            unsigned __int128 s = (unsigned __int128)a + b + cin;
+            res = (uint64_t)s & mask;
+            carry = (int)((s >> (is64 ? 64 : 32)) & 1);
             ovf = ((((a ^ ~b) & (a ^ res)) >> (is64 ? 63 : 31)) & 1);
         } else {                                    /* SBC(S)：带借位减（借位=进位取反） */
             uint64_t sub = b + (uint64_t)(cin ^ 1);
@@ -6823,11 +7206,14 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     e->pc = entry;
     e->halted = 0;
     e->last_err = ARMEMU_OK;
+    if (!g_st.init) st_probe_init();
+    g_st_active = g_st.on;
+    g_st_svc_active = g_st.svc;
     /* 波5/6 JIT 切换点：开关在本次时间片内采样一次；默认关闭时仅一次分支。 */
     int jit_on = emu64_jit_enabled(e);
     uint64_t i = 0;
     while (i < max_insns) {
-        if (e->halted) return 0;              /* semihosting SYS_EXIT 停机 */
+        if (e->halted) { st_probe_dump_coverage(); return 0; }  /* SYS_EXIT 停机 */
         /* 时间片尾段（剩余预算 ≤ 单次派发最大链长）切回解释器逐条执行：
          * 块级派发只能整块退役，尾部若仍走 JIT 会越过 max_insns 边界，
          * 使同一预算下的快照与解释器基线不一致。JIT_CHAIN_BUDGET 个出口
@@ -6863,6 +7249,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                         if (e->step_hook) e->step_hook(e->step_hook_user);
                         continue;
                     }
+                    st_probe_dump_coverage();
                     return -1;
                 }
                 e->cycles += e->jit_chain_count;
@@ -6911,6 +7298,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                 fprintf(stderr, "[fatal illegal] el=%d pc=%llx insn=%08x err=%d\n",
                         e->el & 3, (unsigned long long)e->pc, e->cur_insn,
                         e->last_err);
+            st_probe_dump_coverage();
             return -1;
         }
         e->cycles++;
@@ -6946,5 +7334,6 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
         }
         i++;
     }
+    st_probe_dump_coverage();
     return 1;                                  /* 时间片耗尽 */
 }

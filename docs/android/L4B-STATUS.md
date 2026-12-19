@@ -1926,3 +1926,101 @@ SHA1C/P/M 的 Vn.S[0] 回写、SHA256SU1 的顺序依赖。
   非法化，不伪装覆盖。
 - SHA 消息调度的 OpenSSL 风格窗口序列未做端到端复算（生成器循环语义存疑），
   SU0/SU1/H 以随机差分 + QEMU 源码支撑，见 `docs/research/simd-diff.md` §9.5。
+
+## 25. 波28：定位 boringssl-self-check-failed 的具体失败子项（本波）
+
+### 25.1 结论（先定性）
+
+- **【实测】此前假设的「64 位 libcrypto KAT 子项」不是第一现场**：真正先失败的是
+  **32 位 `boringssl_self_test32`**。init.rc 的触发顺序是
+  `on init && ro.product.cpu.abilist32=*` 先于 `...abilist64=*`，而 GSI
+  build.prop 含 `ro.system.product.cpu.abilist32=armeabi-v7a,armeabi`
+  （`build/w28/ext/system-build.prop`）。
+- **【实测】32 位服务失败机制＝execve ENOEXEC**：SVC 跟踪（st2）cyc=2,633,264,279
+  `execve("/system/bin/boringssl_self_test32")`，随后 cyc=2,634,344,980
+  `exit_group(127)`（init `exec_start` 子进程 exec 失败的标准 `_exit(127)`）。
+  根因：模拟器 `id_aa64pfr0_el1=0x1111`（EL0=0b01，仅 64 位），且无 AArch32
+  执行能力，内核 `system_supports_32bit_el0()` 为假 → 32 位 ELF 被拒。
+- **【实测】抑制重启后 64 位自检首次真正执行**（st5/st6）：check1 的 14 个 KAT
+  （AES-CBC/GCM、SHA-1/256/512、HMAC-SHA-256、DRBG×3、TLS10/12-KDF、
+  tls13_hkdf、HKDF）全部 `w0=1`；**check2(RSA) `w0=0`**，epilogue `w0=0`。
+  失败链（st7 探针）：`RSA_sign → RSA_private_encrypt(0x124ad4) → rsa_mod_exp
+  (0x12452c) → BN_mod_exp_mont(0xf6650)`；`BN_mod_exp_mont` 本身返回 1，但其结果
+  与 `BN_equal_consttime` 比较对象不等（0x124904 处 `cbz` 走失败），即
+  **模幂输出与预期不一致**。RSA/ECDSA/FFDH 三个检查中只有 RSA 被执行到。
+- **【实测】修复一处真实指令缺陷**：`ADCS(W)` 进位在 `a+b` 越过 2^32 时漏报 C
+  （如 0xFFFFFFFF+1）。Unicorn 标量差分命中（`tools/scalar_isa_diff.py`），
+  修复后 800/800 无差异；BN 路径大量使用 ADCS/SUBS，属相关修复但**未解决**
+  RSA 失败（见下）。
+- **【推断，未钉死】RSA 模幂结果错误的根因仍在 BN 除法/约化路径**：实验性
+  直驱工具 `tools/bn_diff_test.py` 用 libcrypto 自身 `BN_mod_exp_mont` 对拍
+  Python `pow()`，e=1/3 即不一致、`BN_nnmod/BN_div` 余数为 0；但该工具为手工
+  ELF 装载 + 导入桩，保真度未经 Unicorn/Android 双重确认，故不作为已证根因。
+
+### 25.2 处置
+
+- **规避（env 门控，默认关）**：`ARMEMU_SUPPRESS_SELFTEST_REBOOT=1`。
+  记录失败的 32 位 execve，并把紧随其后的 `exit_group(127)` 状态改写为 0，
+  **继续向量化**让内核真正终止该任务（必须继续向量，直接吞掉 syscall 会让
+  子进程存活并引发崩溃转储链）；另保留精确匹配
+  `__NR_reboot(142)+MAGIC1/2+RESTART2+"boringssl-self-check-failed"` 的
+  restart2 伪装成功作为兜底。单测 `test_w28_selftest_service_ok` /
+  `test_w28_selftest_reboot`（failures=0）。
+- **代价/影响面**：该开关只识别上述精确命令串/路径，其余 reboot 语义不变；
+  但它**没有修复任何自检失败**，只是让 init 不再重启。实测（st6）可越过
+  48.15s 推进到 **49.6s**（servicemanager 启动、crash_dump 活动），随后 init
+  自行 `exit_group(127)` 触发 `Kernel panic - not syncing: Attempted to kill
+  init! exitcode=0x00007f00`（`build/w28/st6.log` 尾部），**未达 zygote**。
+- **未修复项（欠账）**：① 32 位 ABI/AArch32 完全缺失；② RSA KAT（BN 模幂/
+  除法）结果错误——这是 64 位 self-test 无法通过的直接原因，也是继续推进的
+  真正阻塞；③ 规避后 init 晚期 exit 127 的诱因未查（疑与崩溃转储/服务状态机
+  有关，未钉死）。
+
+### 25.3 执行画像（self-test 路径/读取/失败点）
+
+- 探针：`ARMEMU_TRACE_SELFTEST=1`（16 字节签名识别 system/APEX 两套 libcrypto
+  装载偏移；记录四个子检查返回点、KAT 名与覆盖位图）+
+  `ARMEMU_TRACE_SVC=1` + `ARMEMU_TRACE_CYC_LO/HI`（EL0 syscall 号/参数/
+  openat·execve 路径）。
+- self-test 运行窗口约 cyc 2.70e9–2.73e9；窗口内 libcrypto CE 与 BN 函数
+  真实执行（st7 text 覆盖）；读取仅为 libcrypto 自身 .rodata KAT 向量与
+  /dev/kmsg（无额外设备/文件依赖）。
+- 失败点：check2 调用 `0x122b74`（RSA_sign 内部）后返回 0；无 KAT 名打印
+  （BoringSSL self-check 失败默认静默，只有日志回调开启才输出）。
+
+### 25.4 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `./build/test_core` | 0 | failures=0（含 test_w28×2） | `build/w28/testcore.log` |
+| `make check` | 0 | test_core=0；asm 52/52；fpvec 1316/1316；SELFTEST PASS；BOOTIMG PASS | `build/w28/final-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w28/final-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w28/final-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w28/final-stress.log` |
+| `tools/scalar_isa_diff.py 800` | 0 | mismatches=0（ADCS 修复后） | `build/w28/scalar-diff.log` |
+| Debian 真核 `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；raw/normalized serial 均与基线一致（239/239，sha `4761b5a7…`） | `build/w28/debian-run.summary`、`build/w28/debian-compare.txt` |
+
+### 25.5 工具/文件
+
+- `core/arm64.c`：探针（`ARMEMU_TRACE_SELFTEST/SVC/CYC_LO/HI/MAX`、
+  `ARMEMU_TRACE_SELFTEST_BASE`、`ARMEMU_SUPPRESS_SELFTEST_REBOOT`）、
+  ADCS(W) 进位修复；`tests/test_core.c` 两个波28单测。
+- `tools/selftest_guest.py` + `tools/guest_stubs.c`（实验性手工 ELF 装载器，
+  可脱离 Android 直跑 BORINGSSL_self_test；保真度未证，仅作方向性复现）。
+- `tools/bn_diff_test.py`（实验性直驱 BN_mod_exp_mont/BN_div，对拍 Python）。
+- `tools/scalar_isa_diff.py` + `tools/scalar_enc.S`（clang 编码基准 + Unicorn
+  标量差分；已并入回归建议）。
+- `tools/boot_android_run.py`：磁盘镜像不再整读进宿主内存（避免容器 OOM）。
+- 证据：`build/w28/st2.err`（32 位 exec/exit 127）、`build/w28/st6.log`/`st6.err`
+  （64 位 check2=0、抑制后 49.6s）、`build/w28/st7.err`（RSA 内部链+text 覆盖）、
+  `build/w28/scalar-diff.log`。
+
+### 25.6 风险/欠账
+
+- **RSA KAT 未修复**：64 位 boringssl self-test 仍会失败；仅在设置
+  `ARMEMU_SUPPRESS_SELFTEST_REBOOT=1` 时不重启。下一波应以
+  `tools/bn_diff_test.py`/Android 双重复现并钉死 BN 除法/模幂的首个分歧指令。
+- 实验性装载器/直驱工具的保真度未证，不得以其单独判定修复。
+- 32 位 ABI 缺失是结构性缺口；若要让 32 位服务真正通过，需实现 AArch32
+  （或令 `ro.product.cpu.abilist32` 为空——依赖属性加载顺序，未验证）。
+- 规避后 init 晚期 exit 127 的链未查；推进目标（zygote/系统服务）未达成。

@@ -70,14 +70,16 @@ def main():
     def rd(p):
         return open(os.path.join(ROOT, p), "rb").read() if p else b""
 
-    boot, vb, ib, dtb, disk = map(rd, (a.boot, a.vendor_boot, a.init_boot,
-                                       a.dtb, a.disk))
+    # 波28：磁盘镜像只把路径交给 C 层 blk_attach（pread/pwrite 按需），不再
+    # 读入 Python——原实现 map(rd,...) 会把 2GB 的 gsi-system.img 整读进宿主
+    # 内存，在容器可用内存紧张时 OOM 杀死模拟进程。磁盘内容变量不会被使用。
+    boot, vb, ib, dtb = map(rd, (a.boot, a.vendor_boot, a.init_boot, a.dtb))
     memsize = 0x40000000 + (1 << 30) + (64 << 20)
     e = lib.emu64_new(memsize)
     if not e:
         raise SystemExit("emu64_new failed")
     m = lib.armemu_machine_default(e)
-    if disk:
+    if a.disk:
         rc = lib.armemu_machine_blk_attach(m, a.disk.encode())
         if rc != 0:
             raise SystemExit("blk attach failed: %s" % a.disk)
