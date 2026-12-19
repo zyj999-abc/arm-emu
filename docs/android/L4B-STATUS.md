@@ -13,7 +13,7 @@
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
-| L4b-3 init/早期用户态 | **PARTIAL（波26）** | 第一/第二阶段均启动；波24/25 清除 UMIN/MVN/XTN 与 spurious-fault 活锁；**波26 实现 FCSEL 及 uaddw/cmhi/uqsub/cmtst/neg(向量)/ucvtf/fmax/ld2-4/ldadd 等缺口**，init EL0 SIGILL 消除，推进到 47.36s（apexd-bootstrap 完成、linkerconfig 失败非致命、prng_seeder、servicemanager）；vdb 根 unlabeled AVC 经 vendor.img inode xattr 修复归零。下一阻塞＝`boringssl_self_test64` 干净退出非零触发重启（无 SIGILL，子项待捕；另 linkerconfig 配置缺口；见 §23） |
+| L4b-3 init/早期用户态 | **PARTIAL（波27）** | 第一/第二阶段均启动；波24/25 清除 UMIN/MVN/XTN 与 spurious-fault 活锁；波26 实现 FCSEL 等缺口；**波27 实现 ARMv8 加密扩展 14 条 + MOV/FMOV(general) lane↔GPR + SHL(D)，并将 `id_aa64isar0` 由 0 改为 0x1120 使内核置 HWCAP、libcrypto CE 路径首次真正执行**；期间以真实 libcrypto CE 代码闭环纠正 SHA1SU0（四 lane）与 SHA1C/P/M（不回写 Vn）语义，SHA-1 KAT 通过。下一阻塞见 §24.5（含 linkerconfig 配置缺口） |
 | L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
 | L4b-4 virtio-blk + /system 挂载 | **PASS（波17，见 §14）** | slot1 `0x0A00_0200` virtio-blk 真核识别：Android GSI `[vda] 4023080×512B` 且 `EXT4-fs (vda): mounted filesystem`（FirstStageMount fatal 消失）；Debian `[vda] 16384×512B`。下一阻塞：clear_user 遍历失败未注入数据中止 → err=3 |
 
@@ -1799,3 +1799,130 @@ build/w26-enc*.S/.o              # clang 编码基准（波26）
 - **`/dev` 节点 relabelto AVC 未收**：属 plat 策略缺项，需另波以最小 allow
   或 devtmpfs 方案处理。
 - SLUB 污染与 oops=warn 欠账沿用波25 §22.7。
+
+---
+
+## 24. 波27：ARMv8 加密扩展（AES/SHA1/SHA256）实现与推进（本波）
+
+### 24.1 结论（先定性）
+
+- **实现 ARMv8 加密扩展 14 条指令**：AESE/AESD/AESMC/AESIMC、
+  SHA1C/P/M/H/SU0/SU1、SHA256H/H2/SU0/SU1。编码掩码由 clang
+  `-march=armv8-a+crypto` 寄存器全组合扫描拟合；语义经 FIPS-197/FIPS-180
+  组合 KAT、独立 refmodel 随机对拍，以及**真实 libcrypto CE 压缩函数闭环**
+  复核（SHA1SU0/Vn 回写两处据此纠正，见下）。详见 §24.2/§24.3。
+- **修正两处「第二源寄存器域」**：AESMC/AESIMC/SHA1H/SHA1SU1/SHA256SU0 的
+  第二操作数编码在 **Rn** 域（bits[9:5]），不在 Rm；rd 可与 rn 不同。
+  差分对拍增加 rd≠rn 组合后与 clang 基准一致（此前若误读 rm 会静默算错）。
+- **id_aa64isar0 由恒 0 改为 0x1120**（AES=0b10 含 PMULL、SHA1=1、SHA2=1）：
+  这是让内核置 `HWCAP_AES/PMULL/SHA1/SHA2`、libcrypto NEON CE 路径真正
+  执行的前提。静态扫描 GSI `libcrypto.so` 含本族指令 1000 条
+  （aese 412/aesmc 374/aesd 44/aesimc 41/sha1* 73/sha256* 56，
+  `build/w27/libcrypto-scan.txt`）；`boringssl_self_test64` NEEDED libcrypto。
+- **isar0 通告后暴露并补齐 MOV/FMOV（general）向量 lane↔GPR 族**
+  （波27 推进必需，非加密簇本身但由 CE 路径触发）：
+  `MOV Vd.T[i], W/Xn`（mask 0xFFE0FC00 val 0x4E001C00）、
+  `MOV Wd, Vn.T[i]`（val 0x0E003C00）、`FMOV Vd.D[1], Xn`/`FMOV Xd, Vn.D[1]`
+  （0x9EAF/0x9EAE）、`MOV Bd/Hd/Sd/Dd, Vn.T[i]`（val 0x5E000400，仅写低 sz
+  字节其余保持）。首个停点 `fmov v1.d[1], x9`=0x9EAF0121 已消除。
+- **SHA1 语义两处纠正（真实 libcrypto CE 代码 KAT 实测反推）**：
+  ① `SHA1SU0` 为**四 lane** 公式 `o_i = D_i ^ D_{i+2} ^ M_i`（D=Vd||Vn），
+  而非 QEMU crypto_helper.c 只更新两 lane 的写法；② `SHA1C/P/M` **不回写
+  Vn.S[0]**（QEMU 行为与 BoringSSL CE 序列一致；回写会破坏 E 链）。
+  验证工具 `tools/crypto_guest_kat.py`：直接运行从 GSI `libcrypto.so` 提取的
+  `sha1_block_armv8`(0x138c40)/`sha256_block_armv8`(0x139c80) 真实机器码，
+  对拍 hashlib **双双 MATCH**（`build/w27-guest-kat.log`）。
+- **首轮 Android（已实现指令但仍 isar0=0）**：与 w26c 同样停在
+  47.33s `reboot: Restarting system with command 'boringssl-self-check-failed'`
+  （`build/w27-android-run.log` L330-331，cycles=3,199,968,931 err=0），
+  说明原假设「缺 AES/SHA 指令直接致自检失败」**不成立**——isar0=0 时
+  CE 路径根本未执行，且失败无 SIGILL（与波26 记录一致）。
+- **次轮 Android（isar0=0x1120）**：见 §24.5。CE 路径首次真正执行；
+  SHA-1 KAT 失败曾暴露 SHA1SU0/Vn 回写两处语义偏差（已按真实 CE 代码
+  纠正），纠正后 `python3 tools/crypto_guest_kat.py` 对真实 libcrypto
+  sha1/sha256 CE 压缩函数**双双 MATCH**；w27i（--max 8e8）已通过
+  `SHA-1 KAT`，推进到 init 打开 SELinux policy / 开始编译策略（7.89s）。
+
+### 24.2 编码族（clang/GNU as 基准）
+
+| 族 | 指令 | 基字 | 门掩码 | 备注 |
+|---|---|---|---|---|
+| AES | AESE/AESD/AESMC/AESIMC | 0x4E284800/5800/6800/7800 | 0xFFFFFC00 | 第二源 Rn；bits[20:16]=0 |
+| SHA1 | SHA1C/P/M/SU0 | 0x5E000000/1000/2000/3000 | 0xFFE0FC00 | Rm 自由 |
+| SHA1 | SHA1H/SU1 | 0x5E280800/1800 | 0xFFFFFC00 | 第二源 Rn |
+| SHA256 | SHA256H/H2/SU1 | 0x5E004000/5000/6000 | 0xFFE0FC00 | |
+| SHA256 | SHA256SU0 | 0x5E282800 | 0xFFFFFC00 | 第二源 Rn |
+
+证据：`build/w27/enc.S`、`enc2.S`、`sweep.S/.o`、`qemu_crypto_helper.c`（QEMU 源码副本）。
+
+### 24.3 语义与验证计数（当次命令）
+
+| 项 | 命令 | 结果 | 日志 |
+|---|---|---|---|
+| 随机差分（C vs refmodel） | `python3 tools/crypto_diff.py 80` | AES/SHA1/SHA256 tested=1120 mismatch=0；PMULL 回归 160/160 | `build/w27-crypto-diff.log` |
+| AES KAT | 同上内置 | FIPS-197 Appendix C 三组 + cryptography 随机 128/192/256 加解密 ok=83 fail=0 | 同上 |
+| SHA KAT | 同上内置 | 长度 0..1000 + FIPS-180 标准串 ok=35 fail=0 | 同上 |
+| 单测 | `./build/test_core` | failures=0（新增 `test_w27_crypto` 18 例） | `build/w27-testcore.log` |
+| 编码金标 | clang 汇编 sweep + capstone 反汇编 | 14 指令全字段拟合 | `build/w27/enc*.S/.o` |
+
+覆盖边界：全零/全 FF/单位置位操作数、寄存器别名（rd=rn=rm、rd≠rn）、
+SHA1C/P/M 的 Vn.S[0] 回写、SHA256SU1 的顺序依赖。
+
+### 24.4 金标准可得性（如实 skip）
+
+- Unicorn 2.1.4 不支持该族（`UC_ERR_EXCEPTION`），不可作金标准。
+- qemu-aarch64-static 8.2.2 二进制可列举版本/CPU，但**加载任何 AArch64 ELF
+  后、首个 TB 翻译前静默 `exit_group(1)`**（无 stderr；`-d page` 日志止于
+  `host mmap_min_addr`；ptrace 尾序列 openat→mmap_min_addr→exit_group(1)），
+  证据 `build/w27/qemu-blocked.txt`。故运行期 qemu 交叉验证记 **skip**；
+  语义基准采用 QEMU 源码 `crypto_helper.c` + clang 编码 + FIPS KAT，
+  未以 refmodel 自证冒充 qemu 通过。
+- `tools/crypto_qemu.py` 提供 ELF 包装执行器（环境恢复后可直接启用；
+  二进制查找 `tools/assets/qemu-aarch64-static`）。
+
+### 24.5 Android 次轮（isar0=0x1120）
+
+- 命令：`python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img
+  --vendor-boot build/android/vendor_boot-blk3.img --init-boot
+  build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img
+  --disk2 build/android/vendor.img --max 3200000000 --out build/w27k-android-run.log`
+  （另有短预算轮 `build/w27i-android-run.log`）
+- **SHA-1 KAT 通过**：CE 路径真实执行（追踪证据 `build/w27-ce-exec-evidence.txt`，
+  305,499 条加密指令；PC 与 libcrypto.so 文件偏移精确对应 sha1@0x138de4、
+  sha256@0x139cc0，装载基址 0x7fea457000）。w27k cycles=3,199,967,663 err=0，
+  推进到 **48.15s**：secilc 完成（33.1s）、init second stage（35.9s）、
+  apexd-bootstrap exit 0（41.5s）、linkerconfig 失败（非致命，42.1s）；
+  随后仍 `reboot: Restarting system with command 'boringssl-self-check-failed'`
+  （L352）→ `Reboot failed -- System halted`。
+- **结论修正**：波26 记录的 `boringssl_self_test64` 失败**并非缺少 AES/SHA
+  指令所致**——本轮 CE 自检子项（SHA1/SHA256 KAT）实际已通过（无
+  `... KAT failed.` 打印），但 self-test 仍在 48.15s 干净退出非零。失败
+  子项未被该二进制打印（无法定位到 HMAC/DRBG/RSA/ECDSA 或 AES），
+  标 **skip**；属当前主阻塞。
+- 附带进展：系统位置较 w26c 推进约 0.8s（47.36 → 48.15s），仍处于
+  linkerconfig/早期 init 阶段，未达 zygote。
+
+### 24.6 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `./build/test_core`（含 test_w27_crypto + MOVG/SHL） | 0 | failures=0 | `build/w27-testcore.log` |
+| `make check` | 0 | test_core=0；asm 52/52；fpvec 1316/1316；memguard=0；BOOTIMG PASS | `build/w27-make-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w27-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w27-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w27-stress.log` |
+| `python3 tools/crypto_diff.py 60` | 0 | PMULL 120/120；AES/SHA 840/840；AES KAT 83；SHA KAT 35 | `build/w27-crypto-diff.log` |
+| `python3 tools/crypto_guest_kat.py` | 0 | 真实 libcrypto sha1/sha256 CE 压缩函数对拍 hashlib 双双 MATCH | `build/w27-guest-kat.log` |
+| Debian 真核 `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；归一化串口 identical（239/239）、err=0 | `build/w27-debian-run2.log`、`build/w27-debian-compare2.txt` |
+
+### 24.7 风险/欠账
+
+- qemu-user 运行期金标缺失（环境），见 §24.4；本波改用**真实 libcrypto CE
+  压缩函数闭环**（`tools/crypto_guest_kat.py`，26/26 长度组 MATCH）替代逐指令
+  对拍；「真机 QEMU 逐指令对拍」仍欠。另注意 QEMU `crypto_helper.c` 的
+  SHA1SU0 只更新两 lane，与实际硬件/BoringSSL 行为不符，勿再据其实现。
+- `id_isar0=0x1120` 为保真度改动（真实 Cortex-A 系列即如此），会开启内核/
+  libcrypto 的 CE 路径；若后续遇到本族未实现变体（如 SHA512/SM3/SM4）将显式
+  非法化，不伪装覆盖。
+- SHA 消息调度的 OpenSSL 风格窗口序列未做端到端复算（生成器循环语义存疑），
+  SU0/SU1/H 以随机差分 + QEMU 源码支撑，见 `docs/research/simd-diff.md` §9.5。

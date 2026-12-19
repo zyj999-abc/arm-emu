@@ -203,3 +203,88 @@ python3 tools/simd_rand_core_ref.py      # RC=0；build/simd_rand_core_ref.log�
 
 - MOVI 编码空间与 SHRN immh=0 的重叠（见 §7.4 残留风险）。
 - SIMD LDP/STP、单结构 LD1/ST1、FP 语义继续 skip。
+
+## 9. 波27：ARMv8 加密扩展（AES/SHA1/SHA256）（2026-12-19，未 git commit/push）
+
+范围：`core/arm64.c`（NF_AES/NF_SHA1/NF_SHA256 门与执行体）、
+`tools/simd_ref.py`（`_crypto` 独立模型）、`tools/crypto_diff.py`
+（原 PMULL 差分脚本扩展）、`tools/crypto_qemu.py`（qemu-user 金标执行器）、
+`tests/test_core.c::test_w27_crypto`；日志全部落 `build/`。
+
+### 9.1 编码族（clang `-march=armv8-a+crypto` 基准，掩码经寄存器全组合扫描拟合）
+
+| 族 | 指令 | 基字（Rd=Rn=Rm=0） | 门掩码 |
+| --- | --- | --- | --- |
+| AES | AESE/AESD/AESMC/AESIMC | 0x4E284800 / 0x4E285800 / 0x4E286800 / 0x4E287800 | 0xFFFFFC00（bits[20:16] 固定 0，第二源在 Rn） |
+| SHA1 | SHA1C/P/M/SU0 | 0x5E000000 / 0x5E001000 / 0x5E002000 / 0x5E003000 | 0xFFE0FC00（Rm 自由） |
+| SHA1 | SHA1H/SU1 | 0x5E280800 / 0x5E281800 | 0xFFFFFC00（无 Rm 域） |
+| SHA256 | SHA256H/H2/SU1 | 0x5E004000 / 0x5E005000 / 0x5E006000 | 0xFFE0FC00 |
+| SHA256 | SHA256SU0 | 0x5E282800 | 0xFFFFFC00 |
+
+证据：`build/w27/enc.S`、`enc2.S`、`sweep.S/.o`（GNU as/clang 产物），
+逐指令反汇编核对（capstone 5.0.7）。
+
+### 9.2 语义与实现要点
+
+- AESE = ShiftRows(SubBytes(Vd^Vn))；AESD = InvShiftRows(InvSubBytes(Vd^Vn))
+  （SB/ISR 与 SR 逐字节可交换，顺序无关）；AESMC/AESIMC = Vd=MixColumns/
+  InvMixColumns(**Vn**)——双操作数形式的第二源编码在 **Rn** 域，rd 可与 rn 不同
+  （由 clang 编码 + QEMU `crypto_helper.c` 交叉确认，实测纠正过 rm 误读）。
+- SHA1C/P/M 一次完成 4 轮并**回写 Vn.S[0]**（读改写副作用，QEMU
+  `crypto_sha1_3reg`）；SHA1H/SU1/SHA256SU0 第二源同属 Rn 域。
+- SHA256SU1 的 d2/d3 依赖**更新后**的 d0/d1（顺序敏感），已按 QEMU 伪代码逐行实现。
+
+### 9.3 验证计数（当次命令与日志）
+
+```
+python3 tools/crypto_diff.py 80 > build/w27-crypto-diff.log
+  PMULL/PMULL2: tested=160 refmodel_mismatch=0        （回归）
+  AES/SHA1/SHA256: tested=1120 refmodel_mismatch=0   （随机/全零/全FF/单位置位/寄存器别名，含 rd≠rn）
+  qemu 交叉验证: checked=0（本容器 qemu-user 执行前静默 exit(1)，见 §9.4）
+  AES KAT (FIPS-197 + cryptography 随机): ok=83 fail=0
+  SHA KAT (FIPS-180 长度组 0..1000 + 标准串): ok=35 fail=0
+./build/test_core > build/w27-testcore.log   # failures = 0（含 test_w27_crypto）
+```
+
+KAT 组合口径：AES-128/192/256 ECB 加解密由 AESE/AESD/AESMC/AESIMC 语义逐轮
+组合后与 `cryptography` 及 FIPS-197 Appendix C 已知答案对照；SHA1/SHA256 压缩
+轮用 SHA1C/P/M、SHA256H 语义逐轮组合，消息调度独立展开，对拍 `hashlib` 与
+FIPS-180 标准串，覆盖长度 0/1/55/56/57/63/64/65/119/120/127/128/1000。
+
+### 9.4 金标准可得性（如实记录）
+
+- Unicorn 2.1.4 对该族抛 `UC_ERR_EXCEPTION`（不支持加密指令），不可作金标准。
+- qemu-aarch64-static 8.2.2 二进制可用（`-version`/`-cpu help` 正常），但
+  加载任何 AArch64 ELF 后、翻译首个 TB 前静默 `exit_group(1)`，无 stderr
+  （ptrace 追踪证据：`build/w27/qemu-blocked.txt`；`-d page` 日志止于
+  `host mmap_min_addr`）。故 QEMU 侧只采用其**源码语义**
+  （`target/arm/tcg/crypto_helper.c`，副本 `build/w27/qemu_crypto_helper.c`）
+  作架构基准，运行期交叉验证记 skip，不以 refmodel 自证冒充。
+- 端到端外部 KAT 由 Android 侧 `boringssl_self_test64`（经 libcrypto.so，
+  静态扫描含 1000 条本族指令，见 `build/w27/libcrypto-scan.txt`）承担。
+
+### 9.5 Skip / 残留
+
+- SHA1SU0/SHA1SU1/SHA1H/SHA256SU0/SHA256SU1/SHA256H2 未做「OpenSSL 风格
+  汇编调度序列」端到端复算（生成器循环的 f/K 分组语义存疑，未强行解释）；
+  以随机差分 + QEMU 源码 + clang 编码支撑。
+- qemu-user 运行期金标缺失（环境），已在 §9.4 留证。
+- SM3/SM4/SHA512（ARMv8.2/8.4）未实现，保持显式非法。
+
+### 9.6 真实 CE 代码闭环（本波关键纠正）
+
+启用 `id_aa64isar0=0x1120` 让内核置 HWCAP 后，Android init 早期
+`libcrypto` 自检实际执行 CE 路径并给出 KAT 失败（`SHA-1 KAT failed.`，
+期望 `94 19 55 93 ...`），据此定位两处语义偏差并以真实机器码闭环：
+
+| 项 | 原实现（据 QEMU helper 阅读） | 纠正后（真实 BoringSSL CE 数据流实测） |
+| --- | --- | --- |
+| SHA1SU0 | 仅更新 lane0/1：`o0=d1^d0^m0, o1=n0^d1^m1` | **四 lane**：`o_i = D_i ^ D_{i+2} ^ M_i`（D=Vd||Vn） |
+| SHA1C/P/M | 回写 Vn.S[0] | **不回写 Vn**（BoringSSL/OpenSSL CE 用 sha1h 显式维护 E） |
+
+验证工具 `tools/crypto_guest_kat.py`：把 GSI `libcrypto.so` 的
+`sha1_block_armv8`(文件偏移 0x138c40) 与 `sha256_block_armv8`(0x139c80)
+真实机器码提取到模拟器内存直跑，对拍 `hashlib`——两者均 **MATCH**
+（`build/w27-guest-kat.log`）；同批还确认 AESE/AESD/AESMC/AESIMC、
+SHA1H/SU1/H2/SU0/SU1 的真实用法。QEMU 源码 `crypto_helper.c` 的 SU0
+只更新两 lane，与真实硬件/BoringSSL 行为不符；本波以真实 CE 代码为金标。

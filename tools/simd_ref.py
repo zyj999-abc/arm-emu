@@ -498,6 +498,301 @@ def _poly8(x, y):
     return p & 0xFFFF
 
 
+# ---------------- 波27：ARMv8 加密扩展（AES/SHA1/SHA256） ----------------
+# 语义基准：QEMU target/arm/tcg/crypto_helper.c（CRYPTO_STATE.words[] 小端
+# lane 序；ARCH 语义经 FIPS-197 / FIPS-180 组合 KAT 复核）。编码基准：
+# clang -march=armv8-a+crypto（build/w27/enc*.S，掩码由寄存器全组合扫描拟合）。
+
+AES_SBOX = bytes([
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+])
+AES_INV_SBOX = bytearray(256)
+for _i, _v in enumerate(AES_SBOX):
+    AES_INV_SBOX[_v] = _i
+
+
+def _aes_xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else (a << 1)
+
+
+def _aes_mul(a, b):
+    p = 0
+    while b:
+        if b & 1:
+            p ^= a
+        a = _aes_xtime(a)
+        b >>= 1
+    return p
+
+
+def _aes_shift_rows(s):
+    """in-place：out[4c+r]=in[4*((c+r)&3)+r]（FIPS-197 状态字节序）。"""
+    t = bytes(s)
+    for r in range(4):
+        for c in range(4):
+            s[4 * c + r] = t[4 * ((c + r) & 3) + r]
+
+
+def _aes_inv_shift_rows(s):
+    t = bytes(s)
+    for r in range(4):
+        for c in range(4):
+            s[4 * c + r] = t[4 * ((c - r) & 3) + r]
+
+
+def _aes_mix_columns(s):
+    for c in range(4):
+        a = s[4 * c:4 * c + 4]
+        x = [a[0] ^ a[1] ^ a[2] ^ a[3]]
+        s[4*c+0] = a[0] ^ x[0] ^ _aes_xtime(a[0] ^ a[1])
+        s[4*c+1] = a[1] ^ x[0] ^ _aes_xtime(a[1] ^ a[2])
+        s[4*c+2] = a[2] ^ x[0] ^ _aes_xtime(a[2] ^ a[3])
+        s[4*c+3] = a[3] ^ x[0] ^ _aes_xtime(a[3] ^ a[0])
+
+
+def _aes_inv_mix_columns(s):
+    for c in range(4):
+        a = list(s[4 * c:4 * c + 4])
+        s[4*c+0] = _aes_mul(a[0],14) ^ _aes_mul(a[1],11) ^ _aes_mul(a[2],13) ^ _aes_mul(a[3],9)
+        s[4*c+1] = _aes_mul(a[0],9)  ^ _aes_mul(a[1],14) ^ _aes_mul(a[2],11) ^ _aes_mul(a[3],13)
+        s[4*c+2] = _aes_mul(a[0],13) ^ _aes_mul(a[1],9)  ^ _aes_mul(a[2],14) ^ _aes_mul(a[3],11)
+        s[4*c+3] = _aes_mul(a[0],11) ^ _aes_mul(a[1],13) ^ _aes_mul(a[2],9)  ^ _aes_mul(a[3],14)
+
+
+def _rol32(v, n):
+    v &= 0xFFFFFFFF
+    return ((v << n) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def _ror32(v, n):
+    v &= 0xFFFFFFFF
+    return ((v >> n) | (v << (32 - n))) & 0xFFFFFFFF
+
+
+def _cho(x, y, z):
+    return (x & (y ^ z)) ^ z
+
+
+def _par(x, y, z):
+    return x ^ y ^ z
+
+
+def _maj(x, y, z):
+    return (x & y) | ((x | y) & z)
+
+
+def _words(buf):
+    return [int.from_bytes(buf[i * 4:i * 4 + 4], "little") for i in range(4)]
+
+
+def _pack_words(ws):
+    out = bytearray(16)
+    for i, w in enumerate(ws):
+        out[i * 4:i * 4 + 4] = (w & 0xFFFFFFFF).to_bytes(4, "little")
+    return out
+
+
+def _sha1_3reg(m, dwords, nword, mwords, fn):
+    """SHA1C/P/M 共用四轮；Vn.S[0] 为读改写副作用（QEMU crypto_sha1_3reg）。"""
+    d = list(dwords)
+    n0 = nword
+    for i in range(4):
+        t = fn(d[1], d[2], d[3])
+        t = (t + _rol32(d[0], 5) + n0 + mwords[i]) & 0xFFFFFFFF
+        n0 = d[3]
+        d[3] = d[2]
+        d[2] = _ror32(d[1], 2)
+        d[1] = d[0]
+        d[0] = t
+    return _pack_words(d), n0
+
+
+def _crypto(m, w):
+    """波27：AES/SHA1/SHA256 三族。掩码与 core/neon_decode 一致。"""
+    name = None
+    if (w & 0xFFFFFC00) == 0x4E284800:
+        name = "aese"
+    elif (w & 0xFFFFFC00) == 0x4E285800:
+        name = "aesd"
+    elif (w & 0xFFFFFC00) == 0x4E286800:
+        name = "aesmc"
+    elif (w & 0xFFFFFC00) == 0x4E287800:
+        name = "aesimc"
+    elif (w & 0xFFE0FC00) == 0x5E000000:
+        name = "sha1c"
+    elif (w & 0xFFE0FC00) == 0x5E001000:
+        name = "sha1p"
+    elif (w & 0xFFE0FC00) == 0x5E002000:
+        name = "sha1m"
+    elif (w & 0xFFE0FC00) == 0x5E003000:
+        name = "sha1su0"
+    elif (w & 0xFFE0FC00) == 0x5E004000:
+        name = "sha256h"
+    elif (w & 0xFFE0FC00) == 0x5E005000:
+        name = "sha256h2"
+    elif (w & 0xFFE0FC00) == 0x5E006000:
+        name = "sha256su1"
+    elif (w & 0xFFFFFC00) == 0x5E280800:
+        name = "sha1h"
+    elif (w & 0xFFFFFC00) == 0x5E281800:
+        name = "sha1su1"
+    elif (w & 0xFFFFFC00) == 0x5E282800:
+        name = "sha256su0"
+    if name is None:
+        return False
+    rd = w & 31
+    rn = (w >> 5) & 31
+    rm = (w >> 16) & 31
+    d = m.fregs[rd]
+    if name == "aese" or name == "aesd":
+        n = m.fregs[rn]
+        for i in range(16):
+            d[i] ^= n[i]
+        box = AES_INV_SBOX if name == "aesd" else AES_SBOX
+        for i in range(16):
+            d[i] = box[d[i]]
+        if name == "aesd":
+            _aes_inv_shift_rows(d)
+        else:
+            _aes_shift_rows(d)
+    elif name == "aesmc":
+        tmp = bytearray(m.fregs[rn])
+        _aes_mix_columns(tmp)
+        d[:] = tmp
+    elif name == "aesimc":
+        tmp = bytearray(m.fregs[rn])
+        _aes_inv_mix_columns(tmp)
+        d[:] = tmp
+    elif name in ("sha1c", "sha1p", "sha1m"):
+        fn = {"sha1c": _cho, "sha1p": _par, "sha1m": _maj}[name]
+        dw, n0 = _sha1_3reg(m, _words(d), _words(m.fregs[rn])[0],
+                             _words(m.fregs[rm]), fn)
+        d[:] = dw
+    elif name == "sha1h":
+        mw = _words(m.fregs[rn])
+        d[:] = _pack_words([_ror32(mw[0], 2), 0, 0, 0])
+    elif name == "sha1su0":
+        dw = _words(d)
+        nw = _words(m.fregs[rn])
+        mw = _words(m.fregs[rm])
+        o0 = dw[0] ^ dw[2] ^ mw[0]
+        o1 = dw[1] ^ dw[3] ^ mw[1]
+        o2 = dw[2] ^ nw[0] ^ mw[2]
+        o3 = dw[3] ^ nw[1] ^ mw[3]
+        d[:] = _pack_words([o0, o1, o2, o3])
+    elif name == "sha1su1":
+        dw = _words(d)
+        mw = _words(m.fregs[rn])
+        dw[0] = _rol32(dw[0] ^ mw[1], 1)
+        dw[1] = _rol32(dw[1] ^ mw[2], 1)
+        dw[2] = _rol32(dw[2] ^ mw[3], 1)
+        dw[3] = _rol32(dw[3] ^ dw[0], 1)
+        d[:] = _pack_words(dw)
+    elif name == "sha256h":
+        dw = _words(d)
+        nw = _words(m.fregs[rn])
+        mw = _words(m.fregs[rm])
+        S1 = lambda x: _ror32(x,6) ^ _ror32(x,11) ^ _ror32(x,25)
+        S0 = lambda x: _ror32(x,2) ^ _ror32(x,13) ^ _ror32(x,22)
+        for i in range(4):
+            t = (_cho(nw[0], nw[1], nw[2]) + nw[3] + S1(nw[0]) + mw[i]) & 0xFFFFFFFF
+            nw[3] = nw[2]; nw[2] = nw[1]; nw[1] = nw[0]; nw[0] = (dw[3] + t) & 0xFFFFFFFF
+            t = (t + _maj(dw[0], dw[1], dw[2]) + S0(dw[0])) & 0xFFFFFFFF
+            dw[3] = dw[2]; dw[2] = dw[1]; dw[1] = dw[0]; dw[0] = t
+        d[:] = _pack_words(dw)
+    elif name == "sha256h2":
+        dw = _words(d)
+        nw = _words(m.fregs[rn])
+        mw = _words(m.fregs[rm])
+        S1 = lambda x: _ror32(x,6) ^ _ror32(x,11) ^ _ror32(x,25)
+        for i in range(4):
+            t = (_cho(dw[0], dw[1], dw[2]) + dw[3] + S1(dw[0]) + mw[i]) & 0xFFFFFFFF
+            dw[3] = dw[2]; dw[2] = dw[1]; dw[1] = dw[0]
+            dw[0] = (nw[3 - i] + t) & 0xFFFFFFFF
+        d[:] = _pack_words(dw)
+    elif name == "sha256su0":
+        dw = _words(d)
+        mw = _words(m.fregs[rn])
+        s0 = lambda x: _ror32(x,7) ^ _ror32(x,18) ^ (x >> 3)
+        dw[0] = (dw[0] + s0(dw[1])) & 0xFFFFFFFF
+        dw[1] = (dw[1] + s0(dw[2])) & 0xFFFFFFFF
+        dw[2] = (dw[2] + s0(dw[3])) & 0xFFFFFFFF
+        dw[3] = (dw[3] + s0(mw[0])) & 0xFFFFFFFF
+        d[:] = _pack_words(dw)
+    elif name == "sha256su1":
+        dw = _words(d)
+        nw = _words(m.fregs[rn])
+        mw = _words(m.fregs[rm])
+        s1 = lambda x: _ror32(x,17) ^ _ror32(x,19) ^ (x >> 10)
+        dw[0] = (dw[0] + s1(mw[2]) + nw[1]) & 0xFFFFFFFF
+        dw[1] = (dw[1] + s1(mw[3]) + nw[2]) & 0xFFFFFFFF
+        dw[2] = (dw[2] + s1(dw[0]) + nw[3]) & 0xFFFFFFFF
+        dw[3] = (dw[3] + s1(dw[1]) + mw[0]) & 0xFFFFFFFF
+        d[:] = _pack_words(dw)
+    return True
+
+
+def _movg(m, w):
+    """波27 推进：MOV/FMOV（general）向量 lane ↔ GPR。掩码与 core/neon_decode 一致。"""
+    kind = None
+    if (w & 0xFFE0FC00) == 0x4E001C00:
+        kind = 0                       # W/Xn -> Vd.lane
+    elif (w & 0xFFE0FC00) == 0x0E003C00:
+        kind = 1                       # Vn.lane -> Wd
+    elif (w & 0xFFFFFC00) == 0x9EAF0000:
+        kind = 2                       # Xn -> Vd.D[1]
+    elif (w & 0xFFFFFC00) == 0x9EAE0000:
+        kind = 3                       # Vn.D[1] -> Xd
+    elif (w & 0xFFE0FC00) == 0x5E000400:
+        kind = 4                       # Vn.lane -> 标量 FP 寄存器
+    if kind is None:
+        return False
+    rn = (w >> 5) & 31
+    rd = w & 31
+    if kind >= 2:
+        if kind == 2:
+            v = m.x[rn] if rn != 31 else 0
+            m.fregs[rd][8:16] = v.to_bytes(8, "little")
+        else:
+            v = int.from_bytes(m.fregs[rn][8:16], "little")
+            if rd != 31:
+                m.x[rd] = v
+        return True
+    imm5 = (w >> 16) & 31
+    if imm5 in (0, 16):
+        raise RefError("保留 imm5")
+    k = (imm5 & -imm5).bit_length() - 1
+    if k > 3:
+        raise RefError("保留 imm5（sz>8）")
+    sz = 1 << k
+    di = (imm5 >> (k + 1)) & (16 // sz - 1)
+    if kind == 0:
+        v = m.x[rn] if rn != 31 else 0
+        m.fregs[rd][di * sz:di * sz + sz] = (v & ((1 << (8 * sz)) - 1)).to_bytes(sz, "little")
+    elif kind == 1:
+        v = int.from_bytes(m.fregs[rn][di * sz:di * sz + sz], "little")
+        if rd != 31:
+            m.x[rd] = v
+    else:
+        m.fregs[rd][0:sz] = m.fregs[rn][di * sz:di * sz + sz]
+    return True
+
+
 def _pmull(m, w):
     """波21：PMULL/PMULL2（vector）两族。掩码与 core/neon_decode 一致：
     A) size=00 .8H <-.8B：逐字节 GF(2) 多项式乘（VMULL.P8 语义）；
@@ -535,7 +830,7 @@ _FAMILY = [
     _fmov, _cnt, _addv, _ldst_ld1_no_wb, _ldst_ld1_post,
     _cmeq_imm0, _shrn, _cmeq_reg, _bit, _ext, _cmhs,
     _cmgt_zero_family, _maxminp, _ushr_sshr, _bic,
-    _simd_ldr_str_imm12, _simd_ldur_stur, _pmull,
+    _simd_ldr_str_imm12, _simd_ldur_stur, _pmull, _crypto, _movg,
 ]
 
 

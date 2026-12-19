@@ -1292,7 +1292,10 @@ emu64 *emu64_new(size_t mem_size) {
     e->midr = 0x410FD080ull;      /* 伪装 Cortex-A72 系列 */
     e->mpidr = 0x80000000ull;     /* 单核，bit31=1 */
     e->id_pfr0 = 0x0000000000001111ull;  /* EL0/EL1/EL2 全 A64，无 EL3 */
-    e->id_isar0 = 0ull;
+    e->id_isar0 = 0x1120ull;   /* 波27：AES=0b10(AESE/PMULL)、SHA1=1、SHA2=1；
+                                    * 之前恒 0 导致内核不置 HWCAP_AES/PMULL/SHA1/SHA2，
+                                    * libcrypto NEON CE 路径（libcrypto.so 内含 1000 条
+                                    * 本族指令）从不执行，自检走标量回退。 */
     e->id_mmfr0 = 0x0000000000000021ull; /* 4K granule + 36 位物理地址 */
     REG("hcr_el2",     0xD53C1100u, 0xD51C1100u, &e->hcr_el2);
     REG("sctlr_el2",   0xD53C1000u, 0xD51C1000u, &e->sctlr_el2);
@@ -2796,7 +2799,12 @@ typedef enum {
     NF_UQSUB,                          /* UQSUB（波26：无符号饱和减） */
     NF_CMTST,                          /* CMTST（波26：按位与非零测试） */
     NF_VNEG,                           /* NEG（波26：向量整数取负） */
-    NF_LD234                           /* LD2/LD3/LD4/ST2/ST3/ST4（波26：多结构交错） */
+    NF_LD234,                          /* LD2/LD3/LD4/ST2/ST3/ST4（波26：多结构交错） */
+    NF_AES,                            /* AESE/AESD/AESMC/AESIMC（波27：AES 加密簇） */
+    NF_SHA1,                           /* SHA1C/P/M/H/SU0/SU1（波27） */
+    NF_SHA256,                         /* SHA256H/H2/SU0/SU1（波27） */
+    NF_MOVG,                          /* MOV/FMOV(general)：向量 lane↔GPR（波27 推进必需） */
+    NF_SHLS                           /* SHL（标量 Dd,Dn,#imm）（波27 推进必需） */
 } nf_t;
 
 typedef struct {
@@ -2915,6 +2923,41 @@ static int neon_decode(uint32_t w, ndec *d) {
         d->kind = 2 + ((w >> 30) & 1);     /* 2=低 64 位长乘，3=高 64 位长乘 */
         return 0;
     }
+    /* 波27：ARMv8 加密扩展。掩码由 clang -march=armv8-a+crypto 寄存器全组合
+     * 扫描拟合（build/w27/enc*.S、sweep）：AESE/AESD/AESMC/AESIMC 与
+     * SHA1H/SHA1SU1/SHA256SU0 固定 bits[20:16]=0（无 Rm 域）；其余三操作数
+     * 形式固定 bits[23:22]=size=00、bits[21]=0。语义基准 QEMU crypto_helper.c
+     * （AESE=SR(SB(Vd^Vn))、AESD=ISR(ISB(Vd^Vn))、AESMC=MC、AESIMC=IMC；
+     * SHA1C/P/M 会回写 Vn.S[0]），并经 FIPS-197/FIPS-180 组合 KAT 复核。 */
+    if ((w & 0xFFFFFC00u) == 0x4E284800u) { d->f = NF_AES;   d->kind = 0; return 0; }
+    if ((w & 0xFFFFFC00u) == 0x4E285800u) { d->f = NF_AES;   d->kind = 1; return 0; }
+    if ((w & 0xFFFFFC00u) == 0x4E286800u) { d->f = NF_AES;   d->kind = 2; return 0; }
+    if ((w & 0xFFFFFC00u) == 0x4E287800u) { d->f = NF_AES;   d->kind = 3; return 0; }
+    if ((w & 0xFFE0FC00u) == 0x5E000000u) { d->f = NF_SHA1;  d->kind = 0; return 0; } /* SHA1C */
+    if ((w & 0xFFE0FC00u) == 0x5E001000u) { d->f = NF_SHA1;  d->kind = 1; return 0; } /* SHA1P */
+    if ((w & 0xFFE0FC00u) == 0x5E002000u) { d->f = NF_SHA1;  d->kind = 2; return 0; } /* SHA1M */
+    if ((w & 0xFFE0FC00u) == 0x5E003000u) { d->f = NF_SHA1;  d->kind = 3; return 0; } /* SHA1SU0 */
+    if ((w & 0xFFFFFC00u) == 0x5E280800u) { d->f = NF_SHA1;  d->kind = 4; return 0; } /* SHA1H */
+    if ((w & 0xFFFFFC00u) == 0x5E281800u) { d->f = NF_SHA1;  d->kind = 5; return 0; } /* SHA1SU1 */
+    if ((w & 0xFFE0FC00u) == 0x5E004000u) { d->f = NF_SHA256; d->kind = 0; return 0; } /* SHA256H */
+    if ((w & 0xFFE0FC00u) == 0x5E005000u) { d->f = NF_SHA256; d->kind = 1; return 0; } /* SHA256H2 */
+    if ((w & 0xFFFFFC00u) == 0x5E282800u) { d->f = NF_SHA256; d->kind = 2; return 0; } /* SHA256SU0 */
+    if ((w & 0xFFE0FC00u) == 0x5E006000u) { d->f = NF_SHA256; d->kind = 3; return 0; } /* SHA256SU1 */
+    /* 波27 推进：MOV/FMOV（general）向量 lane ↔ GPR。clade 编码与 INS 同空间
+     * （U=0），D lane 为独立基字；由 clang 基准 + capstone 扫描拟合。
+     *  toV（W/X→V lane）：mask 0xFFE0FC00 val 0x4E001C00；
+     *  toG（V lane→W/X）：val 0x0E003C00；D lane：0x9EAF0000/0x9EAE0000
+     *  （bits[20:16]=1111/1110，无 lane0 编码，lane0 走标量别名）。 */
+    if ((w & 0xFFE0FC00u) == 0x4E001C00u) { d->f = NF_MOVG; d->kind = 0; return 0; }
+    if ((w & 0xFFE0FC00u) == 0x0E003C00u) { d->f = NF_MOVG; d->kind = 1; return 0; }
+    if ((w & 0xFFFFFC00u) == 0x9EAF0000u) { d->f = NF_MOVG; d->kind = 2; return 0; }
+    if ((w & 0xFFFFFC00u) == 0x9EAE0000u) { d->f = NF_MOVG; d->kind = 3; return 0; }
+    /* MOV（to scalar）：b/h/s/d 标量 FP 寄存器 ← 向量 lane；编码与 INS 同
+     * imm5 方案，仅写 Vd 低 sz 字节（其余保持）。capstone 扫描拟合。 */
+    if ((w & 0xFFE0FC00u) == 0x5E000400u) { d->f = NF_MOVG; d->kind = 4; return 0; }
+    /* SHL <Dd>, <Dn>, #shift：标量 64 位左移（与向量 SHL 同 immh:immb
+     * 方案，仅低 64 位参与/写入）。clang/capstone 基准。 */
+    if ((w & 0xFF80FC00u) == 0x5F005400u) { d->f = NF_SHLS; return 0; }
     /* 波26：AdvSIMD widening/比较族（init.text 静态扫描实测编码）。
      * 共同编码空间 0 Q U 01110 size 10 Rm opc(6) Rn Rd；opc 区分：
      *   UADDW/UADDW2 = 000100（U=1，Q=高半源）；CMHI = 001101；
@@ -3251,6 +3294,292 @@ static int neon_pmull_one(emu64 *e, uint32_t insn, int kind) {
     return 0;
 }
 
+/* ---- 波27：ARMv8 加密扩展（AES/SHA1/SHA256） ----
+ * 语义与 tools/simd_ref.py 的 _crypto 独立重写一致，基准为 QEMU
+ * target/arm/tcg/crypto_helper.c 与 FIPS-197/FIPS-180。 */
+static const uint8_t aes_sbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+static const uint8_t aes_inv_sbox[256] = {
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d,
+};
+
+ARMEMU_INLINE uint8_t aes_xtime(uint8_t a) {
+    return (uint8_t)((a & 0x80) ? ((a << 1) ^ 0x1b) : (a << 1));
+}
+
+static uint8_t aes_mul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    while (b) {
+        if (b & 1) p ^= a;
+        a = aes_xtime(a);
+        b >>= 1;
+    }
+    return p;
+}
+
+/* out[4c+r]=in[4*((c+r)&3)+r]，FIPS-197 状态字节序（列主序）。 */
+static void aes_shift_rows(uint8_t *s) {
+    uint8_t t[16];
+    memcpy(t, s, 16);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            s[4 * c + r] = t[4 * ((c + r) & 3) + r];
+}
+
+static void aes_inv_shift_rows(uint8_t *s) {
+    uint8_t t[16];
+    memcpy(t, s, 16);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            s[4 * c + r] = t[4 * ((c - r) & 3) + r];
+}
+
+static void aes_mix_columns(uint8_t *s) {
+    for (int c = 0; c < 4; c++) {
+        uint8_t *a = s + 4 * c, t = a[0] ^ a[1] ^ a[2] ^ a[3];
+        uint8_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+        a[0] = a0 ^ t ^ aes_xtime(a0 ^ a1);
+        a[1] = a1 ^ t ^ aes_xtime(a1 ^ a2);
+        a[2] = a2 ^ t ^ aes_xtime(a2 ^ a3);
+        a[3] = a3 ^ t ^ aes_xtime(a3 ^ a0);
+    }
+}
+
+static void aes_inv_mix_columns(uint8_t *s) {
+    static const uint8_t M[4][4] = {
+        {14, 11, 13, 9}, {9, 14, 11, 13},
+        {13, 9, 14, 11}, {11, 13, 9, 14},
+    };
+    for (int c = 0; c < 4; c++) {
+        uint8_t a[4], o[4];
+        memcpy(a, s + 4 * c, 4);
+        for (int i = 0; i < 4; i++) {
+            uint8_t v = 0;
+            for (int j = 0; j < 4; j++) v ^= aes_mul(a[j], M[i][j]);
+            o[i] = v;
+        }
+        memcpy(s + 4 * c, o, 4);
+    }
+}
+
+/* kind：0=AESE 1=AESD 2=AESMC 3=AESIMC。 */
+static int neon_aes_one(emu64 *e, uint32_t insn, int kind) {
+    uint32_t rn = (insn >> 5) & 31, rd = insn & 31;
+    if (kind >= 2) {
+        /* AESMC/AESIMC：Vd = MC/IMC(Vn)，第二源在 Rn 域（rd 可与 rn 不同） */
+        uint8_t tmp[16];
+        memcpy(tmp, e->fregs[rn], 16);
+        if (kind == 2) aes_mix_columns(tmp); else aes_inv_mix_columns(tmp);
+        memcpy(e->fregs[rd], tmp, 16);
+        return 0;
+    }
+    uint8_t *d = e->fregs[rd];
+    const uint8_t *n = e->fregs[rn];
+    for (int i = 0; i < 16; i++) d[i] ^= n[i];
+    const uint8_t *box = (kind == 0) ? aes_sbox : aes_inv_sbox;
+    for (int i = 0; i < 16; i++) d[i] = box[d[i]];
+    if (kind == 0) aes_shift_rows(d); else aes_inv_shift_rows(d);
+    return 0;
+}
+
+ARMEMU_INLINE uint32_t rol32_u(uint32_t v, int n) {
+    return (v << n) | (v >> (32 - n));
+}
+
+ARMEMU_INLINE uint32_t ror32_u(uint32_t v, int n) {
+    return (v >> n) | (v << (32 - n));
+}
+
+static void get_w(const uint8_t *b, uint32_t w[4]) {
+    for (int i = 0; i < 4; i++)
+        memcpy(&w[i], b + 4 * i, 4);
+}
+
+static void put_w(uint8_t *b, const uint32_t w[4]) {
+    for (int i = 0; i < 4; i++)
+        memcpy(b + 4 * i, &w[i], 4);
+}
+
+static uint32_t sha_cho(uint32_t x, uint32_t y, uint32_t z) { return (x & (y ^ z)) ^ z; }
+static uint32_t sha_par(uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; }
+static uint32_t sha_maj(uint32_t x, uint32_t y, uint32_t z) { return (x & y) | ((x | y) & z); }
+
+/* SHA1C/P/M（kind 0/1/2）：四轮，回写 Vn.S[0]。 */
+static int neon_sha1_3reg(emu64 *e, uint32_t insn, int kind) {
+    uint32_t rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, rd = insn & 31;
+    uint32_t d[4], m[4], n0;
+    get_w(e->fregs[rd], d);
+    get_w(e->fregs[rm], m);
+    memcpy(&n0, e->fregs[rn], 4);
+    for (int i = 0; i < 4; i++) {
+        uint32_t t;
+        if (kind == 0) t = sha_cho(d[1], d[2], d[3]);
+        else if (kind == 1) t = sha_par(d[1], d[2], d[3]);
+        else t = sha_maj(d[1], d[2], d[3]);
+        t += rol32_u(d[0], 5) + n0 + m[i];
+        n0 = d[3];
+        d[3] = d[2];
+        d[2] = ror32_u(d[1], 2);
+        d[1] = d[0];
+        d[0] = t;
+    }
+    put_w(e->fregs[rd], d);
+    return 0;
+}
+
+/* kind：0=SHA1H 1=SHA1SU1 2=SHA1SU0（3reg）。 */
+static int neon_sha1_one(emu64 *e, uint32_t insn, int kind) {
+    uint32_t rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, rd = insn & 31;
+    if (kind == 0) {                       /* SHA1H Vd,Vn：W0=ROR(W0,2)，其余 0 */
+        uint32_t m[4], o[4] = {0, 0, 0, 0};
+        get_w(e->fregs[rn], m);
+        o[0] = ror32_u(m[0], 2);
+        put_w(e->fregs[rd], o);
+        return 0;
+    }
+    if (kind == 1) {                       /* SHA1SU1 Vd,Vn（第二源在 Rn 域） */
+        uint32_t d[4], m[4];
+        get_w(e->fregs[rd], d);
+        get_w(e->fregs[rn], m);
+        d[0] = rol32_u(d[0] ^ m[1], 1);
+        d[1] = rol32_u(d[1] ^ m[2], 1);
+        d[2] = rol32_u(d[2] ^ m[3], 1);
+        d[3] = rol32_u(d[3] ^ d[0], 1);
+        put_w(e->fregs[rd], d);
+        return 0;
+    }
+    /* kind==2：SHA1SU0 Vd,Vn,Vm。四 lane 公式由真实 libcrypto
+     * sha1_block_armv8 数据流反推并经验证（QEMU 源码仅更新两 lane，
+     * 与实际硬件/BoringSSL 用法不符——见波27 调查记录）：
+     *   o_i = D_i ^ D_{i+2} ^ M_i，D = Vd||Vn（8 字）。 */
+    uint32_t d[4], n[4], m[4];
+    get_w(e->fregs[rd], d);
+    get_w(e->fregs[rn], n);
+    get_w(e->fregs[rm], m);
+    uint32_t o[4];
+    o[0] = d[0] ^ d[2] ^ m[0];
+    o[1] = d[1] ^ d[3] ^ m[1];
+    o[2] = d[2] ^ n[0] ^ m[2];
+    o[3] = d[3] ^ n[1] ^ m[3];
+    put_w(e->fregs[rd], o);
+    return 0;
+}
+
+static uint32_t sha256_S0(uint32_t x) { return ror32_u(x,2) ^ ror32_u(x,13) ^ ror32_u(x,22); }
+static uint32_t sha256_S1(uint32_t x) { return ror32_u(x,6) ^ ror32_u(x,11) ^ ror32_u(x,25); }
+static uint32_t sha256_s0(uint32_t x) { return ror32_u(x,7) ^ ror32_u(x,18) ^ (x >> 3); }
+static uint32_t sha256_s1(uint32_t x) { return ror32_u(x,17) ^ ror32_u(x,19) ^ (x >> 10); }
+
+/* kind：0=SHA256H 1=SHA256H2 2=SHA256SU0 3=SHA256SU1。 */
+static int neon_sha256_one(emu64 *e, uint32_t insn, int kind) {
+    uint32_t rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, rd = insn & 31;
+    uint32_t d[4], n[4], m[4];
+    get_w(e->fregs[rd], d);
+    get_w(e->fregs[rn], n);
+    get_w(e->fregs[rm], m);
+    uint32_t o[4];
+    if (kind == 0 || kind == 1) {
+        for (int i = 0; i < 4; i++) {
+            uint32_t t;
+            if (kind == 0) {
+                t = sha_cho(n[0], n[1], n[2]) + n[3] + sha256_S1(n[0]) + m[i];
+                n[3] = n[2]; n[2] = n[1]; n[1] = n[0]; n[0] = d[3] + t;
+                t += sha_maj(d[0], d[1], d[2]) + sha256_S0(d[0]);
+            } else {
+                t = sha_cho(d[0], d[1], d[2]) + d[3] + sha256_S1(d[0]) + m[i];
+                d[3] = d[2]; d[2] = d[1]; d[1] = d[0];
+                d[0] = n[3 - i] + t;
+                continue;
+            }
+            d[3] = d[2]; d[2] = d[1]; d[1] = d[0]; d[0] = t;
+        }
+        memcpy(o, d, sizeof(o));
+    } else if (kind == 2) {                 /* SHA256SU0 Vd,Vn（第二源在 Rn 域） */
+        uint32_t nn[4];
+        get_w(e->fregs[rn], nn);
+        o[0] = d[0] + sha256_s0(d[1]);
+        o[1] = d[1] + sha256_s0(d[2]);
+        o[2] = d[2] + sha256_s0(d[3]);
+        o[3] = d[3] + sha256_s0(nn[0]);
+    } else {                                /* SHA256SU1 Vd,Vn,Vm */
+        o[0] = d[0] + sha256_s1(m[2]) + n[1];
+        o[1] = d[1] + sha256_s1(m[3]) + n[2];
+        o[2] = d[2] + sha256_s1(o[0]) + n[3];   /* 依赖新 d0 */
+        o[3] = d[3] + sha256_s1(o[1]) + m[0];   /* 依赖新 d1 */
+    }
+    put_w(e->fregs[rd], o);
+    return 0;
+}
+
+/* MOV/FMOV（general）：向量 lane ↔ GPR。kind 0=toV(S/B/H/D lane)、1=toG、
+ * 2=toV.D[1]、3=toG.D[1]。imm5 解码与 INS 一致：k=ctz(imm5) 定元素宽，
+ * di=(imm5>>(k+1)) 定 lane；imm5=0/16 为保留（显式非法）。 */
+static int neon_movg_one(emu64 *e, uint32_t insn, int kind) {
+    if (kind >= 2 && kind <= 3) {        /* D lane（仅 index 1 有独立编码） */
+        uint32_t rn = (insn >> 5) & 31, rd = insn & 31;
+        uint64_t v;
+        if (kind == 2) {
+            v = rd_r(e, rn);
+            memcpy(e->fregs[rd] + 8, &v, 8);
+        } else {
+            v = 0;
+            memcpy(&v, e->fregs[rn] + 8, 8);
+            rd_w(e, rd, v);
+        }
+        return 0;
+    }
+    uint32_t imm5 = (insn >> 16) & 31;
+    if (imm5 == 0 || imm5 == 16) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    int k = __builtin_ctz(imm5);
+    if (k > 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    int sz = 1 << k;
+    int nl = 16 / sz;
+    int di = (imm5 >> (k + 1)) & (nl - 1);
+    uint32_t rn = (insn >> 5) & 31, rd = insn & 31;
+    uint64_t v = 0;
+    if (kind == 0) {                    /* W/Xn -> Vd.lane */
+        v = rd_r(e, rn);
+        memcpy(e->fregs[rd] + di * sz, &v, sz);
+    } else if (kind == 1) {             /* Vn.lane -> Wd */
+        memcpy(&v, e->fregs[rn] + di * sz, sz);
+        rd_w(e, rd, v);
+    } else {                            /* kind 4：Vn.lane -> 标量 FP 寄存器 */
+        memcpy(e->fregs[rd], e->fregs[rn] + di * sz, sz);
+    }
+    return 0;
+}
+
 /* UADDW/UADDW2（无符号加宽加）：Vd.<2T> = Vn.<2T> + Vm.<T>（零扩展）。
  * Q=1（“2”）取 Vn/Vm 高 8 字节作源并写满 128 位；Q=0 用低 8 字节、
  * 目的高 64 位置零。size=11 无形式。 */
@@ -3564,6 +3893,32 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_inse_one(e, w);
     } else if (d.f == NF_PMULL) {
         rc = neon_pmull_one(e, w, (int)d.kind);
+    } else if (d.f == NF_AES) {
+        rc = neon_aes_one(e, w, (int)d.kind);
+    } else if (d.f == NF_SHA1) {
+        if ((int)d.kind <= 2)
+            rc = neon_sha1_3reg(e, w, (int)d.kind);      /* SHA1C/P/M */
+        else {
+            /* 编码 kind：3=SHA1SU0 4=SHA1H 5=SHA1SU1 → 子函数子编号 */
+            static const int sub[3] = {2, 0, 1};
+            rc = neon_sha1_one(e, w, sub[(int)d.kind - 3]);
+        }
+    } else if (d.f == NF_SHA256) {
+        rc = neon_sha256_one(e, w, (int)d.kind);
+    } else if (d.f == NF_MOVG) {
+        rc = neon_movg_one(e, w, (int)d.kind);
+    } else if (d.f == NF_SHLS) {
+        uint32_t rn = (w >> 5) & 31, rd = w & 31;
+        int imm = (w >> 16) & 0x7F;
+        if (imm == 0) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int hb = 31 - __builtin_clz((unsigned)imm);
+        if (hb != 6) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+        int shift = imm - 64;
+        uint64_t a;
+        memcpy(&a, e->fregs[rn], 8);
+        uint64_t r = a << shift;
+        memcpy(e->fregs[rd], &r, 8);
+        rc = 0;
     } else if (d.f == NF_WIDEN) {
         rc = neon_widen_add_one(e, w);
     } else if (d.f == NF_CMHI) {
@@ -3592,6 +3947,11 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
     }
     if (rc != 0) return -1;
     e->pc = next;
+    if (getenv("ARMEMU_TRACE_CRYPTO") &&
+        (d.f == NF_AES || d.f == NF_SHA1 || d.f == NF_SHA256 ||
+         d.f == NF_MOVG || d.f == NF_SHLS))
+        fprintf(stderr, "[crypto] pc=%llx f=%d kind=%u insn=%08x\n",
+                (unsigned long long)(next - 4), (int)d.f, d.kind, w);
     return stored ? 2 : 0;
 }
 
@@ -6316,6 +6676,9 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
+    if (getenv("ARMEMU_TRACE_UNDEF"))
+        fprintf(stderr, "[undef] pc=%llx insn=%08x\n",
+                (unsigned long long)e->pc, insn);
     DISP_66: dc_put(insn, 66);
     e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
     return -1;

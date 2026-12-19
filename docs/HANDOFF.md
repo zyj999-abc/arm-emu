@@ -834,3 +834,48 @@
   refmodel+clang 编码基准+单测支撑；FMAX/FMIN 仅默认 FPCR 对拍；
   扫描剩余族（SADDW/SUBW/SQ*/AES/SHA 向量等）未做；SLUB 污染与 oops=warn
   沿用波25 欠账。详见 L4B-STATUS §23。
+
+## 19. 波27 L4b 状态（2026-12-19）
+
+- **实现 ARMv8 加密扩展 14 条**：AESE/AESD/AESMC/AESIMC、
+  SHA1C/P/M/H/SU0/SU1、SHA256H/H2/SU0/SU1。编码掩码由 clang
+  `-march=armv8-a+crypto` 全寄存器组合扫描拟合；语义按 QEMU
+  `target/arm/tcg/crypto_helper.c` 逐行实现（副本 `build/w27/qemu_crypto_helper.c`）。
+  修正 AESMC/AESIMC/SHA1H/SHA1SU1/SHA256SU0 的第二源为 **Rn 域**
+  （此前差分框架未覆盖 rd≠rn，若误读 rm 会静默算错）。
+- **验证**：`tools/crypto_diff.py 80` → C vs refmodel 1120/1120、
+  PMULL 回归 160/160；AES KAT（FIPS-197 Appendix C + cryptography
+  128/192/256 随机加解密）ok=83；SHA KAT（FIPS-180 长度组 0..1000 +
+  标准串）ok=35；`test_core::test_w27_crypto` failures=0。
+- **金标准**：Unicorn 不支持该族；qemu-user 8.2.2 加载 ELF 后首个 TB 前
+  静默 exit(1)（证据 `build/w27/qemu-blocked.txt`），运行期交叉验证 skip，
+  语义以 QEMU 源码 + clang 编码 + FIPS KAT 支撑；端到端外部 KAT 由
+  Android `boringssl_self_test64`（libcrypto.so 内含本族 1000 条指令，
+  `build/w27/libcrypto-scan.txt`）承担。
+- **id_aa64isar0 0→0x1120**（AES+PMULL/SHA1/SHA2）：此前恒 0 导致内核不置
+  HWCAP、libcrypto CE 路径从不执行——这解释了波26 记录的「无 SIGILL 但
+  自检失败」。首轮（仅实现指令、isar0=0）Android 仍在 47.33s 触发
+  `boringssl-self-check-failed`（`build/w27-android-run.log` L330），
+  证实原假设不成立。
+- **SHA 语义两处纠正（真实 libcrypto CE 代码实测）**：`SHA1SU0` 为四 lane
+  `o_i=D_i^D_{i+2}^M_i`（QEMU helper 只更新两 lane，与实际不符）；
+  `SHA1C/P/M` 不回写 Vn.S[0]。另补齐 MOV/FMOV(general) lane↔GPR 族与
+  标量 `SHL Dd,Dn,#imm`（CE 路径首批暴露缺口）。工具
+  `tools/crypto_guest_kat.py` 直跑提取自 GSI libcrypto.so 的
+  sha1/sha256 CE 压缩函数对拍 hashlib 双双 MATCH。
+- **Android 次轮（isar0=0x1120，w27k）**：SHA1/SHA256 KAT 通过，推进到
+  **48.15s**（secilc 33.1s、second stage 35.9s、apexd-bootstrap 41.5s、
+  linkerconfig 失败非致命 42.1s）；仍 `boringssl-self-check-failed`
+  （L352，无子项打印，标 skip）。CE 路径执行证据：加密指令 305,499 条、
+  PC↔libcrypto.so 偏移精确对应（`build/w27-ce-exec-evidence.txt`）。
+- **回归**：make check RC=0（test_core=0、asm 52/52、fpvec 1316/1316）、
+  boottest/android_check/stress RC=0、crypto_diff 840/840+KAT 118、
+  真实 CE guest KAT 26/26；Debian `--jit 0 --max 2e9` rc=1 err=0、
+  归一化串口 identical（239/239），日志 `build/w27-final-make-check.log`、
+  `build/w27-debian-{run2.log,compare2.txt}`、`build/w27-guest-kat.log`。
+- **工具/文件**：`core/arm64.c`（NF_AES/NF_SHA1/NF_SHA256）、
+  `tools/simd_ref.py`（`_crypto`）、`tools/crypto_diff.py`（扩展）、
+  `tools/crypto_qemu.py`（新增）、`tests/test_core.c`、
+  `docs/research/simd-diff.md` §9、`build/w27-*`。
+- **风险/欠账**：qemu 运行期金标缺失；SHA 调度 OpenSSL 窗口序列未复算；
+  SM3/SM4/SHA512 未实现（显式非法）；SLUB/oops=warn 沿用旧欠账。

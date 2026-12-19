@@ -343,7 +343,7 @@ class RefModel:
                         "cntvct_el0": 0, "sp_el0": 0, "hcr_el2": 0, "sctlr_el2": 0,
                         "vbar_el2": 0, "vttbr_el2": 0, "cnthctl_el2": 0,
                         "midr_el1": 0x410FD080, "mpidr_el1": 0x80000000,
-                        "id_aa64pfr0_el1": 0x1111, "id_aa64isar0_el1": 0,
+                        "id_aa64pfr0_el1": 0x1111, "id_aa64isar0_el1": 0x1120,
                         "id_aa64mmfr0_el1": 0x21, "ctr_el0": 0,
                         "cntvoff_el2": 0, "id_aa64dfr0_el1": 0, "pmcr_el0": 0,
                         "pmbidr_el1": 0, "pmscr_el2": 0, "dczid_el0": 0x04}

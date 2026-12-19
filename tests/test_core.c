@@ -6448,6 +6448,251 @@ static void test_w26_isa_gaps(void) {
     emu64_free(e);
 }
 
+/* ---------- 波27：ARMv8 加密扩展（AES/SHA1/SHA256） ----------
+ * 编码基准 clang -march=armv8-a+crypto（build/w27/enc*.S）；语义基准
+ * QEMU target/arm/tcg/crypto_helper.c + FIPS-197/FIPS-180 KAT。
+ * AES 用例直接采用 FIPS-197 Appendix B 的轮中间值；SHA 用例为固定向量，
+ * 由独立 refmodel（tools/simd_ref.py）生成并经差分对拍核对。 */
+static void crypto_case(emu64 *e, uint32_t w, const uint8_t *vd,
+                        const uint8_t *vn, const uint8_t *vm,
+                        const uint8_t *exp_vd, const uint8_t *exp_vn,
+                        int chk_vn, const char *msg) {
+    prog p = {0};
+    memcpy(e->mem + 0x8000, vd, 16);
+    memcpy(e->mem + 0x8010, vn, 16);
+    memcpy(e->mem + 0x8020, vm, 16);
+    memset(e->mem + 0x8100, 0xAA, 32);
+    emit(&p, movz(1, 1, 0x8000, 0));
+    emit(&p, 0x3DC00020u);                  /* ldr q0,[x1] */
+    emit(&p, 0x3DC00421u);                  /* ldr q1,[x1,#16] */
+    emit(&p, 0x3DC00822u);                  /* ldr q2,[x1,#32] */
+    emit(&p, w);
+    emit(&p, movz(1, 2, 0x8100, 0));
+    emit(&p, 0x3D800040u);                  /* str q0,[x2] */
+    emit(&p, 0x3D800441u);                  /* str q1,[x2,#16] */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(memcmp(e->mem + 0x8100, exp_vd, 16) == 0, msg);
+    if (chk_vn)
+        CHECK(memcmp(e->mem + 0x8110, exp_vn, 16) == 0, msg);
+}
+
+static void test_w27_crypto(void) {
+    printf("== test_w27_crypto\n");
+    emu64 *e = mk();
+    static const uint8_t fips_start[16] = {
+        0x19,0x3d,0xe3,0xbe,0xa0,0xf4,0xe2,0x2b,
+        0x9a,0xc6,0x8d,0x2a,0xe9,0xf8,0x48,0x08};
+    static const uint8_t fips_sr[16] = {
+        0xd4,0xbf,0x5d,0x30,0xe0,0xb4,0x52,0xae,
+        0xb8,0x41,0x11,0xf1,0x1e,0x27,0x98,0xe5};
+    static const uint8_t fips_mc[16] = {
+        0x04,0x66,0x81,0xe5,0xe0,0xcb,0x19,0x9a,
+        0x48,0xf8,0xd3,0x7a,0x28,0x06,0x26,0x4c};
+    static const uint8_t zero[16] = {0};
+    static const uint8_t vd[16] = {
+        0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+        0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f};
+    static const uint8_t vn[16] = {0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+                                   0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff};
+    static const uint8_t vm[16] = {
+        0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+        0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f};
+    static const uint8_t exp_sha1c[16] = {
+        0x91,0xf8,0x1f,0xc6,0x5f,0x66,0x53,0x7e,
+        0x85,0xdb,0xac,0xfe,0x85,0x0e,0x97,0xdf};
+    static const uint8_t exp_sha1p[16] = {
+        0xae,0x05,0xe6,0xc6,0x2d,0x00,0xf7,0xeb,
+        0x55,0xfb,0x9c,0xfe,0x83,0x0c,0x95,0xdd};
+    static const uint8_t exp_sha1m[16] = {
+        0xd6,0xb2,0x96,0x15,0x6f,0x74,0xa1,0xcc,
+        0xa4,0x79,0x4b,0x1d,0x86,0x0f,0x98,0xe0};
+    static const uint8_t exp_sha1h[16] = {
+        0x44,0x84,0xc4,0x04,0,0,0,0, 0,0,0,0, 0,0,0,0};
+    static const uint8_t exp_sha1su0[16] = {
+        0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+        0xef,0xef,0xef,0xef,0xef,0xef,0xef,0xef};
+    static const uint8_t exp_sha1su1[16] = {
+        0x28,0x28,0x28,0x28,0x38,0x38,0x38,0x38,
+        0x28,0x28,0x28,0x28,0x48,0x4a,0x4c,0x4e};
+    static const uint8_t exp_sha256h[16] = {
+        0xfb,0xc0,0x01,0x8c,0x0e,0x85,0x52,0x3c,
+        0x00,0x17,0x13,0x4a,0x69,0xaa,0xd8,0x16};
+    static const uint8_t exp_sha256h2[16] = {
+        0xf5,0xbf,0x1e,0x75,0x76,0xc2,0xe4,0x23,
+        0xda,0xcd,0xc8,0x7a,0x68,0x0f,0x37,0xce};
+    static const uint8_t exp_sha256su0[16] = {
+        0x6b,0xce,0xb1,0x8c,0xf5,0x5c,0x3b,0x9a,
+        0x80,0xe7,0xc6,0xa5,0xd0,0x6f,0x0e,0xb5};
+    static const uint8_t exp_sha256su1[16] = {
+        0x67,0xc9,0xab,0x52,0xee,0x50,0x30,0xd4,
+        0xf9,0xf2,0x95,0xa8,0xa6,0xda,0x7f,0x44};
+
+    /* AES：FIPS-197 Appendix B 轮函数（AddRoundKey=0 时 AESE/AESD 可逆对） */
+    crypto_case(e, 0x4E284820u, fips_start, zero, zero, fips_sr, zero, 0,
+                "aese(start,0) = ShiftRows(SubBytes(start))（FIPS-197 B）");
+    crypto_case(e, 0x4E285820u, fips_sr, zero, zero, fips_start, zero, 0,
+                "aesd(after_sr,0) = start（AESE 的逆，FIPS-197 B）");
+    crypto_case(e, 0x4E286820u, zero, fips_sr, zero, fips_mc, zero, 0,
+                "aesmc(v0,v1)：Vd=MixColumns(Vn)（FIPS-197 B）");
+    crypto_case(e, 0x4E287820u, zero, fips_mc, zero, fips_sr, zero, 0,
+                "aesimc(v0,v1)：AESMC 的逆（FIPS-197 B）");
+    crypto_case(e, 0x4E286840u, zero, zero, fips_sr, fips_mc, zero, 0,
+                "aesmc v0,v2：第二源在 Rn 域（rd≠rn）");
+
+    /* SHA1C/P/M：四轮压缩，Vn.S[0] 读改写副作用 */
+    crypto_case(e, 0x5E020020u, vd, vn, vm, exp_sha1c, vn, 1,
+                "sha1c q0,s1,v2.4s：Ch 四轮（真实 CE 实测不回写 Vn）");
+    crypto_case(e, 0x5E021020u, vd, vn, vm, exp_sha1p, vn, 1,
+                "sha1p：Parity 四轮");
+    crypto_case(e, 0x5E022020u, vd, vn, vm, exp_sha1m, vn, 1,
+                "sha1m：Maj 四轮");
+    crypto_case(e, 0x5E280840u, vd, vn, vm, exp_sha1h, zero, 0,
+                "sha1h s0,s2：W0=ROR(W0,2) 其余清零（Rn 域）");
+    crypto_case(e, 0x5E023020u, vd, vn, vm, exp_sha1su0, zero, 0,
+                "sha1su0 v0,v1,v2.4s");
+    crypto_case(e, 0x5E281840u, vd, vn, vm, exp_sha1su1, zero, 0,
+                "sha1su1 v0,v2.4s（Rn 域）");
+    crypto_case(e, 0x5E024020u, vd, vn, vm, exp_sha256h, zero, 0,
+                "sha256h q0,q1,v2.4s");
+    crypto_case(e, 0x5E025020u, vd, vn, vm, exp_sha256h2, zero, 0,
+                "sha256h2 q0,q1,v2.4s");
+    crypto_case(e, 0x5E282840u, vd, vn, vm, exp_sha256su0, zero, 0,
+                "sha256su0 v0,v2.4s（Rn 域）");
+    crypto_case(e, 0x5E026020u, vd, vn, vm, exp_sha256su1, zero, 0,
+                "sha256su1 v0,v1,v2.4s");
+
+    /* 边界：全零输入不得产生垃圾/未认领异常 */
+    {
+        const uint8_t exp_sb0[16] = {0x63,0x63,0x63,0x63,0x63,0x63,0x63,0x63,
+                                     0x63,0x63,0x63,0x63,0x63,0x63,0x63,0x63};
+        crypto_case(e, 0x4E284820u, zero, zero, zero, exp_sb0, zero, 0,
+                    "aese(0,0)=Sbox(0)=0x63 边界");
+    }
+    crypto_case(e, 0x4E286820u, zero, zero, zero, zero, zero, 0,
+                "aesmc(0)=0 边界");
+    crypto_case(e, 0x5E020020u, zero, zero, zero, zero, zero, 1,
+                "sha1c(0,0,0)=0 且 Vn.S[0]=0 边界");
+
+    /* MOV/FMOV（general）：向量 lane ↔ GPR（isar0 通告后 CE 路径首批暴露缺口） */
+    {
+        uint64_t xv = 0x1122334455667788ull;
+        prog p = {0};
+        memcpy(e->mem + 0x8000, vd, 16);
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, movz(1, 5, (uint32_t)(xv & 0xFFFF), 0));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 16) & 0xFFFF), 1));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 32) & 0xFFFF), 2));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 48) & 0xFFFF), 3));
+        emit(&p, 0x4E141CA7u);                  /* mov v7.s[2], w5 */
+        emit(&p, 0x3D800027u);                  /* str q7,[x1] */
+        emit(&p, movz(1, 2, 0x8100, 0));
+        emit(&p, 0xF9000045u);                  /* str x5,[x2]（未改动，作对照） */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        static const uint8_t exp_s2[16] = {
+            0,0,0,0, 0,0,0,0, 0x88,0x77,0x66,0x55, 0,0,0,0};
+        CHECK(memcmp(e->mem + 0x8000, exp_s2, 16) == 0,
+              "mov v7.s[2], w5：lane2=W5 低 32 位");
+    }
+    {
+        prog p = {0};
+        memcpy(e->mem + 0x8000, vd, 16);
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3DC00027u);                  /* ldr q7,[x1] */
+        emit(&p, 0x0E143CE5u);                  /* mov w5, v7.s[2]（vd lane2=0x0b0a0908） */
+        emit(&p, movz(1, 2, 0x8100, 0));
+        emit(&p, 0xF9000045u);                  /* str x5,[x2] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(*(uint64_t *)(e->mem + 0x8100) == 0x0b0a0908ull,
+              "mov w5, v7.s[2]：零扩展 lane2");
+    }
+    {
+        uint64_t xv = 0x1122334455667788ull;
+        prog p = {0};
+        emit(&p, movz(1, 5, (uint32_t)(xv & 0xFFFF), 0));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 16) & 0xFFFF), 1));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 32) & 0xFFFF), 2));
+        emit(&p, movk(1, 5, (uint32_t)((xv >> 48) & 0xFFFF), 3));
+        emit(&p, 0x9EAF00A7u);                  /* fmov v7.d[1], x5 */
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3D800027u);                  /* str q7,[x1] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(memcmp(e->mem + 0x8008, &xv, 8) == 0,
+              "fmov v7.d[1], x5：X→D lane1");
+    }
+    {
+        prog p = {0};
+        memcpy(e->mem + 0x8000, vd, 16);
+        uint64_t hi = 0xCAFEBABEDEADBEEFull;
+        memcpy(e->mem + 0x8008, &hi, 8);
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3DC00027u);                  /* ldr q7,[x1] */
+        emit(&p, 0x9EAE00E5u);                  /* fmov x5, v7.d[1] */
+        emit(&p, movz(1, 2, 0x8100, 0));
+        emit(&p, 0xF9000045u);                  /* str x5,[x2] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(*(uint64_t *)(e->mem + 0x8100) == hi,
+              "fmov x5, v7.d[1]：D lane1→X");
+    }
+    {
+        prog p = {0};
+        uint64_t init = 0x1122334455667788ull;   /* v22 初值（含上半） */
+        uint64_t hi = 0xCAFEBABEDEADBEEFull;     /* v4.d[1] */
+        memcpy(e->mem + 0x8000, &init, 8);
+        memcpy(e->mem + 0x8008, &init, 8);
+        memcpy(e->mem + 0x8018, &hi, 8);
+        emit(&p, movz(1, 1, 0x8010, 0));
+        emit(&p, 0x3DC00024u);              /* ldr q4,[x1]（v4.d[1] 在 0x8018） */
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3DC00036u);              /* ldr q22,[x1] */
+        emit(&p, 0x5E180496u);              /* mov d22, v4.d[1] */
+        emit(&p, 0x3D800036u);              /* str q22,[x1] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(*(uint64_t *)(e->mem + 0x8000) == hi &&
+              *(uint64_t *)(e->mem + 0x8008) == init,
+              "mov d22, v4.d[1]：仅写低 64 位，上半保持");
+    }
+    {
+        prog p = {0};
+        uint32_t init_hi = 0xDEADBEEFu;
+        memcpy(e->mem + 0x8000, vd, 16);          /* v4.s[1]=0x07060504 */
+        memcpy(e->mem + 0x8010, vd, 16);          /* v22 初值 */
+        memcpy(e->mem + 0x8014, &init_hi, 4);
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3DC00024u);              /* ldr q4,[x1] */
+        emit(&p, movz(1, 1, 0x8010, 0));
+        emit(&p, 0x3DC00036u);              /* ldr q22,[x1] */
+        emit(&p, 0x5E0C0496u);              /* mov s22, v4.s[1] */
+        emit(&p, 0x3D800036u);              /* str q22,[x1] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(*(uint32_t *)(e->mem + 0x8010) == 0x07060504u &&
+              *(uint32_t *)(e->mem + 0x8014) == init_hi,
+              "mov s22, v4.s[1]：lane→标量 S 且高位保持");
+    }
+    {
+        prog p = {0};
+        uint64_t lo = 0x00000000000000FFull, hi = 0x1122334455667788ull;
+        memcpy(e->mem + 0x8000, &lo, 8);
+        memcpy(e->mem + 0x8008, &hi, 8);
+        emit(&p, movz(1, 1, 0x8000, 0));
+        emit(&p, 0x3DC00036u);              /* ldr q22,[x1] */
+        emit(&p, 0x5F7856D6u);              /* shl d22, d22, #56 */
+        emit(&p, 0x3D800036u);              /* str q22,[x1] */
+        emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK(*(uint64_t *)(e->mem + 0x8000) == 0xFF00000000000000ull &&
+              *(uint64_t *)(e->mem + 0x8008) == hi,
+              "shl d22,d22,#56：低 64 位左移，高 64 位保持");
+    }
+    emu64_free(e);
+}
+
 int main(void) {
     test_va_bits_walk();
     test_fcvt_round_w15();
@@ -6548,6 +6793,7 @@ int main(void) {
     test_simd_ushr();
     test_simd_ldst_post();
     test_w26_isa_gaps();
+    test_w27_crypto();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }
