@@ -2571,3 +2571,126 @@ build/w31/{make-check,boottest,android-check,stress}.log, debian-run.*
   且对内核 Oops 类死因天然无效；仅对 userspace 崩溃有取证价值。
 - 32 位 ABI 以配置规避，AArch32 执行能力仍缺失（结构性）。
 - JIT 长跑路径的既有欠账（波30 记录）未处理；本波 Android 均用 jit0。
+
+## 29. 波32：mem_write 区间 watchpoint 与 freelist 污染写入者抓捕（本波）
+
+### 29.1 结论（先定性）
+
+- **【实测】已交付通用写点监视器**：`core/arm64.c` `mem_write` 侧区间
+  watchpoint，支持起止/掩码、VA/PA 双域匹配、访问宽度、PC/EL/数据/cycle
+  记录、环形缓冲 + 二进制 dump、异常值过滤、值匹配触发、停止时第一现场
+  （寄存器 + 指令编码 + 目标内存）。默认关闭、env 门控；单测
+  `test_watch_range_w32`/`test_watch_anom_stop_w32`。
+- **【实测】runF（w31g 配置）确定性复现并抓到 fatal 写点**：
+  与 `build/w31/runF.tee` 逐字节一致（`serial_sha256=652545…`）。停点
+  `cyc=4,090,167,241 pc=0xffffffc0082dbe90 insn=f90006f6`（`str x22,[x23,#8]`，
+  `release_pages+0x400` 内联 `__list_add`），`va=fffffffe00f52e10
+  pa=5ef52e10 val=fffffffe00fb9488`。**该 store 架构语义正确、VA→PA
+  翻译正确**，fatal 的直接原因是上游 page->lru 链表生命周期不一致
+  （E.next=N 而 N.prev 已被改为 P），**不是①译码错、不是②落页错**。
+- **【实测】runB（w31b 配置）首个异常 freelist 写者已抓到**：
+  新增 `ARMEMU_ABORT_NOTE` 在 `kmem_cache_alloc*` 非规范 FAR 中止现场解析
+  `cpu_slab = tpidr_el1 + *(s)`：`s=0xffffff8002012100`、
+  `cpu_slab=0xffffff801fdc6080`、`freelist=0x68265a3b7d1db016`。随后用
+  watchpoint 抓到首写：`cyc=2,545,740,047 pc=0xffffffc00835c714`
+  `insn=c8290c99`（`stxp w9,x25,x3,[x4]`，`kmem_cache_alloc+0x150`），
+  `va=ffffff801fdc6080 pa=5fdc6080 val=0x68265a3b7d1db016`；
+  `x24=0xffffff800494b3f0`（合法旧 object），`x11=[x24+0x48]=
+  0xffffff800494b438`（= 该槽位自身地址）。即**该 object 的 SLUB freepointer
+  槽（+0x48）内容为「自链 list_head」**，与 `vm_area_struct::anon_vma_chain`
+  的 `INIT_LIST_HEAD` 自链完全一致——对象仍在 cpu freelist 头部时，其
+  freepointer 槽已被 VMA 初始化覆盖。
+- **【实测】修复了两个真实模拟器语义缺陷**（见 §29.3）：本地独占监视器
+  （旧实现 LDXP/STXP/LDXR/STXR 恒成功）与 bit23=1 的 LDAR/STLR 族解码
+  误落独占分支。runB 复跑（runB7）曾与旧 runB 逐字节一致；但随后
+  runB8（同镜像、带 watchpoint）与 **runGfix（w31g，--max 9e9）均未再
+  出现内核 Oops/BUG**：runGfix 连续运行到 guest **165.3s / 9.0e9 步**、
+  runGfix2 到 **126.1s / 7.0e9 步**（两轮 `err=0`），`Oops|kernel BUG`
+  计数均 **0**（历史同配置分别死于 74.9s/112.5s）。
+  该稳定性提升与独占监视器修复同批生效，但**因存在轮次间非确定性
+  （printk 行序抖动），不能仅凭单轮断言根因已闭环**；本波不做
+  「zygote 已常驻」表述。
+- **【实测】zygote 仍不常驻但死因改变**：runGfix 中 zygote 多次
+  `started → ARMEMU_ZYGOTE running → restarting: dump crash buffers`
+  （107.9s pid215、140.4s pid293；约每 5–10s 一轮），串口无内核
+  Oops/panic，提示下一阻塞转为 **userspace 崩溃/崩溃缓冲** 类，
+  而非内核元数据损坏。
+
+### 29.2 监视范围推导（可复核）
+
+- runG/runH Oops 寄存器 `x4=0xffffff801fdc50b0` = CPU0 maple_node cache
+  的 `cpu_slab`；实测 PA=`0x5fdc50b0`（线性映射
+  `PA = VA - 0xffffff8000000000 + 0x40000000`）。
+- runB：`ARMEMU_ABORT_NOTE=1` 下首次 kmem_cache_alloc 非规范中止输出
+  `[abort-note] cand0 s=ffffff8002012100 off=ffffffc009c32080
+  cpu_slab=ffffff801fdc6080 freelist=68265a3b7d1db016`
+  （`build/w32/runB3.err`）；据此把 watchpoint 精确落到该槽位。
+
+### 29.3 修复内容（diff 摘要）
+
+**core/arm64.c（访存语义，真实缺陷）**
+1. **本地独占监视器**：`LDXR/LDXP` 设置 `{PA,size}`；`STXR/STXP` 仅在
+   监视有效且地址/尺寸匹配时写入并回状态 0，否则回 1 且不写；异常入口
+   （同步/异步/调试/IRQ/FIQ）与 `ERET` 清除；对被监视物理地址的任何
+   `mem_write` 清除。默认启用，`ARMEMU_EXCL_MON=0` 可关。
+2. **bit23=1 同族编码分流**：`LDAR/STLR/LDTR` 等获取/释放访存不得走
+   独占尾部语义，按普通 load/store 执行。此前监视器开启后 `stlrb`
+   （0x089f…）被误判独占失败而跳过，早期 boot 自旋锁释放丢失、串口零输出；
+   修复后 Debian 40M 与基线逐字节一致。
+3. **mem_write 区间 watchpoint**：`ARMEMU_WATCH_LO/HI/LO2..LO4`、
+   `KIND/MASK/ANOM/ MIN/VAL/VAL2/VAL_MASK/STOP/MAX/PRINT/OUT`；
+   停止时 `armemu_watch_report_stop()` 输出全部 GP 寄存器、指令编码、
+   目标内存；可选二进制环形 dump。
+4. **ARMEMU_ABORT_NOTE**：内核态非规范 FAR 中止且在
+   `kmem_cache_alloc[_bulk]` 符号区间时，解析并打印 `tpidr_el1`、
+   `s=*(x0/x20/x21/x22)`、`*(s)` per-cpu 偏移、`cpu_slab` VA 与
+   freelist 现值（用不注入中止的安全读）。
+
+**tests/test_core.c**：新增 `test_watch_range_w32`（区间/掩码）、
+`test_watch_anom_stop_w32`（异常过滤 + 值匹配 + STOP）、
+`test_excl_monitor_w32`（同址成功、异址/异尺寸失败、同址存储清监视、
+非重叠存储不清、LDXR/STXR 双向）；更新旧 `stlxp` 用例为先建监视再成功。
+
+### 29.4 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | asm **52/52**（jit_fail=0）；fpvec **1316/1316**；SELFTEST PASS；ANDROID BOOTIMG PASS；memguard failures=0 | `build/w32/make-check-final.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w32/boottest-final.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w32/android-check-final.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w32/stress-final.log` |
+| Debian `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；去 printk 时间戳归一化后与基线 **239/239 行逐字节一致**（serial_sha256 因时间戳偏移不同：`1a298914…` vs 基线 `b7da0304…`） | `build/w32/debian-run-final.log`、`debian-run.stdout` |
+| Android w31g `--max 9e9` | rc=1 err=0 | guest 推进到 **165.3s / cycles=8,999,855,122**；`Oops\|kernel BUG` 计数 **0**；zygote 于 107.9s/140.4s 两次启动并多次 running/restarting（无内核 panic） | `build/w32/runGfix.{tee,stdout}` |
+| Android w31g `--max 7e9`（复核轮） | rc=1 err=0 | guest 到 **126.1s / cycles=6,999,893,614**，`Oops\|kernel BUG` 计数 **0**（越过历史 74.9s/112.5s 两个死亡点） | `build/w32/runGfix2.{tee,stdout}` |
+
+`make diff`（fpvec ≥1316）已包含于 `make check`；Debian 真核行为内容
+不回退（仅 printk 计时数值因独占失败重试点不同而偏移）。
+
+### 29.5 风险/欠账与下一实验
+
+- **污染根因未闭环**：runF/runB 两路证据都把「第一个坏写」还原为内核
+  自己的合法 store，坏值来源是**对象内存内容**（runB：VMA 自链；runF：
+  LRU 链环）。下一步应对 **object 生命周期**做watch：以
+  `VA=0xffffff800494b438`（runB 对象 freepointer 槽）为范围、值匹配
+  `0xffffff800494b438` + 无过滤环形，抓「谁把自链写进仍在 freelist 的
+  对象」，并配合 `x24`（旧 object）反查其 alloc/free 历史。
+- 监视器与 watchpoint 均为诊断/语义改进，**不能宣称 zygote 常驻**。
+- JIT 路径的 exclusive 语义未单独差分（长跑 Android 均 jit0）；本波
+  `make check` 的 interp/JIT 差分未出现分歧，但缺异常抢占窗口用例。
+- AArch32 仍缺失（结构性）。
+
+### 29.6 工具/文件（本波）
+
+```
+core/arm64.c / core/arm64_internal.h   # watchpoint + 独占监视器 + abort-note
+tests/test_core.c                       # 新增 3 组单测（watch/monitor）
+build/w32/runF-like 证据:
+  runY.{err,tee}        # w31g 值匹配停点（runF list_add 写者）
+  runZ.{err,tee,ring.bin} # 762,749 条 LRU/cpu_slab 写历史（确定性复现）
+  runB2.err             # runB 复现 + abort-note 解析 cpu_slab=ffffff801fdc6080
+  runB4.{err,stdout}    # runB freelist 首写 stxp 停点（第一现场寄存器）
+  runGfix.{tee,stdout}  # w31g 165.3s 无 Oops 长跑
+  runGfix2.{tee,stdout} # w31g 126.1s 复核轮
+build/w32/{make-check-final,boottest-final,android-check-final,stress-final}.log
+build/w32/debian-run-final.{log,stdout}
+```

@@ -142,6 +142,9 @@ typedef struct {
 } jit_exit;
 
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr);
+/* 波32：mem_write 区间 watchpoint 记录入口（实现在文件后部，配置 env 门控） */
+static void armemu_watch_try(emu64 *e, uint64_t va, uint64_t pa,
+                             int bytes, uint64_t val);
 static int mmu_walk_leaf(emu64 *e, uint64_t va, uint64_t *pa_out, uint64_t *desc_out);
 /* 波7d：带页表页收集的页表遍历（tbl[] 记录访问过的表页 PA）。 */
 static int mmu_walk_core(emu64 *e, uint64_t va, uint64_t *pa_out,
@@ -1554,6 +1557,30 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
         addr &= 0x7FFFFFFFull;
     return addr;
 }
+/* 波32：独占监视器地址解析/设置（物理地址语义；遍历失败退回 VA）。 */
+static int g_excl_en = -1;               /* ARMEMU_EXCL_MON 门控（默认开） */
+static inline int excl_en(void) {
+    if (g_excl_en < 0) {
+        const char *s = getenv("ARMEMU_EXCL_MON");
+        g_excl_en = s ? (atoi(s) != 0) : 1;   /* 默认启用；=0 关闭 */
+    }
+    return g_excl_en;
+}
+static inline uint64_t excl_pa(emu64 *e, uint64_t va) {
+    if (e->sctlr_el1 & 1) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) == 0)
+            return wi.pa;
+    }
+    return va;
+}
+static inline void excl_set(emu64 *e, uint64_t va, uint32_t size) {
+    if (!excl_en()) return;
+    e->excl_addr = excl_pa(e, va);
+    e->excl_size = size;
+    e->excl_valid = 1;
+}
+
 /* AP[2:1]（leaf 描述符 bit7/bit6）权限判定：
  *   AP[1]=0 → EL0/unpriv 不可访问；AP[2]=1 → 该页对所有 EL 只读（写拒绝）。
  * PAN/PSTATE、表描述符 APTable/XNTable 继承本波未建模（见文档风险节）。 */
@@ -1615,10 +1642,97 @@ static int at_stage1(emu64 *e, uint32_t insn) {
     return 1;
 }
 
+/* 中止现场的安全读：只做页表遍历 + 直读 RAM，绝不注入新的数据中止
+ * （abort_note 在异常路径上被调用，递归 mem_read 会覆盖 FAR/ESR/
+ * exc_injected，破坏当前异常状态）。 */
+static int abort_safe_read(emu64 *e, uint64_t va, int bytes, uint64_t *out) {
+    if (bytes <= 0 || bytes > 8) return -1;
+    uint64_t pa = va;
+    if (e->sctlr_el1 & 1) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) != 0) return -1;
+        pa = wi.pa;
+    }
+    if (pa + (uint64_t)bytes > e->memsz) return -1;
+    uint64_t v = 0;
+    for (int i = 0; i < bytes; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
+    *out = v;
+    return 0;
+}
+
+static int armemu_abort_note_on(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ARMEMU_ABORT_NOTE") ? 1 : 0;
+    return on;
+}
+
+/* 波32：内核态非规范 FAR 数据中止第一现场扩展——除标准 Oops 寄存器外，
+ * 补充 tpidr_el1 与「kmem_cache->cpu_slab 槽位 VA + freelist 现值」，
+ * 用于把 runG/runB/runD 类 freelist 污染精确落到可监视地址。 */
+static void abort_note(emu64 *e, uint64_t va) {
+    static int depth = 0;
+    if (depth) return;
+    if (!(e->el & 3)) return;                 /* 仅内核态 */
+    uint64_t top = va >> 48;
+    if (top == 0 || top == 0xffffULL) return; /* 规范地址不记 */
+    /* 只关心 kmem_cache_alloc / kmem_cache_alloc_bulk 的取指现场：
+     * 按本 ACK 内核符号表硬编码函数区间（诊断用，随内核版本失效）。 */
+    uint64_t epc = e->elr_el[e->el & 3];
+    int in_alloc = (epc >= 0xffffffc00835c5c4ull &&
+                    epc <= 0xffffffc00835c8d4ull);
+    int in_bulk  = (epc >= 0xffffffc00835e3ccull &&
+                    epc <= 0xffffffc00835e6f4ull);
+    if (!in_alloc && !in_bulk) return;
+    depth = 1;
+    /* s 在 alloc 中可能是 x0/x20/x22（x21 被 csel 占用），bulk 中为 x21；
+     * 逐个候选尝试读取 s->cpu_slab 偏移并解析槽位。 */
+    uint64_t cands[4] = { e->x[0], e->x[20], e->x[21], e->x[22] };
+    fprintf(stderr,
+            "[abort-note] epc=%llx el=%d far=%llx esr=%llx tpidr=%llx\n",
+            (unsigned long long)epc, (int)(e->el & 3),
+            (unsigned long long)va, (unsigned long long)e->esr_el1,
+            (unsigned long long)e->tpidr_el1);
+    for (int i = 0; i < 4; i++) {
+        uint64_t s = cands[i];
+        if ((s >> 48) != 0xffffULL) continue;
+        uint64_t off = 0, fl = 0, c = 0;
+        if (abort_safe_read(e, s, 8, &off) != 0) continue;
+        c = e->tpidr_el1 + off;
+        if (c) abort_safe_read(e, c, 8, &fl);
+        fprintf(stderr,
+                "[abort-note] cand%d s=%llx off=%llx cpu_slab=%llx freelist=%llx\n",
+                i, (unsigned long long)s, (unsigned long long)off,
+                (unsigned long long)c, (unsigned long long)fl);
+    }
+    fprintf(stderr,
+            "[abort-note] x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx "
+            "x6=%llx x7=%llx x8=%llx x9=%llx x10=%llx x11=%llx x12=%llx "
+            "x13=%llx x14=%llx x15=%llx x16=%llx x17=%llx x18=%llx "
+            "x19=%llx x20=%llx x22=%llx x23=%llx x24=%llx x25=%llx "
+            "x26=%llx x27=%llx x28=%llx x29=%llx x30=%llx\n",
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+            (unsigned long long)e->x[6], (unsigned long long)e->x[7],
+            (unsigned long long)e->x[8], (unsigned long long)e->x[9],
+            (unsigned long long)e->x[10], (unsigned long long)e->x[11],
+            (unsigned long long)e->x[12], (unsigned long long)e->x[13],
+            (unsigned long long)e->x[14], (unsigned long long)e->x[15],
+            (unsigned long long)e->x[16], (unsigned long long)e->x[17],
+            (unsigned long long)e->x[18], (unsigned long long)e->x[19],
+            (unsigned long long)e->x[20], (unsigned long long)e->x[22],
+            (unsigned long long)e->x[23], (unsigned long long)e->x[24],
+            (unsigned long long)e->x[25], (unsigned long long)e->x[26],
+            (unsigned long long)e->x[27], (unsigned long long)e->x[28],
+            (unsigned long long)e->x[29], (unsigned long long)e->x[30]);
+    depth = 0;
+}
+
 /* 数据中止按来源 EL 选 EC：来自 EL0=0x24，同 EL（EL1→EL1）=0x25。 */
 static void take_sync_data_abort(emu64 *e, uint64_t va, int is_write, int fsc) {
     int ec = ((e->el & 3) == 0) ? 0x24 : 0x25;
     take_sync_abort(e, va, is_write, ec, fsc);
+    if (armemu_abort_note_on()) abort_note(e, va);
 }
 
 static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
@@ -1815,6 +1929,15 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
             n_watch++;
         }
     }
+    /* 波32：区间 watchpoint——必须在翻译后与真正落盘前记录，va=guest 视角
+     * 访问地址、pa=模拟器实际写入物理页；两者并列用于分辨指令语义错与
+     * 地址翻译/落页错。 */
+    armemu_watch_try(e, va, addr, bytes, val);
+    /* 波32：独占监视器——对被监视物理地址的任何存储都会清除它。 */
+    if (excl_en() && e->excl_valid &&
+        addr < e->excl_addr + e->excl_size &&
+        e->excl_addr < addr + (uint64_t)bytes)
+        e->excl_valid = 0;
     if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
     for (int i = 0; i < bytes; i++) e->mem[addr + i] = (uint8_t)(val >> (8 * i));
     /* 波6 SMC：写命中已翻译物理页 -> 整体失效（含跳板/槽位复位）
@@ -1945,6 +2068,7 @@ static uint8_t spsr_m_of(int el);
 static void take_sync_exception_vec(emu64 *e, int ec, uint32_t iss,
                                     uint64_t elr, int il, int vec_off) {
     int cur = e->el & 3;
+    e->excl_valid = 0;              /* 波32：异常入口清除本地独占监视器 */
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
                   | (uint64_t)spsr_m_of(cur);
@@ -1968,6 +2092,7 @@ static void take_sync_exception(emu64 *e, int ec, uint32_t iss,
  * 假定 SPSel=1）。异步异常 IL 为 RES0，置 0；ELR_EL1=被打断指令地址。 */
 static void take_async_serror(emu64 *e, uint32_t iss) {
     int cur = e->el & 3;
+    e->excl_valid = 0;              /* 波32：异常入口清除独占监视器 */
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
                   | (uint64_t)spsr_m_of(cur);
@@ -4144,11 +4269,315 @@ static void st_undef_note(emu64 *e) {
     n++;
 }
 
+/* ---------- 波32：mem_write 区间 watchpoint ----------
+ * 目的：抓「把非规范值写入内核 slab/maple 元数据字段」的第一现场写入指令。
+ * 只做命中记录与退出 dump，默认关闭；命中判定在翻译后、真正落盘前进行，
+ * 因此既能看到 guest 视角 VA，也能看到模拟器实际写入的 PA——用于区分
+ * 「指令语义错」与「地址翻译/落页错」。 */
+#define ARMEMU_WATCH_RANGES 4
+static struct armemu_watch_rec *g_wp_ring;
+static uint32_t g_wp_n, g_wp_head, g_wp_cnt;
+static int g_wp_inited, g_wp_active;
+static int g_wp_kind;            /* 0=both 1=va 2=pa */
+static int g_wp_anom;            /* 1=只记异常指针值 */
+static uint64_t g_wp_min_val;    /* ANOM 模式附加阈值：小于该值视为普通计数 */
+static int g_wp_stop;
+/* 值匹配触发：命中地址区间且写入值等于 VAL（可按 VAL_MASK 掩码）时停止，
+ * 用于抓「写入了某个具体的坏值」的指令——即使坏值本身仍是规范内核指针
+ * （例如 runF list_del 现场 next->prev=0xfffffffe00fb9488）。 */
+static uint64_t g_wp_val, g_wp_val2, g_wp_val_mask = ~0ull;
+static int g_wp_val_on, g_wp_val2_on;
+static long g_wp_print = 256;
+static uint64_t g_wp_lo[ARMEMU_WATCH_RANGES], g_wp_hi[ARMEMU_WATCH_RANGES];
+static uint64_t g_wp_mask[ARMEMU_WATCH_RANGES];
+static int g_wp_nranges;
+static volatile int g_wp_stop_flag;
+static uint64_t g_wp_anom_cyc, g_wp_anom_pc, g_wp_anom_val;
+static int g_wp_have_anom;
+
+/* 8 字节「非规范内核指针」：kernel VA_BITS=39 时合法直接映射指针 bits63:39
+ * 全 1；非零且不满足即视为可疑（覆盖 0x0026…、0xffb2… 这类污染值）。 */
+static inline int wp_ptr_anom(uint64_t val) {
+    if (!val) return 0;
+    return (val & 0xFFFFFF8000000000ull) != 0xFFFFFF8000000000ull;
+}
+
+static void wp_cfg_once(void) {
+    if (g_wp_inited) return;
+    g_wp_inited = 1;
+    const char *lo = getenv("ARMEMU_WATCH_LO");
+    const char *hi = getenv("ARMEMU_WATCH_HI");
+    const char *kind = getenv("ARMEMU_WATCH_KIND");
+    const char *mask = getenv("ARMEMU_WATCH_MASK");
+    g_wp_kind = 0;
+    if (kind && strcmp(kind, "va") == 0) g_wp_kind = 1;
+    else if (kind && strcmp(kind, "pa") == 0) g_wp_kind = 2;
+    g_wp_anom = getenv("ARMEMU_WATCH_ANOM") ? 1 : 0;
+    { const char *mv = getenv("ARMEMU_WATCH_MIN");
+      if (mv) g_wp_min_val = strtoull(mv, NULL, 0); }
+    g_wp_stop = getenv("ARMEMU_WATCH_STOP") ? 1 : 0;
+    {
+        const char *vm = getenv("ARMEMU_WATCH_VAL_MASK");
+        if (vm) g_wp_val_mask = strtoull(vm, NULL, 0);
+        const char *v = getenv("ARMEMU_WATCH_VAL");
+        if (v) { g_wp_val = strtoull(v, NULL, 0); g_wp_val_on = 1; }
+        const char *v2 = getenv("ARMEMU_WATCH_VAL2");
+        if (v2) { g_wp_val2 = strtoull(v2, NULL, 0); g_wp_val2_on = 1; }
+    }
+    const char *pr = getenv("ARMEMU_WATCH_PRINT");
+    if (pr) { long v = atol(pr); if (v > 0) g_wp_print = v; }
+    if (lo && hi) {
+        g_wp_lo[g_wp_nranges] = strtoull(lo, NULL, 0);
+        g_wp_hi[g_wp_nranges] = strtoull(hi, NULL, 0);
+        g_wp_mask[g_wp_nranges] = mask ? strtoull(mask, NULL, 0) : 0;
+        g_wp_nranges++;
+    }
+    /* 第 2/3/4 区间：LO2..LO4（可选，用于同时监视多个 slab/LRU 元数据节点） */
+    for (int ri = 2; ri <= 4; ri++) {
+        char nam[32];
+        snprintf(nam, sizeof nam, "ARMEMU_WATCH_LO%d", ri);
+        const char *l = getenv(nam);
+        snprintf(nam, sizeof nam, "ARMEMU_WATCH_HI%d", ri);
+        const char *h = getenv(nam);
+        if (!l || !h) continue;
+        g_wp_lo[g_wp_nranges] = strtoull(l, NULL, 0);
+        g_wp_hi[g_wp_nranges] = strtoull(h, NULL, 0);
+        snprintf(nam, sizeof nam, "ARMEMU_WATCH_MASK%d", ri);
+        const char *mk = getenv(nam);
+        g_wp_mask[g_wp_nranges] = mk ? strtoull(mk, NULL, 0) : 0;
+        g_wp_nranges++;
+    }
+    if (g_wp_nranges > 0) {
+        uint32_t cap = 524288;
+        const char *mc = getenv("ARMEMU_WATCH_MAX");
+        if (mc) { long v = atol(mc); if (v > 0 && v <= (1 << 22)) cap = (uint32_t)v; }
+        g_wp_ring = calloc((size_t)cap, sizeof *g_wp_ring);
+        if (g_wp_ring) g_wp_n = cap;
+        g_wp_active = g_wp_ring != NULL;
+    }
+    fprintf(stderr,
+            "[watch] active=%d ranges=%d kind=%d anom=%d stop=%d print=%ld cap=%u\n",
+            g_wp_active, g_wp_nranges, g_wp_kind, g_wp_anom, g_wp_stop,
+            g_wp_print, g_wp_n);
+}
+
+static inline int wp_hit(uint64_t va, uint64_t pa, int bytes) {
+    for (int i = 0; i < g_wp_nranges; i++) {
+        uint64_t m = g_wp_mask[i];
+        int hit = 0;
+        if (m) {
+            if ((g_wp_kind & 1) && ((va & m) == (g_wp_lo[i] & m))) hit = 1;
+            if (!hit && (g_wp_kind & 2) && ((pa & m) == (g_wp_lo[i] & m))) hit = 1;
+        } else {
+            uint64_t lo = g_wp_lo[i], hi = g_wp_hi[i];
+            if ((g_wp_kind & 1) && va >= lo && va + bytes <= hi + 1) hit = 1;
+            if (!hit && (g_wp_kind & 2) && pa >= lo && pa + bytes <= hi + 1) hit = 1;
+        }
+        if (hit) return 1;
+    }
+    return 0;
+}
+
+static inline void wp_record(emu64 *e, uint64_t va, uint64_t pa,
+                             int bytes, uint64_t val) {
+    struct armemu_watch_rec *r = &g_wp_ring[g_wp_head];
+    r->cyc = e->cycles; r->pc = e->pc; r->va = va; r->pa = pa;
+    r->val = val; r->el = e->el; r->bytes = (uint8_t)bytes;
+    g_wp_head = (g_wp_head + 1) % g_wp_n;
+    if (g_wp_cnt < g_wp_n) g_wp_cnt++;
+    if (wp_ptr_anom(val) && bytes == 8) {
+        if (!g_wp_have_anom) {
+            g_wp_have_anom = 1;
+            g_wp_anom_cyc = e->cycles; g_wp_anom_pc = e->pc; g_wp_anom_val = val;
+        }
+        /* 异常值停止仅在显式开启 ANOM 过滤时生效，避免把合法小整数写
+         * （如计数 0x1000）误判为污染而提前停机。 */
+        if (g_wp_stop && g_wp_anom) g_wp_stop_flag = 1;
+    }
+    if (g_wp_stop && bytes > 0 &&
+        ((g_wp_val_on && (val & g_wp_val_mask) == (g_wp_val & g_wp_val_mask)) ||
+         (g_wp_val2_on && (val & g_wp_val_mask) == (g_wp_val2 & g_wp_val_mask))))
+        g_wp_stop_flag = 1;
+}
+
+static void armemu_watch_try(emu64 *e, uint64_t va, uint64_t pa,
+                             int bytes, uint64_t val) {
+    if (!g_wp_active) return;
+    if (!wp_hit(va, pa, bytes)) return;
+    if (g_wp_anom &&
+        !(bytes == 8 && val >= g_wp_min_val && wp_ptr_anom(val))) return;
+    wp_record(e, va, pa, bytes, val);
+}
+
+int armemu_watch_active(void) { wp_cfg_once(); return g_wp_active; }
+uint32_t armemu_watch_count(void) { return g_wp_cnt; }
+const struct armemu_watch_rec *armemu_watch_at(uint32_t idx) {
+    if (idx >= g_wp_cnt) return NULL;
+    uint32_t start = (g_wp_head + g_wp_n - g_wp_cnt) % g_wp_n;
+    return &g_wp_ring[(start + idx) % g_wp_n];
+}
+uint32_t armemu_watch_anomaly(uint64_t *cyc, uint64_t *pc, uint64_t *val) {
+    if (!g_wp_have_anom) return 0;
+    if (cyc) *cyc = g_wp_anom_cyc;
+    if (pc) *pc = g_wp_anom_pc;
+    if (val) *val = g_wp_anom_val;
+    return 1;
+}
+
+void armemu_watch_dump(emu64 *e) {
+    (void)e;
+    if (!g_wp_inited) wp_cfg_once();
+    if (!g_wp_active) return;
+    fprintf(stderr, "[watch] hits=%u first_anom=%d cyc=%llu pc=%llx val=%llx\n",
+            g_wp_cnt, g_wp_have_anom,
+            (unsigned long long)g_wp_anom_cyc,
+            (unsigned long long)g_wp_anom_pc,
+            (unsigned long long)g_wp_anom_val);
+    uint32_t cnt = g_wp_cnt;
+    if ((long)cnt > g_wp_print) cnt = (uint32_t)g_wp_print;
+    uint32_t start = (g_wp_head + g_wp_n - cnt) % g_wp_n;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct armemu_watch_rec *r = &g_wp_ring[(start + i) % g_wp_n];
+        fprintf(stderr,
+                "[wp %u] cyc=%llu pc=%llx el=%u sz=%u va=%llx pa=%llx val=%llx\n",
+                i, (unsigned long long)r->cyc, (unsigned long long)r->pc,
+                (unsigned)r->el, (unsigned)r->bytes,
+                (unsigned long long)r->va, (unsigned long long)r->pa,
+                (unsigned long long)r->val);
+    }
+    /* 可选：把整个环形缓冲按时间顺序落二进制，供离线重建元数据演变史。 */
+    const char *out = getenv("ARMEMU_WATCH_OUT");
+    if (out && g_wp_active) {
+        FILE *f = fopen(out, "wb");
+        if (f) {
+            uint32_t cnt = g_wp_cnt;
+            uint32_t start = (g_wp_head + g_wp_n - cnt) % g_wp_n;
+            for (uint32_t i = 0; i < cnt; i++)
+                fwrite(&g_wp_ring[(start + i) % g_wp_n],
+                       sizeof(struct armemu_watch_rec), 1, f);
+            fclose(f);
+            fprintf(stderr, "[watch] ring dumped to %s (%u recs)\n", out, cnt);
+        }
+    }
+}
+
+/* 停止第一现场：写指令编码、全部 GP 寄存器、被写槽位前后内存。
+ * 用于把「谁写了什么」直接落到指令与寄存器级别，避免二次长跑。 */
+void armemu_watch_report_stop(emu64 *e) {
+    if (!g_wp_inited) wp_cfg_once();
+    if (!g_wp_active || g_wp_cnt == 0) return;
+    const struct armemu_watch_rec *r = armemu_watch_at(g_wp_cnt - 1);
+    fprintf(stderr,
+            "[watch-stop] cyc=%llu pc=%llx el=%u sz=%u va=%llx pa=%llx "
+            "val=%llx insn=%08x\n",
+            (unsigned long long)r->cyc, (unsigned long long)r->pc,
+            (unsigned)r->el, (unsigned)r->bytes,
+            (unsigned long long)r->va, (unsigned long long)r->pa,
+            (unsigned long long)r->val, e->cur_insn);
+    fprintf(stderr,
+            "[watch-stop] x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx "
+            "x6=%llx x7=%llx x8=%llx x9=%llx\n",
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+            (unsigned long long)e->x[6], (unsigned long long)e->x[7],
+            (unsigned long long)e->x[8], (unsigned long long)e->x[9]);
+    fprintf(stderr,
+            "[watch-stop] x10=%llx x11=%llx x12=%llx x13=%llx x14=%llx "
+            "x15=%llx x16=%llx x17=%llx x18=%llx x19=%llx\n",
+            (unsigned long long)e->x[10], (unsigned long long)e->x[11],
+            (unsigned long long)e->x[12], (unsigned long long)e->x[13],
+            (unsigned long long)e->x[14], (unsigned long long)e->x[15],
+            (unsigned long long)e->x[16], (unsigned long long)e->x[17],
+            (unsigned long long)e->x[18], (unsigned long long)e->x[19]);
+    fprintf(stderr,
+            "[watch-stop] x20=%llx x21=%llx x22=%llx x23=%llx x24=%llx "
+            "x25=%llx x26=%llx x27=%llx x28=%llx x29=%llx x30=%llx\n",
+            (unsigned long long)e->x[20], (unsigned long long)e->x[21],
+            (unsigned long long)e->x[22], (unsigned long long)e->x[23],
+            (unsigned long long)e->x[24], (unsigned long long)e->x[25],
+            (unsigned long long)e->x[26], (unsigned long long)e->x[27],
+            (unsigned long long)e->x[28], (unsigned long long)e->x[29],
+            (unsigned long long)e->x[30]);
+    fprintf(stderr,
+            "[watch-stop] sp=%llx nzcv=%x elr=%llx spsr=%llx ttbr0=%llx ttbr1=%llx\n",
+            (unsigned long long)e->sp[e->el & 3], (unsigned)e->nzcv,
+            (unsigned long long)e->elr_el[e->el & 3],
+            (unsigned long long)e->spsr_el[e->el & 3],
+            (unsigned long long)e->ttbr0_el1, (unsigned long long)e->ttbr1_el1);
+    uint64_t base = r->pa & ~(uint64_t)0x3f;
+    for (int row = 0; row < 4; row++) {
+        uint64_t a = base + row * 16;
+        if (a >= e->memsz) break;
+        fprintf(stderr, "[watch-mem] %llx:", (unsigned long long)a);
+        for (int k = 0; k < 16 && a + k < e->memsz; k++)
+            fprintf(stderr, " %02x", e->mem[a + k]);
+        fprintf(stderr, "\n");
+    }
+    /* 深度现场：kmem_cache_alloc 停点处 s=x0、旧 object=x24。
+     * 解析 s->offset/random 并转储旧 object 头部，用于判断坏值是
+     * 「对象内存内容已被污染」还是「解密算术/加载路径」问题。 */
+    if ((e->x[0] >> 48) == 0xffffULL) {
+        uint64_t rnd = 0, objhdr[8];
+        uint32_t off32 = 0;
+        if (abort_safe_read(e, e->x[0] + 0xb8, 8, &rnd))
+            rnd = 0;
+        uint64_t ow = 0;
+        if (abort_safe_read(e, e->x[0] + 0x28, 8, &ow) == 0)
+            off32 = (uint32_t)ow;
+        fprintf(stderr,
+                "[watch-deep] s=%llx offset=%x random=%llx old_obj=x24=%llx\n",
+                (unsigned long long)e->x[0], off32,
+                (unsigned long long)rnd, (unsigned long long)e->x[24]);
+        if ((e->x[24] >> 48) == 0xffffULL) {
+            int ok = 1;
+            for (int i = 0; i < 8 && ok; i++)
+                ok = abort_safe_read(e, e->x[24] + i * 8, 8, &objhdr[i]) == 0;
+            if (ok) {
+                for (int i = 0; i < 8; i++)
+                    fprintf(stderr, "[watch-deep] obj+%02x: %016llx\n",
+                            i * 8, (unsigned long long)objhdr[i]);
+                /* 复算 SLUB 硬化解密：object=sbfx56(old)；addr=object+off；
+                 * next = stored ^ random ^ rev(sbfx56(addr))。 */
+                uint64_t obj = e->x[24] & 0x00ffffffffffffffull;
+                if ((obj >> 55) & 1) obj |= 0xff00000000000000ull;
+                uint64_t addr = obj + off32;
+                uint64_t sw = addr & 0x00ffffffffffffffull;
+                if ((sw >> 55) & 1) sw |= 0xff00000000000000ull;
+                uint64_t rv = 0;
+                for (int i = 0; i < 8; i++)
+                    rv |= ((sw >> (8 * i)) & 0xffull) << (8 * (7 - i));
+                uint64_t stored = objhdr[0];
+                fprintf(stderr,
+                        "[watch-deep] deobf(stored)=%016llx (x25=%016llx)\n",
+                        (unsigned long long)(stored ^ rnd ^ rv),
+                        (unsigned long long)e->x[25]);
+            }
+        }
+    }
+}
+
+void armemu_watch_reset(void) {
+    if (g_wp_ring) { free(g_wp_ring); g_wp_ring = NULL; }
+    g_wp_n = g_wp_head = g_wp_cnt = 0;
+    g_wp_inited = g_wp_active = g_wp_nranges = 0;
+    g_wp_kind = g_wp_anom = g_wp_stop = 0;
+    g_wp_val = g_wp_val2 = 0;
+    g_wp_val_mask = ~0ull;
+    g_wp_val_on = g_wp_val2_on = 0;
+    g_wp_have_anom = 0;
+    g_wp_stop_flag = 0;
+    for (int i = 0; i < ARMEMU_WATCH_RANGES; i++) {
+        g_wp_lo[i] = g_wp_hi[i] = g_wp_mask[i] = 0;
+    }
+}
+
 static void st_probe_init(void) {
     memset(&g_st, 0, sizeof g_st);
     g_st.on = getenv("ARMEMU_TRACE_SELFTEST") ? 1 : 0;
     g_st.svc = getenv("ARMEMU_TRACE_SVC") ? 1 : 0;
     st_exit_ring_cfg();
+    wp_cfg_once();               /* 波32：mem_write 区间 watchpoint */
     const char *lo = getenv("ARMEMU_TRACE_CYC_LO");
     const char *hi = getenv("ARMEMU_TRACE_CYC_HI");
     g_st.lo = lo ? strtoull(lo, NULL, 0) : 0ull;
@@ -4934,6 +5363,7 @@ static int step(emu64 *e) {
     /* --- ERET：从当前 EL 的 SPSR/ELR 恢复 --- */
     DISP_6: dc_put(insn, 6);
     if (insn == 0xD69F03E0u) {
+        e->excl_valid = 0;          /* 波32：ERET 清除独占监视器 */
         uint64_t s = e->spsr_el[e->el & 3];
         uint8_t m = (uint8_t)(s & 0xF);
         uint64_t target = e->elr_el[e->el & 3]; /* 先取当前 EL 的 ELR，再降级 */
@@ -6959,12 +7389,22 @@ static int step(emu64 *e) {
                 if (mem_read(e, addr, elem, &v0) != 0) return -1;
                 if (mem_read(e, addr + elem, elem, &v1) != 0) return -1;
                 rd_w(e, rt, v0); rd_w(e, rt2, v1);
+                excl_set(e, addr, (uint32_t)(elem * 2));
             } else {
                 uint32_t rs = fld(insn, 20, 16);
                 uint32_t rt2 = fld(insn, 14, 10);
-                if (mem_write(e, addr, elem, rd_r(e, rt)) != 0) return -1;
-                if (mem_write(e, addr + elem, elem, rd_r(e, rt2)) != 0) return -1;
-                rd_w(e, rs, 0);
+                /* STXP 仅在监视器有效且与 LDXP 同地址同尺寸时成功；
+                 * 失败/成功都清除监视器（ARM 本地监视器语义）。 */
+                int ok = !excl_en() ||
+                         (e->excl_valid &&
+                          e->excl_size == (uint32_t)(elem * 2) &&
+                          e->excl_addr == excl_pa(e, addr));
+                if (ok) {
+                    if (mem_write(e, addr, elem, rd_r(e, rt)) != 0) return -1;
+                    if (mem_write(e, addr + elem, elem, rd_r(e, rt2)) != 0) return -1;
+                }
+                e->excl_valid = 0;
+                rd_w(e, rs, ok ? 0 : 1);
             }
             e->pc = next; return 0;
         }
@@ -6983,14 +7423,27 @@ static int step(emu64 *e) {
             e->pc = next; return 0;
         }
         int bytes = 1 << size;
+        /* 同族编码中 bit23=1 的是 LDAR/STLR/LDTR 等获取/释放访存，
+         * 不是独占对：必须按普通 load/store 执行（不得走监视器语义，
+         * 否则 STLRB 之类会被误判独占失败而跳过，锁释放丢失）。 */
+        int is_exclusive = !bit23;
         if (L) {
             uint64_t v = 0;
             if (mem_read(e, addr, bytes, &v) != 0) return -1;
             rd_w(e, rt, v);
+            if (is_exclusive) excl_set(e, addr, (uint32_t)bytes);
+        } else if (!is_exclusive) {
+            if (mem_write(e, addr, bytes, rd_r(e, rt)) != 0) return -1;
         } else {
             uint32_t rm = fld(insn, 20, 16);
-            if (mem_write(e, addr, bytes, rd_r(e, rt)) != 0) return -1;
-            rd_w(e, rm, 0); /* STXR 状态：0=独占成功 */
+            int ok = !excl_en() ||
+                     (e->excl_valid && e->excl_size == (uint32_t)bytes &&
+                      e->excl_addr == excl_pa(e, addr));
+            if (ok) {
+                if (mem_write(e, addr, bytes, rd_r(e, rt)) != 0) return -1;
+            }
+            e->excl_valid = 0;
+            rd_w(e, rm, ok ? 0 : 1); /* STXR 状态：0=独占成功，1=失败 */
         }
         e->pc = next; return 0;
     }
@@ -7299,6 +7752,7 @@ static uint8_t spsr_m_of(int el) {
 
 static void take_exception(emu64 *e, int is_irq) {
     int cur = e->el & 3;
+    e->excl_valid = 0;              /* 波32：IRQ/FIQ 入口清除独占监视器 */
     uint64_t spsr = ((uint64_t)(e->nzcv & 0xF) << 28)
                   | ((uint64_t)((e->daif & 0xF)) << 6)
                   | (uint64_t)spsr_m_of(cur);
@@ -7400,13 +7854,23 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     e->halted = 0;
     e->last_err = ARMEMU_OK;
     if (!g_st.init) st_probe_init();
+    wp_cfg_once();   /* 波32：允许 armemu_watch_reset() 后重读 env 配置 */
     g_st_active = g_st.on;
     g_st_svc_active = g_st.svc;
     /* 波5/6 JIT 切换点：开关在本次时间片内采样一次；默认关闭时仅一次分支。 */
     int jit_on = emu64_jit_enabled(e);
     uint64_t i = 0;
     while (i < max_insns) {
-        if (e->halted) { st_probe_dump_coverage(); return 0; }  /* SYS_EXIT 停机 */
+        if (e->halted) { st_probe_dump_coverage(); armemu_watch_dump(e); return 0; }  /* SYS_EXIT 停机 */
+        /* 波32：watchpoint 命中异常值并请求停止——冻结第一现场后退出。 */
+        if (g_wp_stop_flag) {
+            fprintf(stderr, "[watch] STOP on anomaly cyc=%llu pc=%llx\n",
+                    (unsigned long long)e->cycles, (unsigned long long)e->pc);
+            armemu_watch_report_stop(e);
+            st_probe_dump_coverage();
+            armemu_watch_dump(e);
+            return -1;
+        }
         /* 时间片尾段（剩余预算 ≤ 单次派发最大链长）切回解释器逐条执行：
          * 块级派发只能整块退役，尾部若仍走 JIT 会越过 max_insns 边界，
          * 使同一预算下的快照与解释器基线不一致。JIT_CHAIN_BUDGET 个出口
@@ -7445,6 +7909,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                     }
                     st_exit_ring_dump(e, "fatal-jit", 0);
                     st_probe_dump_coverage();
+                    armemu_watch_dump(e);
                     return -1;
                 }
                 e->cycles += e->jit_chain_count;
@@ -7496,6 +7961,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                         e->last_err);
             st_exit_ring_dump(e, "fatal-illegal", 0);
             st_probe_dump_coverage();
+            armemu_watch_dump(e);
             return -1;
         }
         e->cycles++;
@@ -7532,5 +7998,6 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
         i++;
     }
     st_probe_dump_coverage();
+    armemu_watch_dump(e);
     return 1;                                  /* 时间片耗尽 */
 }

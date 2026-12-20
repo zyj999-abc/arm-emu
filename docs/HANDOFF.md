@@ -78,6 +78,33 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-21 · **波32：mem_write 区间 watchpoint + freelist 污染写入者抓捕**。
+  ① **工具（实测）**：`core/arm64.c` 新增 env 门控写点监视器——VA/PA 区间
+  （起止/掩码、最多 4 段）、PC/EL/宽度/数据/cycle 环形记录、异常值过滤、
+  值匹配触发、停止时寄存器+指令+内存第一现场、二进制环形 dump；单测 3 组。
+  ② **runF 决定性复现（实测）**：w31g 配置与 `runF.tee` 逐字节一致；抓到
+  fatal 写点 `cyc=4,090,167,241 pc=0xffffffc0082dbe90`（`str x22,[x23,#8]`，
+  release_pages 内联 list_add），store 语义与 VA→PA 翻译均正确 → 上游
+  page/LRU 生命周期不一致，非①译码/②落页。
+  ③ **runB 首写抓到（实测）**：`ARMEMU_ABORT_NOTE` 先解析
+  `cpu_slab=ffffff801fdc6080`，watchpoint 抓到 `stxp w9,x25,x3,[x4]`
+  （`kmem_cache_alloc+0x150`，pc=ffffffc00835c714）发布坏 freelist
+  `0x68265a3b7d1db016`；旧 object `x24=ffffff800494b3f0` 合法，其 +0x48
+  槽内容为该槽自身地址（VMA anon_vma_chain 自链形态）。
+  ④ **修复两个真实语义缺陷（实测+单测）**：本地独占监视器
+  （LDXP/STXP/LDXR/STXR 旧实现恒成功；现按 ARM 本地监视器语义，异常/ERET/
+  同址存储清除，默认开）＋ bit23=1 的 LDAR/STLR 族不再误落独占分支
+  （否则 stlrb 被跳过→早期 boot 死锁，已修）。
+  ⑤ **推进（实测）**：runGfix（w31g，--max 9e9）连续运行 guest **165.3s /
+  8,999,855,122 步**、runGfix2 到 **126.1s / 7.0e9 步**，两轮
+  `Oops|kernel BUG` 计数均 **0**（历史同配置死于 74.9s/112.5s）；
+  zygote 107.9s/140.4s 两次启动，随后约每 5–10s
+  running/restarting（crash buffer 转储），无内核 panic——死因由内核
+  元数据损坏转为 userspace 服务重启类。因存在轮次间非确定性，独占监视器
+  修复的因果性仍需更多复核（runB8 亦越过 46.2s 无 Oops）。
+  **zygote 仍未常驻**。
+  回归全绿（make check/boottest/android_check/stress RC=0，asm 52/52、
+  fpvec 1316/1316；Debian 归一化 239/239 行一致）。详见 L4B-STATUS §29。
 - 2026-12-20 · **波31：消除 32 位 zygote 依赖 + zygote 退出定性**。
   ① **32 位消除（实测）**：`ro.zygote=zygote64` + **分区级**
   `ro.vendor.product.cpu.abilist32=（空）/…64=arm64-v8a`；全局

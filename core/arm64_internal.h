@@ -36,6 +36,36 @@ static inline unsigned long long armemu_watch_va(void) {
  * 用于验证 exit_group(127)→0 规避（仅 test_core/诊断工具使用）。 */
 void armemu_selftest_prime_bad_exec(uint64_t cyc);
 
+/* ---------- 波32：mem_write 区间 watchpoint（元数据污染写入者抓捕） ----------
+ * 环境变量（进程内只读一次并缓存；armemu_watch_reset() 供单测重配）：
+ *   ARMEMU_WATCH_LO / ARMEMU_WATCH_HI   命中地址区间（含端点，VA 或 PA）；
+ *                      LO2..LO4/HI2..HI4 可选第 2..4 段
+ *   ARMEMU_WATCH_KIND=va|pa|both        匹配域，默认 both
+ *   ARMEMU_WATCH_MASK                   掩码模式：(addr & mask)==(lo & mask)
+ *   ARMEMU_WATCH_ANOM=ptr               仅记录「8 字节非规范指针值」的写
+ *                                      （val!=0 且 bits63:39 非全 1）
+ *   ARMEMU_WATCH_MIN                    异常过滤附加阈值（默认 0）
+ *   ARMEMU_WATCH_STOP=1                 首次命中异常值/值匹配时置停止标志
+ *   ARMEMU_WATCH_VAL / _VAL2 / _VAL_MASK 值匹配触发：写入值 & mask 等于
+ *                                      VAL（或 VAL2）时同样置停止标志
+ *   ARMEMU_WATCH_MAX / _PRINT / _OUT    环形容量 / 打印条数 / 二进制 dump
+ *   ARMEMU_ABORT_NOTE=1                 内核态非规范 FAR 中止且落在
+ *                                      kmem_cache_alloc[_bulk] 时，打印
+ *                                      tpidr_el1 + *(s) 偏移 + cpu_slab VA
+ *                                      + freelist 现值
+ * 记录字段语义见结构体；pc/el/bytes 为执行写指令的第一现场。 */
+struct armemu_watch_rec {
+    uint64_t cyc, pc, va, pa, val;
+    uint8_t el, bytes;
+};
+int armemu_watch_active(void);
+uint32_t armemu_watch_count(void);
+const struct armemu_watch_rec *armemu_watch_at(uint32_t idx);
+uint32_t armemu_watch_anomaly(uint64_t *cyc, uint64_t *pc, uint64_t *val);
+void armemu_watch_dump(emu64 *e);
+void armemu_watch_report_stop(emu64 *e);
+void armemu_watch_reset(void);
+
 typedef int (*armemu_mmio_rd_fn)(uint64_t offset, int bytes, uint64_t *val, void *user);
 typedef int (*armemu_mmio_wr_fn)(uint64_t offset, int bytes, uint64_t val, void *user);
 
@@ -164,7 +194,15 @@ struct emu64 {
     int32_t  jit_last_exit;     /* 最后经过的出口号（全局 exits 下标），-1=无 */
     uint8_t  jit_fault;         /* 翻译块内访存/注入异常，需回解释器 */
     uint8_t  jit_smc;           /* 翻译块内 store 触发了 SMC 失效 */
-    uint64_t jit_seq;           /* 失效序号：SMC/IC flush 自增，供 store helper 判定 */
+    uint64_t jit_seq;       /* 失效序号：SMC/IC flush 自增，供 store helper 判定 */
+
+    /* 波32：本地独占监视器（LDXR/LDXP → STXR/STXP）。ARM 语义：异常入口 /
+     * ERET 清除；对被监视地址的存储清除；STXR/STXP 仅在监视有效且地址/
+     * 尺寸匹配时成功。旧实现恒成功，与架构语义存在分歧（是否为本波动
+     * freelist 污染根因未证实，见 L4B-STATUS §29）。 */
+    uint64_t excl_addr;
+    uint32_t excl_size;
+    uint8_t  excl_valid;
 };
 
 #endif

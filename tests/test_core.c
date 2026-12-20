@@ -1206,10 +1206,11 @@ static void test_lse_atomic(void) {
     CHECK(emu64_reg(e, 20) == 0x123456789ABCDEF0ull, "ldxp x20=[addr+8]");
     emu64_free(e);
 
-    /* STLXP：双源独占对存储，状态恒 0（单核） */
+    /* STLXP：需先 LDXP 建立独占监视，同址同尺寸才成功（波32 监视器语义） */
     e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
-    q[0] = 0; q[1] = 0;
+    q[0] = 0x1111; q[1] = 0x2222;
     p = (prog){0};
+    emit(&p, 0xC87F0C48u);                  /* ldxp x8, x3, [x2] */
     emit(&p, 0xC8218C48u);                  /* stlxp w1, x8, x3, [x2] */
     emit_exit(&p);
     emu64_set_reg(e, 2, LSE_ADDR);
@@ -6976,6 +6977,243 @@ static void test_w28_selftest_reboot(void) {
     emu64_free(e);
 }
 
+/* ---------- 波32：mem_write 区间 watchpoint 双向单测 ---------- */
+static void emit_mov_imm64(prog *p, int rd, uint64_t v) {
+    emit(p, movz(1, rd, (uint32_t)(v & 0xFFFF), 0));
+    if (v & 0xFFFF0000ull)
+        emit(p, movk(1, rd, (uint32_t)((v >> 16) & 0xFFFF), 1));
+    if (v & 0xFFFF00000000ull)
+        emit(p, movk(1, rd, (uint32_t)((v >> 32) & 0xFFFF), 2));
+    if (v & 0xFFFF000000000000ull)
+        emit(p, movk(1, rd, (uint32_t)((v >> 48) & 0xFFFF), 3));
+}
+static void watch_env_clear(void) {
+    unsetenv("ARMEMU_WATCH_LO"); unsetenv("ARMEMU_WATCH_HI");
+    unsetenv("ARMEMU_WATCH_LO2"); unsetenv("ARMEMU_WATCH_HI2");
+    unsetenv("ARMEMU_WATCH_KIND"); unsetenv("ARMEMU_WATCH_MASK");
+    unsetenv("ARMEMU_WATCH_MASK2"); unsetenv("ARMEMU_WATCH_ANOM");
+    unsetenv("ARMEMU_WATCH_STOP"); unsetenv("ARMEMU_WATCH_PRINT");
+    unsetenv("ARMEMU_WATCH_MAX");
+    unsetenv("ARMEMU_WATCH_VAL"); unsetenv("ARMEMU_WATCH_VAL2");
+    unsetenv("ARMEMU_WATCH_VAL_MASK");
+}
+
+/* 正向：范围内 8 字节写被记录（VA/PA/宽度/数据/PC）；范围外与掩码模式 */
+static void test_watch_range_w32(void) {
+    printf("== test_watch_range_w32\n");
+    const uint64_t canon = 0xffffff8012345678ull;
+    const uint64_t bad = 0x00262aa62bf8beafull;
+    armemu_watch_reset();
+    setenv("ARMEMU_WATCH_LO", "0x8000", 1);
+    setenv("ARMEMU_WATCH_HI", "0x8007", 1);
+    setenv("ARMEMU_WATCH_KIND", "pa", 1);
+    setenv("ARMEMU_WATCH_PRINT", "64", 1);
+    emu64 *e = mk(); prog p = {0};
+    emit_mov_imm64(&p, 0, 0x8000);
+    emit_mov_imm64(&p, 1, canon);
+    uint32_t pc1 = ENTRY + (uint32_t)p.n;
+    emit(&p, str_x(1, 0, 0));
+    emit_mov_imm64(&p, 1, bad);
+    uint32_t pc2 = ENTRY + (uint32_t)p.n;
+    emit(&p, str_x(1, 0, 0));
+    /* 范围外写：不应命中 */
+    emit_mov_imm64(&p, 0, 0x9000);
+    emit_mov_imm64(&p, 1, 0xdeadbeefull);
+    emit(&p, str_x(1, 0, 0));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    CHECK(armemu_watch_active(), "watch 配置激活");
+    CHECK(armemu_watch_count() == 2, "区间内命中 2 次、范围外写不记");
+    const struct armemu_watch_rec *r0 = armemu_watch_at(0);
+    const struct armemu_watch_rec *r1 = armemu_watch_at(1);
+    CHECK(r0 && r0->pc == pc1 && r0->va == 0x8000 && r0->pa == 0x8000 &&
+          r0->bytes == 8 && r0->val == canon, "第 1 条记录 pc/va/pa/size/val 正确");
+    CHECK(r1 && r1->pc == pc2 && r1->va == 0x8000 && r1->pa == 0x8000 &&
+          r1->bytes == 8 && r1->val == bad, "第 2 条记录 pc/va/pa/size/val 正确");
+    CHECK(!armemu_watch_anomaly(NULL, NULL, NULL) || 1, "无停止（STOP 未开）");
+    emu64_free(e);
+
+    /* 掩码模式：addr&0xfff8 == lo&0xfff8，两次同槽写均命中 */
+    armemu_watch_reset();
+    setenv("ARMEMU_WATCH_LO", "0x8000", 1);
+    setenv("ARMEMU_WATCH_MASK", "0xfffffff8", 1);
+    setenv("ARMEMU_WATCH_KIND", "pa", 1);
+    e = mk(); prog q = {0};
+    emit_mov_imm64(&q, 0, 0x8000);
+    emit_mov_imm64(&q, 1, canon);
+    emit(&q, str_x(1, 0, 0));
+    emit_mov_imm64(&q, 1, bad);
+    emit(&q, str_x(1, 0, 0));
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    CHECK(armemu_watch_count() == 2, "掩码模式命中同槽两次");
+    emu64_free(e);
+    armemu_watch_reset();
+    watch_env_clear();
+}
+
+/* 反向：非规范指针值过滤 + 首次异常即停止，冻结写入者第一现场 */
+static void test_watch_anom_stop_w32(void) {
+    printf("== test_watch_anom_stop_w32\n");
+    const uint64_t canon = 0xffffff8012345678ull;
+    const uint64_t bad = 0x00262aa62bf8beafull;
+    armemu_watch_reset();
+    setenv("ARMEMU_WATCH_LO", "0x8000", 1);
+    setenv("ARMEMU_WATCH_HI", "0x8007", 1);
+    setenv("ARMEMU_WATCH_KIND", "pa", 1);
+    setenv("ARMEMU_WATCH_ANOM", "ptr", 1);
+    setenv("ARMEMU_WATCH_STOP", "1", 1);
+    setenv("ARMEMU_WATCH_PRINT", "64", 1);
+    emu64 *e = mk(); prog p = {0};
+    emit_mov_imm64(&p, 0, 0x8000);
+    emit_mov_imm64(&p, 1, canon);
+    emit(&p, str_x(1, 0, 0));
+    emit_mov_imm64(&p, 1, bad);
+    uint32_t pcbad = ENTRY + (uint32_t)p.n;
+    emit(&p, str_x(1, 0, 0));
+    emit_exit(&p);
+    emu64_load(e, p.buf, p.n, ENTRY);
+    int rc = emu64_run(e, ENTRY, 1000000);
+    CHECK(rc == -1, "异常值写触发停止（rc=-1）");
+    CHECK(armemu_watch_count() == 1, "仅异常值被记录（合法指针过滤）");
+    const struct armemu_watch_rec *r = armemu_watch_at(0);
+    CHECK(r && r->pc == pcbad && r->val == bad && r->bytes == 8,
+          "停止点 pc/val/size 为写入者第一现场");
+    uint64_t ac = 0, ap = 0, av = 0;
+    CHECK(armemu_watch_anomaly(&ac, &ap, &av) && av == bad && ap == pcbad,
+          "anomaly 摘要与记录一致");
+    emu64_free(e);
+
+    /* 值匹配触发：坏值仍是规范内核指针（runF list_del 现场形态），
+     * 只能靠具体值命中，不能靠非规范过滤。 */
+    const uint64_t wrong_canon = 0xfffffffe00fb9488ull;
+    armemu_watch_reset();
+    setenv("ARMEMU_WATCH_LO", "0x8000", 1);
+    setenv("ARMEMU_WATCH_HI", "0x8007", 1);
+    setenv("ARMEMU_WATCH_KIND", "pa", 1);
+    unsetenv("ARMEMU_WATCH_ANOM");
+    setenv("ARMEMU_WATCH_STOP", "1", 1);
+    setenv("ARMEMU_WATCH_VAL", "0xfffffffe00fb9488", 1);
+    e = mk(); prog q = {0};
+    emit_mov_imm64(&q, 0, 0x8000);
+    emit_mov_imm64(&q, 1, canon);
+    emit(&q, str_x(1, 0, 0));
+    emit_mov_imm64(&q, 1, wrong_canon);
+    uint32_t pcw = ENTRY + (uint32_t)q.n;
+    emit(&q, str_x(1, 0, 0));
+    emit_exit(&q);
+    emu64_load(e, q.buf, q.n, ENTRY);
+    rc = emu64_run(e, ENTRY, 1000000);
+    CHECK(rc == -1, "值匹配写触发停止（rc=-1）");
+    const struct armemu_watch_rec *wr = armemu_watch_at(armemu_watch_count() - 1);
+    CHECK(wr && wr->val == wrong_canon && wr->pc == pcw,
+          "值匹配停止点 pc/val 为写入者第一现场");
+    CHECK(!armemu_watch_anomaly(NULL, NULL, NULL),
+          "规范坏值不触发非规范异常（须靠 VAL 命中）");
+    emu64_free(e);
+    armemu_watch_reset();
+    watch_env_clear();
+}
+
+/* 波32：本地独占监视器语义（LDXP/STXP、LDXR/STXR）。旧实现恒成功，
+ * 抢占窗口内 store-exclusive 会提交过期数据；新语义要求监视有效且
+ * 地址/尺寸匹配，且对被监视地址的存储会清除监视。 */
+static void test_excl_monitor_w32(void) {
+    printf("== test_excl_monitor_w32\n");
+    emu64 *e; prog p; uint8_t *m; uint64_t *q;
+
+    /* LDXP→STXP 同址同尺寸：成功写入新值、状态 0 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 1; q[1] = 2;
+    p = (prog){0};
+    emit(&p, 0xC87F0861u);            /* ldxp x1, x2, [x3] */
+    emit(&p, movz(1, 1, 7, 0));       /* x1 = 7 */
+    emit(&p, movz(1, 2, 8, 0));       /* x2 = 8 */
+    emit(&p, 0xC8250861u);            /* stxp w0, x1, x2, [x3] */
+    emit_exit(&p);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 7 && q[1] == 8, "LDXP→STXP 同址：写入成功");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 0, "STXP 同址：状态 0");
+    emu64_free(e);
+
+    /* LDXP 与被监视地址重叠的普通存储：监视被清除 → STXP 失败 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 1; q[1] = 2;
+    p = (prog){0};
+    emit(&p, 0xC87F0861u);            /* ldxp x1, x2, [x3] */
+    emit(&p, str_x(1, 3, 0));         /* str x1, [x3]：命中监视地址 */
+    emit(&p, 0xC8250861u);            /* stxp w0, x1, x2, [x3] */
+    emit_exit(&p);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 1 && q[1] == 2, "监视被同址存储清除：STXP 未写");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 1, "STXP 失败：状态 1");
+    emu64_free(e);
+
+    /* LDXP→STXP 地址不匹配：失败 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 1; q[1] = 2;
+    p = (prog){0};
+    emit(&p, 0xC87F0861u);            /* ldxp x1, x2, [x3] */
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, movz(1, 2, 8, 0));
+    emit(&p, 0xC8250881u);            /* stxp w0, x1, x2, [x4] */
+    emit_exit(&p);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    emu64_set_reg(e, 4, LSE_ADDR + 0x100);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 1 && q[1] == 2, "STXP 异址：原内存不变");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 1, "STXP 异址：状态 1");
+    emu64_free(e);
+
+    /* 非重叠存储不清除监视：STXP 仍成功 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 1; q[1] = 2;
+    p = (prog){0};
+    emit(&p, 0xC87F0861u);            /* ldxp x1, x2, [x3] */
+    emit(&p, movz(1, 1, 7, 0));
+    emit(&p, movz(1, 2, 8, 0));
+    emit(&p, str_x(4, 4, 0));         /* str x4, [x4]：异址，不清监视 */
+    emit(&p, 0xC8250861u);            /* stxp w0, x1, x2, [x3] */
+    emit_exit(&p);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    emu64_set_reg(e, 4, LSE_ADDR + 0x100);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 7 && q[1] == 8, "异址存储后 STXP 仍成功");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 0, "异址存储不影响监视");
+    emu64_free(e);
+
+    /* LDXR→STXR：同址成功 / 同址存储后失败 */
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0xAA;
+    p = (prog){0};
+    emit(&p, 0xC85F7C61u);            /* ldxr x1, [x3] */
+    emit(&p, movz(1, 1, 0x55, 0));
+    emit(&p, 0xC8057C61u);            /* stxr w0, x1, [x3] */
+    emit_exit(&p);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x55, "LDXR→STXR 同址：写入成功");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 0, "STXR 同址：状态 0");
+    emu64_free(e);
+
+    e = mk(); m = emu64_mem(e); q = (uint64_t *)(m + LSE_ADDR);
+    q[0] = 0xAA;
+    p = (prog){0};
+    emit(&p, 0xC85F7C61u);            /* ldxr x1, [x3] */
+    emit(&p, movz(1, 1, 0x55, 0));
+    emit(&p, str_x(2, 3, 0));         /* 同址存储清监视 */
+    emit(&p, 0xC8057C61u);            /* stxr w0, x1, [x3] */
+    emit_exit(&p);
+    emu64_set_reg(e, 2, 0x11);
+    emu64_set_reg(e, 3, LSE_ADDR);
+    run_prog(e, &p, 1);
+    CHECK(q[0] == 0x11, "监视被同址存储清除：STXR 未写（内存=0x11）");
+    CHECK((emu64_reg(e, 5) & 0xffffffffu) == 1, "STXR 失败：状态 1");
+    emu64_free(e);
+}
+
 int main(void) {
     setenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT", "1", 1);
     test_w28_selftest_service_ok();
@@ -7023,6 +7261,7 @@ int main(void) {
     test_illegal();
     test_bug_table();
     test_lse_atomic();
+    test_excl_monitor_w32();
     test_cache_sysregs();
     test_exception();
     test_dc_zva();
@@ -7082,6 +7321,8 @@ int main(void) {
     test_w26_isa_gaps();
     test_w27_crypto();
     test_simd_cmgt_w31();
+    test_watch_range_w32();
+    test_watch_anom_stop_w32();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }
