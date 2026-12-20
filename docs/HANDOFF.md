@@ -2,7 +2,16 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-19（**波26：FCSEL 及 init 路径剩余 ISA 缺口推进**——实现
+> 最近更新：2026-12-20（**波31：消除 32 位 zygote 依赖 + zygote 退出定性**——
+> ①`ro.zygote=zygote64`＋分区级 `ro.vendor.product.cpu.abilist*`（全局直写被
+> SELinux 拒）实测合成 `ro.product.cpu.abilist=arm64-v8a`、无 32 位 secondary；
+> ②zygote ~9s 死因定性为内核 SLUB/maple 元数据损坏→Oops（runG pid207
+> `kmem_cache_alloc_bulk+0xcc`，坏指针 `0x00262aa62bf8beaf`），与 §22.5 未结
+> 污染同源、根因未定，**常驻未达成**；③顺带修复 CMGT/CMGE 寄存器版缺失与
+> `.2d` 掩码移位 UB，补 `test_simd_cmgt_w31`；④回归 make check/boottest/
+> android_check/stress RC=0（fpvec 1316/1316）、Debian 归一化串口一致。
+> 详见 L4B-STATUS §28。）
+> 前一轮 2026-12-19（**波26：FCSEL 及 init 路径剩余 ISA 缺口推进**——实现
 > `FCSEL`（含 cond/NZCV）与扫描清单其余缺口族：`UCVTF`（标量 FP-lane）、
 > `FMAX/FMIN`、`UADDW/UADDW2`、`CMHI`、`UQSUB`（含 FPSR.QC）、`CMTST`、
 > `NEG(vector)`、`LD2/LD3/LD4/ST2/ST3/ST4`、`LDADD/LDADDA/LDADDL/LDADDAL`；
@@ -69,6 +78,28 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-20 · **波31：消除 32 位 zygote 依赖 + zygote 退出定性**。
+  ① **32 位消除（实测）**：`ro.zygote=zygote64` + **分区级**
+  `ro.vendor.product.cpu.abilist32=（空）/…64=arm64-v8a`；全局
+  `ro.product.cpu.abilist*` 直写被 SELinux 拒（`build/w31/runB.log`
+  L273–278），分区级属性无拒绝并被 init 合成。runE 实测
+  `ARMEMU_PROP z=zygote64 al=[arm64-v8a] al32=[U] al64=[arm64-v8a]`，
+  全量串口 `app_process32`/`zygote_secondary` 计数为 0。
+  ② **zygote 死因定性（实测）**：内核 SLUB/maple 元数据损坏 → Oops。
+  runG pid207（comm=`app_process64`）在 munmap→mas_preallocate→
+  `kmem_cache_alloc_bulk+0xcc` 读非规范 freelist `0x00262aa62bf8beaf`
+  → `Kernel panic`（`build/w31/runG.tee` L599–645）。与 §22.5 未结污染
+  同源；根因未定。`oops=warn`/减载（disable_gl_preload、usejit=false）
+  均不能规避（runD/runH）。**常驻未达成**。
+  ③ **顺带修复的真实缺陷**：AdvSIMD CMGT/CMGE 寄存器版缺失（EL0 undef，
+  `cmgt v0.2d=0x4EE33400`，runD.err 7 次）；CMHI/CMGT/CMTST `.2d` 掩码
+  `1ull<<64` UB 致结果恒 0。补 `test_simd_cmgt_w31`（5 项）。
+  ④ **诊断设施**：`ARMEMU_EXIT_RING` 环形 syscall + app_process 窗口
+  dump、EL0 undef 第一现场、`boot_android_run.py --tee`、vendor CIL 允许
+  init exec logcat（环境旁路）。
+  ⑤ **回归**：make check/boottest/android_check/stress RC=0（asm 52/52、
+  fpvec 1316/1316、memguard 0）；Debian `--jit 0 --max 2e9` rc=0 err=0、
+  serial_sha256 与基线同 hash、归一化 239/240。详见 L4B-STATUS §28。
 - 2026-12-19 · **波25：清除 ueventd spurious-fault 活锁（模拟器 AT/PAR 缺失）**。
   ① **第一现场**：`build/w25-fault.err` L17-L19——`cyc=2175029097 ec=25(FSC=0x04)
   far=fffead242fcb8bbf elr=ffffffc00835e498(kmem_cache_alloc_bulk+0xcc) esr=96000004`，

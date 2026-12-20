@@ -2924,6 +2924,79 @@ static void test_simd_fmov_cnt(void) {
     emu64_free(e);
 }
 
+static void test_simd_cmgt_w31(void) {
+    printf("== test_simd_cmgt_w31\n");
+    /* 波31：Android zygote 实测未实现编码 cmgt v0.2d,v0.2d,v3.2d=0x4EE33400
+     * （build/w31/runD.err）→ EL0 undef 注入 SIGILL。此处覆盖有符号寄存器版
+     * CMGT/CMGE 的 B/H/S/D 与反向用例。clang 基准：
+     *   cmgt v0.2d,v0.2d,v3.2d=0x4EE33400；cmge v0.16b,v1.16b,v2.16b=0x4E223C20 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x8100, 0));          /* x1 = 暂存基址 */
+
+    /* A：cmgt .16b，1 > -1 → 全 FF */
+    emit(&p, movz(0, 0, 0x0001, 0));          /* w0 = 1 */
+    emit(&p, 0x4E010C00u);                    /* dup v0.16b, w0 */
+    emit(&p, movz(0, 0, 0x00FF, 0));          /* w0 = 0xFF（字节 -1） */
+    emit(&p, 0x4E010C01u);                    /* dup v1.16b, w0 */
+    emit(&p, 0x4E213402u);                    /* cmgt v2.16b, v0.16b, v1.16b */
+    emit(&p, 0x3C800022u);                    /* stur q2, [x1] */
+    emit(&p, ldr_x(5, 1, 0));
+    emit(&p, ldr_x(6, 1, 8));
+
+    /* B：同值 cmgt → 全 0（严格大于）；cmge → 全 FF（>=） */
+    emit(&p, 0x4E203400u);                    /* cmgt v0.16b, v0.16b, v0.16b */
+    emit(&p, 0x3C800020u);                    /* stur q0, [x1] */
+    emit(&p, ldr_x(20, 1, 0));
+    emit(&p, ldr_x(21, 1, 8));
+    emit(&p, 0x4E203C00u);                    /* cmge v0.16b, v0.16b, v0.16b */
+    emit(&p, 0x3C800020u);                    /* stur q0, [x1] */
+    emit(&p, ldr_x(22, 1, 0));
+    emit(&p, ldr_x(23, 1, 8));
+
+    /* C：cmgt .2d，[-1,2] > [-2,1] 逐 lane → 全 FF */
+    emit(&p, movz(1, 7, 0xFFFF, 0));          /* x7 = -1 */
+    emit(&p, movk(1, 7, 0xFFFF, 1));
+    emit(&p, movk(1, 7, 0xFFFF, 2));
+    emit(&p, movk(1, 7, 0xFFFF, 3));
+    emit(&p, str_x(7, 1, 16));                /* [x1+16] = -1 */
+    emit(&p, movz(1, 8, 0x0002, 0));
+    emit(&p, str_x(8, 1, 24));                /* [x1+24] = 2 */
+    emit(&p, 0x3DC00420u);                    /* ldr q0, [x1, #16] */
+    emit(&p, movz(1, 9, 0xFFFE, 0));          /* x9 = -2 */
+    emit(&p, movk(1, 9, 0xFFFF, 1));
+    emit(&p, movk(1, 9, 0xFFFF, 2));
+    emit(&p, movk(1, 9, 0xFFFF, 3));
+    emit(&p, str_x(9, 1, 32));
+    emit(&p, movz(1, 10, 0x0001, 0));
+    emit(&p, str_x(10, 1, 40));
+    emit(&p, 0x3DC00821u);                    /* ldr q1, [x1, #32] */
+    emit(&p, 0x4EE13403u);                    /* cmgt v3.2d, v0.2d, v1.2d */
+    emit(&p, 0x3C800023u);                    /* stur q3, [x1] */
+    emit(&p, ldr_x(11, 1, 0));
+    emit(&p, ldr_x(12, 1, 8));
+
+    /* D：cmhi .2d（无符号 >），覆盖 mask 位移 64 UB 修复：
+     * lane0 0xFFFF…FF(-1) > 0xFFFF…FE(-2)，lane1 2 > 1 → 全 FF */
+    emit(&p, 0x6EE13404u);                    /* cmhi v4.2d, v0.2d, v1.2d */
+    emit(&p, 0x3C840024u);                    /* stur q4, [x1, #64] */
+    emit(&p, ldr_x(24, 1, 64));
+    emit(&p, ldr_x(25, 1, 72));
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+        CHECK(emu64_reg(e, 5) == ~0ull && emu64_reg(e, 6) == ~0ull,
+          "cmgt v2.16b(1) , v1.16b(-1)：有符号 1 > -1 → 全 1");
+    CHECK(emu64_reg(e, 20) == 0 && emu64_reg(e, 21) == 0,
+          "cmgt v0.16b,v0.16b：同值不满足严格大于 → 全 0");
+    CHECK(emu64_reg(e, 22) == ~0ull && emu64_reg(e, 23) == ~0ull,
+          "cmge v0.16b,v0.16b：同值满足 >= → 全 1");
+    CHECK(emu64_reg(e, 11) == ~0ull && emu64_reg(e, 12) == ~0ull,
+          "cmgt v3.2d：[-1,2] > [-2,1] → 全 1（含 .2d）");
+    CHECK(emu64_reg(e, 24) == ~0ull && emu64_reg(e, 25) == ~0ull,
+          "cmhi v4.2d：无符号 .2d → 全 1（mask 位移修复）");
+    emu64_free(e);
+}
+
 static void test_simd_movi(void) {
     printf("== test_simd_movi\n");
     /* r35：busybox memset 停点 movi v31.4s,#0=0x4F00041F（clang 编码对拍）。
@@ -7008,6 +7081,7 @@ int main(void) {
     test_simd_ldst_post();
     test_w26_isa_gaps();
     test_w27_crypto();
+    test_simd_cmgt_w31();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

@@ -5,6 +5,9 @@
 # 由 vendor_init 读取，SELinux 亦拒绝写 vold_status_prop/odsign_prop/default_prop
 # （实测 AVC denied，见 build/w30/fix-run.log L272-278）。故改由本 rc 在
 # boot 事件（class_start core/hal 之后）直接拉起 zygote，先把进程跑起来。
+#
+# 波31：ro.zygote=zygote64 后只启动主 zygote（不再 start zygote_secondary）；
+# 并打印实际生效的属性、在 zygote 状态变化时导出 logcat/tombstone 现场。
 
 on early-init
     write /dev/kmsg "ARMEMU_ENV early-init reached\n"
@@ -17,10 +20,26 @@ on post-fs-data
     write /dev/kmsg "ARMEMU_ENV post-fs-data reached\n"
 
 on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.product.cpu.abilist32:-U}] al64=[${ro.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
     write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    # 波31：把 crash buffer 实时转发到 kmsg（exec_background 子进程 stdout 走
+    # LOG_KLOG），补上串口看不到 logcat 的盲区。前后 marker 用于确认命令执行。
+    write /dev/kmsg "ARMEMU_LOGCAT tap begin\n"
+    exec_background - root root -- /system/bin/logcat -b crash
+    exec_background - root root -- /system/bin/logcat -b all -d -t 200
+    write /dev/kmsg "ARMEMU_LOGCAT tap end\n"
     start netd
     start statsd
     start zygote
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d
+    exec_background - root root -- /system/bin/logcat -b main -d -t 800
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
 
 on property:sys.boot_completed=1
     write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

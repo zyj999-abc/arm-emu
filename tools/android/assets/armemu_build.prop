@@ -1,4 +1,8 @@
 # arm-emu environment defaults (self-built vendor, not GSI)
-# 选 zygote64：本机内核/模拟器不支持 AArch32（app_process32 execve 失败），
-# 64_32 组合会因 zygote_secondary 退出触发 onrestart 反复重启主 zygote。
+# 波31：本机内核/模拟器不支持 AArch32。实测（build/w31/runB.log L272-280）：
+# vendor build.prop 里直接写全局 ro.product.cpu.abilist* 会被 vendor_init 域
+# SELinux 拒绝（build_prop 只读）；分区级 ro.vendor.product.cpu.abilist*
+# 无拒绝（init 的 PropertyLoadBootDefaults 会按 source 优先级合成全局值）。
 ro.zygote=zygote64
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a

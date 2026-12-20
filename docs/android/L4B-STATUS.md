@@ -2382,3 +2382,192 @@ neverallow 限制其它 domain；实测 AVC denied（`build/w30/fix-run.log` L27
 - JIT 长跑（Android、--jit 1）在本波出现长时间不推进（指令预算疑似在
   异常注入路径未被推进），已弃用该路径，改用 jit0；JIT 缺陷单列为欠账。
 - 32 位 ABI/AArch32 仍缺失（结构性）：`app_process32` execve 失败 status 127。
+
+## 28. 波31：32 位 zygote 依赖消除与 zygote 退出定性（本波）
+
+### 28.1 结论（先定性）
+
+- **【实测】32 位 zygote 依赖已按 init 实际读取路径消除**：`ro.zygote=zygote64`
+  使 init 只导入 `/system/etc/init/hw/init.zygote64.rc`（其中**没有**
+  `zygote_secondary` 服务定义）；同时用 init 真正读取的**分区级**属性
+  `ro.vendor.product.cpu.abilist32=/64=arm64-v8a` 把全局
+  `ro.product.cpu.abilist` 合成成纯 64 位。自建 vendor rc 只 `start zygote`，
+  不再显式拉起 secondary。runE 全量串口 `grep -c app_process32`＝0、
+  `grep -c zygote_secondary`＝0。
+- **【实测】「9s 退出」的直接现场＝内核 SLUB/maple 元数据损坏引发的 Oops**：
+  运行 G（fix 后库）中第二个 zygote（pid 207、comm=`app_process64`）在
+  guest 112.507s 于 `munmap → do_mas_align_munmap → mas_preallocate →
+  kmem_cache_alloc_bulk+0xcc` 读到非规范 freelist 指针
+  `0x00262aa62bf8beaf`，内核 `Oops` 后 `panic_on_oops=1` 停机
+  （`build/w31/runG.tee` L599/L612/L615/L631/L645）。即死因不是「等待
+  servicemanager/binder/HWC 超时」，也不是「logcat 采集导致看不到错误」，
+  而是高分配 churn（ART preload 的 mmap/munmap）触发内核对象元数据破坏。
+- **【实测】该类损坏与 §22.5 未结的 SLUB freelist 污染同源**；本波在多组
+  配置/时刻复现（B/C 46.2s `kmem_cache_alloc` Oops、F 74.96s
+  `list_del corruption` + `[armemu] kernel BUG()`、G 112.5s 上述 Oops），
+  根因（模拟器访存/ISA 缺陷或 guest 内核竞态）**仍未定位**，不做「已修复」
+  表述。`oops=warn` 与该损坏的规避在本轮 **D 实验证明无效**
+  （命令行含 `oops=warn` 仍 `Kernel panic`，见 §28.3）。
+- **【实测】本轮修复了两个真实 ISA 缺陷**（均与 Android 路径相关、补单测）：
+  ① AdvSIMD **CMGT/CMGE 寄存器版**（有符号向量比较）此前完全缺失，EL0
+  执行即注入 SIGILL（`cmgt v0.2d,v0.2d,v3.2d=0x4EE33400`，runD.err
+  实测 7 次不同 PC）；② CMHI/CMGT/CMTST 的 `.2d` 结果掩码
+  `(1ull << (8*lb)) - 1` 在 `lb=8` 时为 **移位 64 UB**（x86 上恒 0），
+  导致所有 `.2d` 比较结果被清零。CMGT 修复**不是** zygote 死因（G 修复后
+  仍死），但属确定性缺陷，一并收口。
+- **【实测】zygote 仍非常驻**：精确阻塞＝上述内核元数据损坏；runE/runG 中
+  zygote 两次启动均在 ~7–9s 内被夺命（一次为 Oops/panic，一次为 init 收尸
+  的故障类死亡）。降低运行时强度（`ro.zygote.disable_gl_preload=true`、
+  `dalvik.vm.usejit=false`、dex2oat Xmx 减半）的 runH 仍在 56.07s 以另一
+  种 Oops 早死，说明该损坏对分配历史敏感、无法靠减载稳定规避。
+
+### 28.2 32 位依赖消除：属性机制核实（实测）
+
+init 读取链路核实（AOSP `PropertyLoadBootDefaults()` +
+`kAbilistSources`，Android 14）：全局 `ro.product.cpu.abilist*` 由
+**分区级** `ro.<source>.product.cpu.abilist{32,64}` 按 source 优先级合成，
+不是直接读全局名。
+
+| 手段 | 结果 | 证据 |
+|---|---|---|
+| vendor build.prop 写全局 `ro.product.cpu.abilist*` | **被 SELinux 拒绝**（`vendor_init` 域对 `build_prop` 只读） | `build/w31/runB.log` L273–278 AVC denied ×4 |
+| vendor build.prop 写 `ro.vendor.product.cpu.abilist32=`（空）/`…64=arm64-v8a` | **接受、无 AVC**，并被合成为全局值 | 同上（无对应 denial）；runE `ARMEMU_PROP` |
+| `ro.zygote=zygote64` | 接受；init.rc L12 只 import `init.zygote64.rc` | runE `ARMEMU_PROP z=zygote64` |
+
+runE 实测生效值（`build/w31/runE.log` L550）：
+`ARMEMU_PROP z=zygote64 al=[arm64-v8a] al32=[U] al64=[arm64-v8a] abi=arm64-v8a`
+（`al32=[U]` 表示 `${…:-U}` 展开命中空值，即 32 位列表为空。）
+
+**效果**：`ro.zygote=zygote64` → 无 `zygote_secondary` 服务；force rc 仅
+`start zygote`；abilist 不含 32 位 ABI → 组件不会选择 32 位路径。
+
+**影响面/欠账（结构性）**：本机内核/模拟器 **不支持 AArch32**
+（`id_aa64pfr0.EL0=1`，32 位 ELF execve ENOEXEC/127）。本次为**配置规避**，
+只保证 zygote/ABI 选择不引用 32 位；若系统内出现必须执行的 32 位二进制
+（如 `boringssl_self_test32`，已由空 abilist32 门控不再触发）仍会失败。
+按任务要求列为结构性缺口，未实现 AArch32 最小支持。
+
+### 28.3 zygote 退出取证（实测）
+
+**runE（未修 CMGT 库；zygote 成功走到启动）**：
+- L551 `[91.761548] ARMEMU_ENV forcing zygote start`；
+- L582 `[101.135919] init: Command 'restart audioserver' action=onrestart
+  (<Service 'zygote' onrestart>:4)` → 首个 zygote ~9.4s 后被收尸；
+- L610 `[109.590691] started service 'zygote' has pid 219`，L619
+  `[113.702328] ARMEMU_ZYGOTE running`（本波新增属性触发器首次生效）；
+  该次存活至预算结束（~9s+，未见第二次 onrestart）。
+- 两轮 zygote 死亡均未出现 `exited with status` / `received signal` 行；
+  stderr 环形缓冲（`build/w31/runE.err`）在 zygote 窗口内**只有** init 的
+  `kill(pid, SIGKILL)`（nr=129）与常规子进程 exit_group，**没有** tgkill/
+  tkill 的 SIGABRT/SIGSEGV/SIGILL（4/6/11）记录 → 死因指向**内核故障投递
+  （如数据中止）而非 libc abort/正常退出**。
+
+**runG（已修 CMGT；决定性现场）**：
+- pid 207 = 第二 zygote（`Comm: app_process64`），在 preload 的
+  mmap/munmap 高峰触发内核 Oops（详见 §28.1），坏指针
+  `x10=0x00262aa62bf8beaf`；调用链 `__arm64_sys_munmap ← do_mas_align_munmap
+  ← __split_vma ← __vma_adjust ← mas_preallocate ← mas_alloc_nodes ←
+  kmem_cache_alloc_bulk`（`build/w31/runG.tee` L599–645）。
+- 同根源更早/其他形态：`build/w31/runB.log` L375（46.2s，servicemanager，
+  vm_area_dup/kmem_cache_alloc）、`runF.tee` L404（74.96s
+  `list_del corruption` + 模拟器 `[armemu] kernel BUG()`）、`runD`（91.5s，
+  kmem_cache_alloc_bulk）。
+
+**logcat 不可见是症状不是原因**：本波新增 kmsg 转发旁路（vendor CIL 允许
+init `exec_background /system/bin/logcat` 并借 `dumpstate` 域读 logd；见
+§28.4/§28.7），但 zygote 的真正死因是内核异常，logcat 本就无记录；此前
+「串口看不到」曾误导为运行时 Java 崩溃。
+
+**定性与置信度**：
+- 【实测】zygote 死于内核态异常/元数据损坏（G 的 Oops 现场直接、E 的
+  syscall 侧证）。
+- 【推断】损坏发生在 emulator 访存或 guest 内核分配路径；根因未定，需按
+  §22.5 的「可复现化 + `ARMEMU_WATCH_VA` 抓写入者」继续（见 §28.6）。
+
+### 28.4 修复内容（diff 摘要）
+
+**core/arm64.c（NEON，真实缺陷）**：
+1. `nf_t` 新增 `NF_CMGT`；`neon_decode()` 增加两个门
+   （`&0xBF20FC00 == 0x0E203400`（CMGT 有符号）/`==0x0E203C00`（CMGE
+   有符号）），clang 编码基准：`cmgt v0.2d,v0.2d,v3.2d=0x4EE33400`、
+   `cmge v0.16b,v1.16b,v2.16b=0x4E223C20`。
+2. `neon_cmgt_one()`：逐 lane 有符号 `a>b` / `a>=b`；`size=b23:22` 支持
+   B/H/S/D，`.2d` 仅 Q=1 合法（与既有 CMEQ/CMHS 一致）。
+3. **`.2d` 掩码 UB 修复**（波26 遗留）：`neon_cmhi_one`/`neon_cmgt_one`/
+   `neon_cmtst_one` 的结果掩码由 `(1ull << (8*lb)) - 1` 改为
+   `lb >= 8 ? ~0ull : ((1ull << (8*lb)) - 1)`。原式 `lb=8` 时移位 64 为
+   UB，宿主 x86 上得到 0 → `.2d` 比较恒输出全 0。
+4. `neon_exec()` 接线 `NF_CMGT`。
+
+**诊断设施（默认关闭、env 门控）**：
+- `ARMEMU_EXIT_RING=N`（环形 EL0 syscall 缓冲）＋ `ARMEMU_EXIT_RING_MAX`/
+  `ARMEMU_EXIT_RING_PRINT`/`ARMEMU_ZYGOTE_WINDOW`：记录最近 N 条 SVC，在
+  exit/exit_group 或致命信号 syscall 时按窗口 dump；窗口以「最近一次
+  `execve("app_process*")`」为锚点，避免早期 boot 噪声耗尽配额。
+- `st_undef_note()`：环形开启时打印 EL0 未实现指令注入第一现场
+  （pc+insn，上限 64），用于捕获 SIGILL 类缺口。
+- `tools/boot_android_run.py --tee PATH`：guest 串口实时落盘，长跑可监控。
+- `tools/android/make_vendor_img.py` 的 vendor CIL 增加
+  `allow init logcat_exec` + `typetransition init logcat_exec process
+  dumpstate`（复用其 logd socket 权限）与 `entrypoint` 允许，供
+  `exec_background /system/bin/logcat` 把 crash buffer 转发到 kmsg。
+  **环境取证旁路，非真实设备语义。**
+
+**tests/test_core.c**：新增 `test_simd_cmgt_w31`（5 项：B 宽度有符号大于、
+严格大于反向、CMGE 等值、`.2d` 有符号大于、`.2d` 无符号 CMHI 回归[mask 修复]）。
+
+### 28.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | asm **52/52**（jit_fail=0）；fpvec **1316/1316**（interp+JIT vs ref）；SELFTEST PASS；ANDROID BOOTIMG PASS；fdt PASS；memguard failures=0；`failures=0`（含新 `test_simd_cmgt_w31` 5/5） | `build/w31/make-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w31/boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | `build/w31/android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w31/stress.log` |
+| Debian 真核 `python3 tools/boot_run.py --jit 0 --max 2e9` | 0 | cycles=1,999,999,790、err=0；serial_sha256=`b7da0304…d015e20c5`（与 w30/w17 基线同 hash）；去 printk 时间戳归一化 239/240 行一致（差 1 行为 summary 头） | `build/w31/debian-run.log`、`debian-diff-summary.txt` |
+
+`make diff`（fpvec ≥1316）已包含于 `make check`；stress PASS。**Debian 真核
+路径逐字节同基线，未回退。**
+
+### 28.6 新阻塞与下一步
+
+- **确切阻塞（常驻未达成）**：guest 内核 SLUB/maple 元数据在高分配 churn
+  下被破坏，zygote preload 期必踩，表现为用户态收尸或内核 Oops+panic。
+  根因未定；**不是** logcat 采集、不是服务等待超时、不是 CMGT 缺指令
+  （已修仍死）、不是 32 位残留（abilist 已纯 64 位且无 secondary）。
+- **下一步（按优先级）**：
+  1. 用 `ARMEMU_EXIT_RING`/`ARMEMU_WATCH_VA` 做可复现化：固定熵源或枚举
+     配置，抓住把非规范值写入 `cpu_slab->freelist`/maple node 的**写入者
+     pc+指令+值**（现有写点探针见 `core/arm64.c` 波25 注释）。
+  2. 复核 JIT/MMU 下的批量访存原语（STP/LDP、NEON multi-store、原子）在
+     高并发页分配路径的语义（重点怀疑对象：写点越界/宽度错误）。
+  3. 损坏定位后回归 `make check` + Android 长跑，验证 zygote 越过 ~9s。
+- **AArch32**：仍为结构性缺口（内核不支持），当前仅配置规避；如需最小
+  AArch32 支持需另立波次（EL0 32 位执行态、compat syscall、LPAE 页表）。
+
+### 28.7 工具/文件
+
+```
+tools/android/assets/armemu_build.prop       # ro.zygote + 分区级 abilist 覆盖
+tools/android/assets/armemu_force.rc         # 属性打印/状态触发/logcat 转发/直启 zygote
+tools/android/make_vendor_img.py             # vendor CIL 增 logcat 取证规则
+tools/boot_android_run.py                    # 新增 --tee 实时串口
+core/arm64.c                                 # NF_CMGT/neon_cmgt_one + .2d mask 修复 + 诊断环形缓冲
+tests/test_core.c                            # test_simd_cmgt_w31
+build/w31/runE.{log,err}                     # zygote 启动/状态触发/两轮 ~9s 死亡；ARMEMU_PROP 实证
+build/w31/runG.tee                           # zygote(pid207) 内核 Oops 决定性现场
+build/w31/runB.log                           # 全局 abilist 属性被拒 + 46.2s 首例 Oops
+build/w31/runD.err                           # CMGT.2D 未实现注入证据（7 次）
+build/w31/{make-check,boottest,android-check,stress}.log, debian-run.*
+```
+
+### 28.8 风险/欠账
+
+- 本波 zygote 启动依赖 `armemu_force.rc` 直启 + vendor 属性旁路；不等价于
+  真实加密/ODex 链路（沿 §27 口径）。
+- 「内核元数据损坏」根因未结，**常驻/fork 未达成**；本节不含任何
+  「zygote 已常驻/已 fork」表述。
+- logcat kmsg 转发依赖自建 vendor SELinux 旁路（`init→dumpstate` 转换），
+  且对内核 Oops 类死因天然无效；仅对 userspace 崩溃有取证价值。
+- 32 位 ABI 以配置规避，AArch32 执行能力仍缺失（结构性）。
+- JIT 长跑路径的既有欠账（波30 记录）未处理；本波 Android 均用 jit0。

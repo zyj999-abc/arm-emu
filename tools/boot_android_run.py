@@ -34,6 +34,9 @@ def main():
     ap.add_argument("--jit", type=int, default=0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--lib", default="")
+    # 波31：--tee PATH 把 guest 串口实时落盘（回调即写即 flush），长跑不再
+    # 盲等结束时才可见；便于提前发现 panic / zygote 事件并中止。
+    ap.add_argument("--tee", default="")
     a = ap.parse_args()
 
     libpath = a.lib if a.lib else os.path.join(ROOT, "build", "libarmemu.so")
@@ -64,7 +67,14 @@ def main():
 
     OUT_FN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
     outs = []
-    out_fn = OUT_FN(lambda s, u: outs.append(s.decode(errors="replace")))
+    tee_fp = open(os.path.join(ROOT, a.tee), "w") if a.tee else None
+    def on_out(s, u):
+        line = s.decode(errors="replace")
+        outs.append(line)
+        if tee_fp is not None:
+            tee_fp.write(line)
+            tee_fp.flush()
+    out_fn = OUT_FN(on_out)
     lib.emu64_on_output.argtypes = [ctypes.c_void_p, OUT_FN, ctypes.c_void_p]
 
     def rd(p):

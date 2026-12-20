@@ -58,6 +58,12 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 (allow kernel tmpfs (lnk_file (read getattr)))
 (allow kernel tmpfs (file (read write open getattr append)))
 (allow kernel tmpfs (dir (read write open getattr search add_name remove_name)))
+; wave31: allow init's exec_background to run /system/bin/logcat and
+; transition into the existing dumpstate domain (which already may read
+; logd sockets). Environment forensics bypass, not real-device semantics.
+(allow init logcat_exec (file (read getattr map execute open watch watch_reads)))
+(typetransition init logcat_exec process dumpstate)
+(allow dumpstate logcat_exec (file (entrypoint)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/

@@ -2806,7 +2806,8 @@ typedef enum {
     NF_SHA1,                           /* SHA1C/P/M/H/SU0/SU1（波27） */
     NF_SHA256,                         /* SHA256H/H2/SU0/SU1（波27） */
     NF_MOVG,                          /* MOV/FMOV(general)：向量 lane↔GPR（波27 推进必需） */
-    NF_SHLS                           /* SHL（标量 Dd,Dn,#imm）（波27 推进必需） */
+    NF_SHLS,                          /* SHL（标量 Dd,Dn,#imm）（波27 推进必需） */
+    NF_CMGT                           /* CMGT/CMGE（波31：有符号向量比较，寄存器版） */
 } nf_t;
 
 typedef struct {
@@ -2969,6 +2970,11 @@ static int neon_decode(uint32_t w, ndec *d) {
      * cmtst=0x4ea28c20、neg v0.2d,v1.2d=0x6ee0b820。 */
     if ((w & 0xBF20FC00u) == 0x2E201000u) { d->f = NF_WIDEN; return 0; }
     if ((w & 0xBF20FC00u) == 0x2E203400u) { d->f = NF_CMHI;  return 0; }
+    /* 波31：CMGT/CMGE 寄存器版（有符号）。clang 基准：
+     *   cmgt v0.2d,v0.2d,v3.2d=0x4EE33400；cmge v0.16b,v1.16b,v2.16b=0x4E223C20。
+     * Android 实测未实现 → EL0 undef 注入 SIGILL（build/w31/runD.err）。 */
+    if ((w & 0xBF20FC00u) == 0x0E203400u) { d->f = NF_CMGT; d->kind = 0; return 0; }
+    if ((w & 0xBF20FC00u) == 0x0E203C00u) { d->f = NF_CMGT; d->kind = 1; return 0; }
     if ((w & 0xBF20FC00u) == 0x2E202C00u) { d->f = NF_UQSUB; return 0; }
     if ((w & 0xBF20FC00u) == 0x0E208C00u) { d->f = NF_CMTST; return 0; }
     if ((w & 0xBF20FC00u) == 0x2E20B800u) { d->f = NF_VNEG;  return 0; }
@@ -3615,7 +3621,7 @@ static int neon_cmhi_one(emu64 *e, uint32_t insn) {
     if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
     uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
     int nlanes = (q ? 16 : 8) / lb;
-    uint64_t m = (1ull << (8 * lb)) - 1;
+    uint64_t m = lb >= 8 ? ~0ull : ((1ull << (8 * lb)) - 1);   /* lb=8：位移 64 UB，须特判 */
     uint8_t tmp[16];
     memset(tmp, 0, 16);
     for (int i = 0; i < nlanes; i++) {
@@ -3623,6 +3629,32 @@ static int neon_cmhi_one(emu64 *e, uint32_t insn) {
         memcpy(&a, e->fregs[rn] + i * lb, lb);
         memcpy(&b, e->fregs[rm] + i * lb, lb);
         if (a > b) memcpy(tmp + i * lb, &m, lb);
+    }
+    memset(e->fregs[rd], 0, 16);
+    memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+    return 0;
+}
+
+/* CMGT/CMGE（有符号，寄存器版）：逐 lane a>b / a>=b 置全 1。
+ * kind: 0=CMGT、1=CMGE。size=b23:22，size=11(.2d) 仅 Q=1 合法。 */
+static int neon_cmgt_one(emu64 *e, uint32_t insn, int ge) {
+    int q = (insn >> 30) & 1;
+    int lb = 1 << ((insn >> 22) & 3);
+    if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
+    int nlanes = (q ? 16 : 8) / lb;
+    uint64_t m = lb >= 8 ? ~0ull : ((1ull << (8 * lb)) - 1);
+    uint8_t tmp[16];
+    memset(tmp, 0, 16);
+    for (int i = 0; i < nlanes; i++) {
+        uint64_t a = 0, b = 0;
+        memcpy(&a, e->fregs[rn] + i * lb, lb);
+        memcpy(&b, e->fregs[rm] + i * lb, lb);
+        int64_t sa = lb == 1 ? (int8_t)a : lb == 2 ? (int16_t)a
+                   : lb == 4 ? (int32_t)a : (int64_t)a;
+        int64_t sb = lb == 1 ? (int8_t)b : lb == 2 ? (int16_t)b
+                   : lb == 4 ? (int32_t)b : (int64_t)b;
+        if (ge ? (sa >= sb) : (sa > sb)) memcpy(tmp + i * lb, &m, lb);
     }
     memset(e->fregs[rd], 0, 16);
     memcpy(e->fregs[rd], tmp, q ? 16 : 8);
@@ -3660,7 +3692,7 @@ static int neon_cmtst_one(emu64 *e, uint32_t insn) {
     if (lb == 8 && !q) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
     uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
     int nlanes = (q ? 16 : 8) / lb;
-    uint64_t m = (1ull << (8 * lb)) - 1;
+    uint64_t m = lb >= 8 ? ~0ull : ((1ull << (8 * lb)) - 1);   /* CMTST 同缺陷修复 */
     uint8_t tmp[16];
     memset(tmp, 0, 16);
     for (int i = 0; i < nlanes; i++) {
@@ -3925,6 +3957,8 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         rc = neon_widen_add_one(e, w);
     } else if (d.f == NF_CMHI) {
         rc = neon_cmhi_one(e, w);
+    } else if (d.f == NF_CMGT) {
+        rc = neon_cmgt_one(e, w, (int)d.kind != 0);
     } else if (d.f == NF_UQSUB) {
         rc = neon_uqsub_one(e, w);
     } else if (d.f == NF_CMTST) {
@@ -4016,10 +4050,105 @@ static int64_t g_st_delta;         /* 构建偏移：system=0，conscrypt APEX=-
 static long g_st_n;                /* selftest 事件行数 */
 static int g_st_active, g_st_svc_active;  /* emu64_run 入口缓存的开关 */
 
+/* ---------- 波31：EL0 syscall 退出现场环形缓冲 ----------
+ * ARMEMU_EXIT_RING=N（N>0 开启，默认关闭；最多 1<<20）记录最近 N 条 EL0
+ * SVC；遇到 exit(93)/exit_group(94) 或 tgkill 致命信号时按时间顺序 dump，
+ * 并由 ARMEMU_EXIT_RING_MAX 限制 dump 次数（默认 16）。仅诊断用，关闭时
+ * 只在 SVC 处多一次 `if (!g_svc_ring)` 判断。 */
+struct armemu_svc_rec {
+    uint64_t cyc, pc, x[6];
+    uint32_t nr;
+};
+static struct armemu_svc_rec *g_svc_ring;
+static uint32_t g_svc_ring_n, g_svc_ring_head, g_svc_ring_cnt;
+static long g_exit_ring_max = 16, g_exit_dumps;
+static long g_exit_ring_print = 256;   /* 每次 dump 最多打印的环形条数 */
+static uint64_t g_last_app_proc_cyc;   /* 最近一次 app_process* execve 的 cycle */
+static uint64_t g_zygote_win = 500000000ull; /* 只 dump 该窗口内的退出/信号 */
+
+static void st_exit_ring_cfg(void) {
+    const char *s = getenv("ARMEMU_EXIT_RING");
+    if (!s) return;
+    long n = atol(s);
+    if (n <= 0) return;
+    if (n > (1 << 20)) n = 1 << 20;
+    g_svc_ring = calloc((size_t)n, sizeof *g_svc_ring);
+    if (!g_svc_ring) return;
+    g_svc_ring_n = (uint32_t)n;
+    const char *m = getenv("ARMEMU_EXIT_RING_MAX");
+    if (m) {
+        long v = atol(m);
+        if (v >= 0) g_exit_ring_max = v;
+    }
+    const char *p = getenv("ARMEMU_EXIT_RING_PRINT");
+    if (p) {
+        long v = atol(p);
+        if (v > 0) g_exit_ring_print = v;
+    }
+    const char *w = getenv("ARMEMU_ZYGOTE_WINDOW");
+    if (w) {
+        unsigned long long v = strtoull(w, NULL, 0);
+        if (v) g_zygote_win = v;
+    }
+    fprintf(stderr, "[exitring] enabled n=%u maxdumps=%ld print=%ld win=%llu\n",
+            g_svc_ring_n, g_exit_ring_max, g_exit_ring_print,
+            (unsigned long long)g_zygote_win);
+}
+
+/* 仅当最近发生过 app_process* execve（zygote 启动/重启）且当前仍在窗口内时，
+ * 退出/致命信号才值得 dump；否则早期 boot 的 exec 服务噪声会耗尽 dump 配额。 */
+static int st_in_zygote_window(emu64 *e) {
+    return g_last_app_proc_cyc && e->cycles >= g_last_app_proc_cyc &&
+           (e->cycles - g_last_app_proc_cyc) <= g_zygote_win;
+}
+
+static inline void st_svc_record(emu64 *e) {
+    if (!g_svc_ring) return;
+    struct armemu_svc_rec *r = &g_svc_ring[g_svc_ring_head];
+    r->cyc = e->cycles;
+    r->pc = e->pc;
+    r->nr = (uint32_t)(e->x[8] & 0xffffffffu);
+    for (int i = 0; i < 6; i++) r->x[i] = e->x[i];
+    g_svc_ring_head = (g_svc_ring_head + 1) % g_svc_ring_n;
+    if (g_svc_ring_cnt < g_svc_ring_n) g_svc_ring_cnt++;
+}
+
+static void st_exit_ring_dump(emu64 *e, const char *tag, uint32_t trig_nr) {
+    if (!g_svc_ring || g_exit_dumps >= g_exit_ring_max) return;
+    g_exit_dumps++;
+    fprintf(stderr, "[exitring %ld] tag=%s cyc=%llu trig_nr=%u cnt=%u\n",
+            g_exit_dumps, tag, (unsigned long long)e->cycles, trig_nr,
+            g_svc_ring_cnt);
+    uint32_t cnt = g_svc_ring_cnt;
+    if ((long)cnt > g_exit_ring_print) cnt = (uint32_t)g_exit_ring_print;
+    uint32_t start = (g_svc_ring_head + g_svc_ring_n - cnt) % g_svc_ring_n;
+    for (uint32_t i = 0; i < cnt; i++) {
+        const struct armemu_svc_rec *r = &g_svc_ring[(start + i) % g_svc_ring_n];
+        fprintf(stderr,
+                "[er %ld] cyc=%llu pc=%llx nr=%u x0=%llx x1=%llx x2=%llx "
+                "x3=%llx x4=%llx x5=%llx\n",
+                g_exit_dumps, (unsigned long long)r->cyc,
+                (unsigned long long)r->pc, r->nr,
+                (unsigned long long)r->x[0], (unsigned long long)r->x[1],
+                (unsigned long long)r->x[2], (unsigned long long)r->x[3],
+                (unsigned long long)r->x[4], (unsigned long long)r->x[5]);
+    }
+}
+
+static void st_undef_note(emu64 *e) {
+    if (!g_svc_ring) return;
+    static long n = 0;
+    if (n < 64)
+        fprintf(stderr, "[exitring-undef %ld] pc=%llx insn=%08x\n",
+                n, (unsigned long long)e->pc, e->cur_insn);
+    n++;
+}
+
 static void st_probe_init(void) {
     memset(&g_st, 0, sizeof g_st);
     g_st.on = getenv("ARMEMU_TRACE_SELFTEST") ? 1 : 0;
     g_st.svc = getenv("ARMEMU_TRACE_SVC") ? 1 : 0;
+    st_exit_ring_cfg();
     const char *lo = getenv("ARMEMU_TRACE_CYC_LO");
     const char *hi = getenv("ARMEMU_TRACE_CYC_HI");
     g_st.lo = lo ? strtoull(lo, NULL, 0) : 0ull;
@@ -4518,7 +4647,34 @@ static int step(emu64 *e) {
          * 向量 = VBAR_EL1+0x400（来自低 EL 的同步异常），ESR_EL1 =
          * EC=0x15(SVC64) | IL=1 | ISS=imm16，ELR = SVC+4，入口屏蔽 D/A/I/F。 */
         if ((e->el & 3) == 0) {
+            st_svc_record(e);
             if (__builtin_expect(g_st_svc_active, 0)) st_log_svc(e);
+            /* 波31：记录最近一次 app_process* execve（zygote 主进程启动点）。 */
+            {
+                unsigned nr0 = (unsigned)(e->x[8] & 0xffffffffu);
+                if (nr0 == 221 && e->x[0]) {
+                    char ap[160]; ap[0] = 0;
+                    st_guest_str(e, e->x[0], ap, sizeof ap);
+                    if (strstr(ap, "app_process"))
+                        g_last_app_proc_cyc = e->cycles;
+                }
+            }
+            /* 波31：退出现场。exit/exit_group 是进程终止点；tgkill 带致命
+             * 信号（SIGILL/SIGABRT/SIGKILL/SIGSEGV=4/6/9/11）通常紧跟
+             * abort/崩溃路径。仅在 app_process 窗口内 dump，避免早期 boot
+             * 的 exec 服务噪声耗尽配额。 */
+            if (st_in_zygote_window(e)) {
+                unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+                if (nr == 93 || nr == 94)
+                    st_exit_ring_dump(e, "exit", nr);
+                else if ((nr == 131 && (e->x[2] == 4 || e->x[2] == 6 ||
+                                        e->x[2] == 9 || e->x[2] == 11)) ||
+                         (nr == 130 && (e->x[1] == 4 || e->x[1] == 6 ||
+                                        e->x[1] == 9 || e->x[1] == 11)) ||
+                         (nr == 129 && (e->x[1] == 4 || e->x[1] == 6 ||
+                                        e->x[1] == 9 || e->x[1] == 11)))
+                    st_exit_ring_dump(e, "signal", nr);
+            }
             /* 波28：32 位自检服务 exit_group(127)→0（继续向量化，返回 2）
              * + 精确匹配的失败重启请求伪装（见两个 st_try_* 与 §25）。 */
             int sr = st_try_service_ok(e);
@@ -7278,6 +7434,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                     if ((e->el & 3) == 0 && e->last_err == ARMEMU_ERR_ILLEGAL_INSN &&
                         (e->cur_insn & 0xFFE0001Fu) != 0xD4200000u) {
                         e->last_err = ARMEMU_ERR_NONE;
+                        st_undef_note(e);
                         take_sync_exception(e, ARMEMU_EC_UNDEF,
                                             e->cur_insn & 0x1FFFFFFu, e->pc, 1);
                         /* r24b：与中止路径一致，注入后立刻回调取证 hook——
@@ -7286,6 +7443,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                         if (e->step_hook) e->step_hook(e->step_hook_user);
                         continue;
                     }
+                    st_exit_ring_dump(e, "fatal-jit", 0);
                     st_probe_dump_coverage();
                     return -1;
                 }
@@ -7316,6 +7474,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
             if ((e->el & 3) == 0 && e->last_err == ARMEMU_ERR_ILLEGAL_INSN &&
                 (e->cur_insn & 0xFFE0001Fu) != 0xD4200000u) {
                 e->last_err = ARMEMU_ERR_NONE;   /* 已转为异常，非模拟器错误 */
+                st_undef_note(e);
                 if (armemu_diag_on()) {
                     static int n_undef = 0;
                     if (n_undef < 24)
@@ -7335,6 +7494,7 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                 fprintf(stderr, "[fatal illegal] el=%d pc=%llx insn=%08x err=%d\n",
                         e->el & 3, (unsigned long long)e->pc, e->cur_insn,
                         e->last_err);
+            st_exit_ring_dump(e, "fatal-illegal", 0);
             st_probe_dump_coverage();
             return -1;
         }
