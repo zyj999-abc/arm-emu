@@ -110,6 +110,11 @@ def main() -> int:
     ap.add_argument("--size-mb", type=int, default=16)
     ap.add_argument("--system-img", default="tools/assets/gsi-system.img")
     ap.add_argument("--check-system-img", action="store_true")
+    # 波30：允许注入自建 vendor 环境（不属 GSI）：build.prop 与 /etc/init/*.rc。
+    #   用法：--build-prop tools/android/assets/armemu_build.prop
+    #         --init-rc armemu_force.rc=tools/android/assets/armemu_force.rc
+    ap.add_argument("--build-prop", default="")
+    ap.add_argument("--init-rc", action="append", default=[], metavar="NAME=PATH")
     a = ap.parse_args()
 
     stage = os.path.join(ROOT, a.stage)
@@ -124,6 +129,11 @@ def main() -> int:
         "etc/selinux/plat_pub_versioned.cil": PLAT_PUB_VERSIONED_CIL,
         "etc/selinux/vendor_file_contexts": VENDOR_FILE_CONTEXTS,
     }
+    if a.build_prop:
+        files["build.prop"] = open(os.path.join(ROOT, a.build_prop), "rb").read()
+    for spec in a.init_rc:
+        name, path = spec.split("=", 1)
+        files["etc/init/" + name] = open(os.path.join(ROOT, path), "rb").read()
     for rel, data in files.items():
         p = os.path.join(stage, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -152,6 +162,11 @@ def main() -> int:
         ("/etc/selinux/plat_pub_versioned.cil", "u:object_r:sepolicy_file:s0"),
         ("/etc/selinux/plat_sepolicy_vers.txt", "u:object_r:vendor_configs_file:s0"),
     ]
+    if a.build_prop:
+        xattrs.append(("/build.prop", "u:object_r:vendor_configs_file:s0"))
+    for spec in a.init_rc:
+        name, _ = spec.split("=", 1)
+        xattrs.append(("/etc/init/" + name, "u:object_r:vendor_configs_file:s0"))
     for path, ctx in xattrs:
         try:
             subprocess.run(["debugfs", "-w", "-R",

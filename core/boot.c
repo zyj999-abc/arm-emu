@@ -146,6 +146,11 @@ int armemu_dtb_ram_top(const uint8_t *dtb, size_t sz, uint64_t *top) {
  * 均编译为 brk #0x800（0xD4210000），语义靠 flags bit0（BUGFLAG_WARNING）区分。 */
 #define ARM64_BRK_800   0xD4210000u   /* brk #0x800（BUG/WARN 陷阱） */
 #define BUG_TABLE_MIN   32            /* 真实内核 bug 表远大于此（数百项） */
+/* 波30：GKI 6.1 内核实测 __bug_table 有 11,965 项（本模拟器引导镜像
+ * boot-cmdline.img 内嵌 Image，实测扫描），旧上限 4096 会截断后 2/3 表项，
+ * 使第 6757 号等 WARN 落点查无表项 → 误判致命 BUG 停机（Android 107s
+ * refcount WARN 触发，run err=1）。容量上限放宽到 65536。 */
+#define BUG_TABLE_CAP   65536u
 
 static uint32_t le32img(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -180,7 +185,7 @@ int armemu_bug_table_scan(const uint8_t *img, size_t size,
         while (s + (n + 1) * 12 <= size && bug_entry_valid(img, size, s + (n + 1) * 12)) n++;
         n++; /* 起点本身算一项 */
         if (n > best_n) { best_n = n; best = s; }
-        if (best_n >= 4096) break;
+        if (best_n >= BUG_TABLE_CAP) break;
     }
     if (best_n < BUG_TABLE_MIN) return 0;
     /* 表尾必须是全零表项（结束标记），否则视为误判 */
@@ -188,6 +193,11 @@ int armemu_bug_table_scan(const uint8_t *img, size_t size,
     if (end + 12 > size) return 0;
     for (size_t i = 0; i < 12; i++)
         if (img[end + i]) return 0;
+
+    /* 容量查询模式：调用方以 off_out==NULL（或 flags_out==NULL / 容量 0）
+     * 先取真实表长，再按长度分配缓冲二次扫描（boot_place_kernel 用）。 */
+    if (!off_out || !flags_out || max_entries <= 0)
+        return (int)(best_n > 0x7FFFFFFFu ? 0x7FFFFFFFu : best_n);
 
     int n = 0;
     for (size_t i = 0; i < best_n && n < max_entries; i++, n++) {
@@ -255,13 +265,23 @@ static int boot_place_kernel(emu64 *e, const uint8_t *img, size_t size,
 
     /* 扫描 Image 内嵌 __bug_table 并装载（brk #0x800 分流用，r16）。
      * 表项位移按装载后的文件偏移存放；查表时同时尝试内核 VA 形式
-     * （0xffff800008000000+off）与 PA 形式（0x40000000+off）的 pc */
+     * （0xffff800008000000+off）与 PA 形式（0x40000000+off）的 pc。
+     * 波30：先查询真实表长再分配，避免固定 4096 上限截断 GKI 的 ~1.2 万项
+     * WARN 表（截断后 WARN 落点查无表项会被误判致命 BUG）。 */
     {
-        uint32_t offs[4096];
-        uint16_t flags[4096];
-        int nb = armemu_bug_table_scan(img, size, offs, flags, 4096);
+        int nb = armemu_bug_table_scan(img, size, NULL, NULL, 0);
         if (nb < 0) nb = 0;
-        if (nb > 0 && emu64_set_bug_table(e, offs, flags, nb) != 0) nb = 0;
+        if (nb > 0) {
+            uint32_t *offs = (uint32_t *)malloc((size_t)nb * sizeof(uint32_t));
+            uint16_t *flags = (uint16_t *)malloc((size_t)nb * sizeof(uint16_t));
+            int got = -1;
+            if (offs && flags)
+                got = armemu_bug_table_scan(img, size, offs, flags, nb);
+            if (got > 0)
+                emu64_set_bug_table(e, offs, flags, got);
+            free(offs);
+            free(flags);
+        }
     }
 
     /* DTB 放在内核真实内存占用之后留足余量。r18 实测：Image 文件尾 ==

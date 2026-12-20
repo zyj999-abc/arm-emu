@@ -1254,6 +1254,47 @@ static void test_bug_table(void) {
               "缺全零表尾的伪表被拒绝");
     }
 
+    /* --- 波30 容量：>4096 项的真实 GKI 表不得截断；查询模式返回全长 ---
+     * 背景：boot-cmdline.img 内嵌 Image 实测 __bug_table 11,965 项；旧实现
+     * 固定 4096 缓冲，WARN 落点（第 6757 号）查无表项被误判致命 BUG。 */
+    {
+        enum { N = 5000 };
+        static uint8_t img[90000];
+        const uint32_t tbl = 0x100;
+        const uint32_t code_base = tbl + (uint32_t)N * 12 + 12; /* 全零表尾之后 */
+        memset(img, 0, sizeof img);
+        for (int i = 0; i < N; i++) {
+            uint32_t ent = tbl + (uint32_t)i * 12;
+            uint32_t code_off = code_base + (uint32_t)i * 4;
+            for (int k = 0; k < 4; k++) img[code_off + k] = (uint8_t)(0xD4210000u >> (8 * k));
+            int32_t disp = (int32_t)code_off - (int32_t)ent;
+            for (int k = 0; k < 4; k++) img[ent + k] = (uint8_t)((uint32_t)disp >> (8 * k));
+            /* 旧上限 4096 之后的首项给 WARN 语义（含 TAINT 高位域，合法） */
+            uint16_t flags = (i == 4097) ? 0x0909u : ((i & 1) ? 0x0u : 0x1u);
+            img[ent + 10] = (uint8_t)flags; img[ent + 11] = (uint8_t)(flags >> 8);
+        }
+        /* 查询模式（off_out=NULL）：必须返回完整表长，不得停在 4096 */
+        CHECK(armemu_bug_table_scan(img, sizeof img, NULL, NULL, 0) == N,
+              "容量查询模式返回完整表长（>4096 不截断）");
+        uint32_t *offs = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+        uint16_t *flags = (uint16_t *)malloc((size_t)N * sizeof(uint16_t));
+        CHECK(offs && flags, "大表缓冲分配");
+        int n = offs ? armemu_bug_table_scan(img, sizeof img, offs, flags, N) : -1;
+        CHECK(n == N, "大表扫描命中全部 5000 项");
+        if (n == N) {
+            CHECK(offs[4097] == code_base + 4097u * 4 && flags[4097] == 0x0909u,
+                  "第 4097 号 WARN 表项落点/flags 正确");
+            CHECK(offs[N - 1] == code_base + (uint32_t)(N - 1) * 4,
+                  "末项 brk 落点地址正确");
+        }
+        free(offs);
+        free(flags);
+        /* 有限容量调用者仍按 max_entries 截取（容量语义不回退） */
+        uint32_t o4[4]; uint16_t f4[4];
+        CHECK(armemu_bug_table_scan(img, sizeof img, o4, f4, 4) == 4,
+              "max_entries=4 时按容量截取");
+    }
+
     /* --- 扫描反向：位移不指向 brk #0x800 / flags 越界 → 拒绝 --- */
     {
         static uint8_t img[8192];

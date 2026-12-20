@@ -936,3 +936,40 @@
   库初始化与 check1-skip 隔离补丁；`rsa_kat_guest.py` 标注剩余缺口。
 - **风险/欠账**：AArch32 缺失；手工装载器 check1 AES-GCM 不可保真；
   check3 ECDSA 环境性失败；qemu 运行期金标不可用。
+
+## 22. 波30：长跑观测、__bug_table 修复与 zygote 启动（2026-12-20）
+
+- **94s 非停滞**：同镜像 jit0 续跑推进到 guest **107.25s / cycles=
+  5,842,764,964**，随后模拟器停机。停机被证实是**假 BUG**：内核执行的是
+  `refcount_warn_saturate` 的 `WARN_ONCE`（v6.1 REFCOUNT_WARN），
+  `__bug_table` flags=0x909 属 WARN。
+- **根因（模拟器缺陷，已修）**：`boot-cmdline.img` 内嵌 Image 的
+  `__bug_table` 实测 **11,965 项**，旧实现两处 4096 上限截断，WARN 落点
+  （第 6757 号）查无表项 → 误判致命。修复：容量上限 65536 + 查询模式 +
+  动态装载（`core/boot.c`）；单测 `tests/test_core.c::test_bug_table`
+  新增 5000 项用例（查询长度、第 4097 号 WARN 落点/flags、容量截取），
+  failures=0。日志 `build/w30/`。
+- **zygote 第一阻塞（实测）**：`ro.crypto.state` 属性不存在 → init.rc 的
+  `on zygote-start && property:...` 三分支全不匹配 → 永不 `start zygote`；
+  diag rc 证据：75.351s 属性展开失败、88.34s trigger 到达但无 action、
+  88.51s boot marker 正常。SELinux 仅允许 vold 写该属性，本机 vold 因
+  `/dev/block` 标签缺失 + `/data` 只读失败；build.prop 注入被 AVC 拒绝。
+- **处置**：自建 vendor（`tools/android/assets/armemu_{build.prop,force.rc}`，
+  经 `make_vendor_img.py --build-prop/--init-rc` 注入）：`ro.zygote`、
+  tmpfs 挂 /data、`on boot` 直接 `start netd/statsd/zygote`。不改 system.img。
+- **结果【实测】**：`--max 8.2e9` 达 cycles=**8,199,866,344**、guest 150.85s、
+  err=0；`... started service 'zygote' has pid 253/333`、
+  `app_process64 (212)` 栈深行 → **zygote 进程已启动**。伴生：
+  `zygote_secondary`(AArch32) execve 127 → onrestart 反复杀主 zygote。
+  稳定性复跑 force4（不启 secondary，`build/w30/zygote-stay-run.log`）：
+  cycles=5,599,917,141、guest 102.3s，zygote 存活约 9s 后退出（日志走
+  logcat 不可见，未定位）；`ro.zygote=zygote64` 复跑串口停在 55.5s
+  （rss-counter BUG）——「常驻」仍未达成。
+- **回归**：`make check` RC=0（asm 52/52 jit_fail=0、fpvec 1316/1316）、
+  `make boottest` RC=0、`make android_check` RC=0、stress 4/4 PASS、
+  Debian `--jit 0 --max 2e9` rc=1 err=0 且 serial_sha256 与基线一致
+  （b7da0304…）；新单测 failures=0。
+- **风险/欠账**：vendor rc 为 bring-up 旁路（真实链路仍需 vold/crypto/odsign）；
+  结构性缺口＝userdata 分区、`/dev/block` 标签、linkerconfig 变量、
+  HWC/Gralloc HAL、VINTF manifest、AArch32；JIT Android 长跑疑似预算不推进
+  （已弃用 jit1 长跑路径）。

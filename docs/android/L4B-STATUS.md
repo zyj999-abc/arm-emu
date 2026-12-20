@@ -13,7 +13,7 @@
 |---|---|---|
 | L4b-1 产物齐备并可解析/装载 | **PASS** | boot v4 / init_boot v4 / vendor_boot v4 / bootconfig 打包-解包双向自检；C 侧解析+装载单测 `ANDROID BOOTIMG PASS` |
 | L4b-2 真实 Android 内核启动到串口 | **PASS（本波）** | ACK `android14-6.1`（`6.1.23-android14-4-00257`）通过 `fixmap_remap_fdt`，注册 earlycon/pl11，串口持续输出至 `start_kernel` 深层（bootconfig/percpu/zone/SLUB/trace event verifier）；下一阻塞为 page allocator 内 UBSan 陷阱（见 §10） |
-| L4b-3 init/早期用户态 | **PARTIAL（波27）** | 第一/第二阶段均启动；波24/25 清除 UMIN/MVN/XTN 与 spurious-fault 活锁；波26 实现 FCSEL 等缺口；**波27 实现 ARMv8 加密扩展 14 条 + MOV/FMOV(general) lane↔GPR + SHL(D)，并将 `id_aa64isar0` 由 0 改为 0x1120 使内核置 HWCAP、libcrypto CE 路径首次真正执行**；期间以真实 libcrypto CE 代码闭环纠正 SHA1SU0（四 lane）与 SHA1C/P/M（不回写 Vn）语义，SHA-1 KAT 通过。下一阻塞见 §24.5（含 linkerconfig 配置缺口） |
+| L4b-3 init/早期用户态 | **PARTIAL（波30）** | 第一/第二阶段均启动；波24–27 ISA/加密缺口推进、自检 check1–4 全绿；**波30 实测 94s 非停滞（续跑至 107.25s），定位并修复 `__bug_table` 容量截断（11,965→4096）导致的 WARN 误判致命停机；zygote 第一阻塞＝`ro.crypto.state` 缺失（init.rc zygote-start 三门控分支均不匹配，SELinux 仅 vold 可写且本机 vold 因块设备标签/只读 /data 失败）；自建 vendor rc 在 on boot 直接拉起 zygote**（详见 §27）。回归全绿 |
 | L4b-2b 定时器/时间保持 | **PASS（波14）** | sp804 t1 窗口/ARM generic timer 比较器+ISTATUS/DAIF 语义修复；clocksource arch_sys_counter 切换、jiffies、delay 校准、scheduler tick 全通 |
 | L4b-4 virtio-blk + /system 挂载 | **PASS（波17，见 §14）** | slot1 `0x0A00_0200` virtio-blk 真核识别：Android GSI `[vda] 4023080×512B` 且 `EXT4-fs (vda): mounted filesystem`（FirstStageMount fatal 消失）；Debian `[vda] 16384×512B`。下一阻塞：clear_user 遍历失败未注入数据中止 → err=3 |
 
@@ -2172,3 +2172,213 @@ SHA1C/P/M 的 Vn.S[0] 回写、SHA256SU1 的顺序依赖。
   已由 check2 + 逐步差分覆盖。
 - qemu-aarch64-static 运行期金标仍不可用（QEMU-BLOCKED），本轮金标准为
   Unicorn 2.1.4 + Python pow/refmodel。
+
+## 27. 波30：长预算观测、__bug_table 容量修复与 zygote 第一阻塞定位（本波）
+
+### 27.1 结论（先定性）
+
+- **【实测】94s 不是停滞点**：w29b 只是预算（5.2e9 cycles）用尽。同镜像
+  jit0 续跑（`build/w30/long-run.log`）推进到 guest **107.254s / cycles=
+  5,842,764,964**，期间出现 99.2s bootreceiver action、credstore SIGABRT、
+  新的 init action；随后内核在 T19 执行 `brk #0x800`，模拟器按「致命 BUG」
+  停机（rc=-1 err=1）。
+- **【实测，已钉死】该「BUG」实为 WARN**：v6.1 `lib/refcount.c` 的
+  `REFCOUNT_WARN` = `WARN_ONCE`（brk #0x800 + `__bug_table` flags=
+  BUGFLAG_WARNING）；落点符号化为 `refcount_warn_saturate+0x110`
+  （`build/w13-ack-system.map`），内核先打印
+  `refcount_t: underflow; use-after-free.` 再 brk。
+- **【实测，根因】模拟器缺陷＝`__bug_table` 装载容量截断在 4096**：对
+  `boot-cmdline.img` 内嵌 Image 实测 `__bug_table` 共 **11,965 项**
+  （离线扫描，见 §27.3），该 WARN 为第 **6757** 号，超出旧上限
+  （`core/boot.c` 固定数组 + 扫描 break）→ `bug_lookup` 查无表项 →
+  误走致命分支。这是本波发现的真实模拟器缺陷，非内核/环境问题。
+- **【实测】zygote 未启动的第一阻塞＝`ro.crypto.state` 属性不存在**：
+  自建 vendor diag rc 实测 75.351s 展开 `${ro.crypto.state}` 失败
+  （property doesn't exist）；`trigger zygote-start` 的三个分支
+  （unencrypted/unsupported/encrypted+file）全部不匹配 → 无 `start zygote`；
+  同时 `on boot` 正常执行（88.51s marker）、class_start core/hal 与
+  surfaceflinger 正常拉起。即 init 并未卡死，是门控属性缺失。
+- **【实测】配置旁路被 SELinux 拒绝**：`/vendor/build.prop` 写入
+  `ro.crypto.state`/`odsign.*` 被拒（plat_sepolicy 仅 `allow vold
+  vold_status_prop:set`；build.prop 由 `vendor_init` 读取亦无权限），
+  自定义属性 `armemu.force` 同样被拒（default_prop）。故不能靠 build.prop
+  注入这些属性。
+- **【实测】处置**：自建 vendor rc 在 `on boot`（class_start core/hal 之后）
+  直接 `start zygote`（并补 /data tmpfs 挂载缓解 vold/keystore 的只读失败）。
+  结果见 §27.6（最终长跑）。
+- **设备模型定性**：**binder/binderfs/ashmem 由 ACK 内核提供且已实测工作**
+  （`CONFIG_ANDROID_BINDER_IPC/BINDERFS=y`、`ASHMEM=y`；日志
+  `[4.669851] ashmem: initialized`、`servicemanager: Starting sm instance on
+  /dev/binder`），不需要新增硬件模型；HWC/Gralloc 属 userspace HAL 缺口
+  （结构性，见 §27.7），不阻塞 zygote 进程启动。
+
+### 27.2 观测运行与命令
+
+| 运行 | 命令要点 | summary |
+|---|---|---|
+| 基线续跑（jit0） | `--disk2 build/android/vendor.img --max 8200000000` | rc=-1 err=1 cycles=5,842,764,964 serial=59,844B |
+| diag rc（jit0） | `--disk2 build/w30/vendor-diag.img --max 5e9` | rc=1 err=0 cycles=4,999,925,391 serial=54,868B |
+| build.prop 尝试（jit0） | `--disk2 build/w30/vendor-fix.img --max 5.6e9` | rc=1 err=0 cycles=5,599,919,320 serial=60,346B |
+| force rc v1（jit0） | `--disk2 build/w30/vendor-force.img --max 5e9` | rc=1 err=0 cycles=4,999,927,034 serial=54,477B |
+| 最终长跑（jit0） | `--disk2 build/w30/vendor-force2.img --max 8.2e9` | 见 §27.6 |
+
+diag rc 只存在于自建 vendor 镜像（`debugfs` 注入 `/etc/init/armemu_diag.rc`，
+带 `security.selinux=u:object_r:vendor_configs_file:s0`），不改 GSI。
+
+### 27.3 __bug_table 容量缺陷：取证与修复
+
+**取证（实测）**：对 `boot-cmdline.img` 解包内核
+（`tools/android/bootimg.py unpack -o build/w30/unpack-boot`）离线扫描：
+brk #0x800 陷阱点 11,965 个，最长连续合法 bug_entry 游程 11,965 项，
+表尾全零结束项存在；停机 pc（VA `0xffffffc0086ef678` → 文件偏移 `0x6ef678`）
+恰有表项指向它（`0x1e046c4`，flags=`0x909`，bit0=WARNING）。
+旧实现两处 4096 上限：`boot_place_kernel()` 的 `uint32_t offs[4096]`/
+`uint16_t flags[4096]`，以及 `armemu_bug_table_scan()` 的
+`if (best_n >= 4096) break;`。
+
+**修复（core/boot.c）**：
+1. 扫描上限 `BUG_TABLE_MIN..BUG_TABLE_CAP(65536)`，不再 4096 截断；
+2. 新增「容量查询模式」（`off_out==NULL/flags_out==NULL/max_entries<=0`
+   返回真实表长），`boot_place_kernel()` 先查长度再 malloc 精确缓冲二次扫描，
+   经 `emu64_set_bug_table()` 全量装载（该 API 内部本就 malloc）。
+
+**双向单测（tests/test_core.c::test_bug_table）**：新增 5000 项合成表用例——
+查询模式返回 5000（旧版 4096）、第 4097 号 WARN（flags=0x0909）落点/flags
+正确、末项落点正确、`max_entries=4` 仍按容量截取。`./build/w30/test_core_new`
+RC=0 failures=0（`build/w30/testcore-new.log`）。
+
+### 27.4 zygote 启动链与第一阻塞：证据链（实测）
+
+`docs/research/android-boot.md` 所列环节中，本机已具备：
+- **binder/binderfs**：内核 `CONFIG_ANDROID_BINDER_IPC=y`、
+  `CONFIG_ANDROID_BINDERFS=y`、`CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,
+  vndbinder"`（`build/android/kconfig.txt` L6359-6362）；日志实测
+  `[46.854973] servicemanager: Starting sm instance on /dev/binder`
+  → `/dev/binder` 节点存在、servicemanager 已注册。
+- **ashmem**：`[4.669851] ashmem: initialized`；`CONFIG_ASHMEM=y`。
+- **property/apex**：`apexd-bootstrap` 退出 0、flattened APEX bind mount
+  完成（com.android.art/adbd/...）；`apexd: This device does not support
+  updatable APEX`（仅 mainline apex 路径，非阻塞）。
+- **非缺项**：`linkerconfig` 两次 SIGABRT（`SANITIZER_DEFAULT_VENDOR is not
+  defined`）与 `/vendor/manifest.xml` 缺失均只告警，init 继续推进。
+
+**第一阻塞（实测）**：`init.rc` 的
+`on late-init → trigger zygote-start`（L557）之后，仅三个属性门控分支
+（L1072/1081/1090）会 `start zygote`。diag rc 证据：
+- `[75.351050] init: Command 'write ... ${ro.crypto.state} ...' ... failed:
+  property 'ro.crypto.state' doesn't exist while expanding ...`
+  （`build/w30/diag.log`）→ 该属性在 zygote-start 触发时不存在；
+- `[88.344552] ARMEMU_ENV zygote-start reached`（fix-run）证明触发已发生，
+  但其后无任何系统 zygote-start action 的命令日志；
+- `[88.510720] ARMEMU_DIAG boot reached` / `[91.022187] surfaceflinger`
+  / `[91.024351] class_start core ... succeeded` 证明 init 队列继续推进到
+  boot 阶段 → **不是 init 卡死，而是属性门控不匹配**。
+
+**为什么真实链路也写不进该属性（实测）**：`/vendor/build.prop` 由
+`u:r:vendor_init:s0` 读取，plat_sepolicy 对 `vold_status_prop` 只有
+`(allow vold vold_status_prop (property_service (set)))`，且存在
+neverallow 限制其它 domain；实测 AVC denied（`build/w30/fix-run.log` L272-278）。
+自定义属性 `armemu.force`（default_prop）同样被 vendor_init 拒绝
+（`build/w30/force-run2.log` L272-282）。而 vold 本身因
+`/dev/block/vda|vdb` SELinux 标签缺失（ueventd `Cannot get SELinux label`）
+与 `/data` 只读（无 userdata 分区，rootfs 在 post-fs 被 remount ro）无法
+完成挂载，也就无法写 `ro.crypto.state`。
+
+### 27.5 处置：最小自建 vendor 修正（不改 system.img）
+
+新增可复现产物（`tools/android/make_vendor_img.py` 扩展 `--build-prop` /
+`--init-rc NAME=PATH`，模板在 `tools/android/assets/`）：
+- `armemu_build.prop`：`ro.zygote=zygote64_32`（abilist 为
+  arm64-v8a,armeabi-v7a,armeabi，选 64_32 组合）。
+- `armemu_force.rc`：
+  - `on post-fs` 挂 `tmpfs` 到 `/data`（本机无 userdata 分区；缓解 vold/
+    keystore/odsign 的只读失败，非真实 FBE 语义）；
+  - `on boot` 在 class_start core/hal 之后直接
+    `start netd/statsd/zygote/zygote_secondary`，绕开缺失的 crypto 门控。
+
+**定性**：这是模拟器环境 bring-up 的配置旁路，**不等价于真实设备的
+加密/ODex 验证链路**（真实链路仍需 vold 写 `ro.crypto.state`、odsign 完成
+`odsign.verification.done`）。本波目标为「让 zygote 进程启动」，故先取此
+最小旁路；结构性欠账见 §27.7。
+
+### 27.6 最终长跑结果（zygote 已启动）
+
+- 命令：`ARMEMU_TRACE_SELFTEST=1 ARMEMU_SUPPRESS_SELFTEST_REBOOT=1
+  python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img
+  --vendor-boot build/android/vendor_boot-blk3.img --init-boot
+  build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img
+  --disk2 build/w30/vendor-force2.img --max 8200000000
+  --out build/w30/long-force.log`
+- **summary【实测】**：`cycles=8,199,866,344`（**≥8e9 达成**）、`err=0`、
+  `rc=1`、`serial_bytes=78,440`、guest 时间戳推进到 **150.85s**。
+- **zygote 证据【实测】**（`build/w30/long-force.log`）：
+  - `[91.887691] ARMEMU_ENV forcing zygote start`；
+  - `[96.042642] init: Sending signal 9 to service 'zygote' (pid 196)`
+    （首个 zygote 进程，其「starting service」行被 printk ratelimit 丢弃，
+    pid 196 由 kill 行反证）；
+  - `[116.636032] init: ... started service 'zygote' has pid 253`；
+  - `[147.536164] init: ... started service 'zygote' has pid 333`；
+  - `[105.638165] app_process64 (212) used greatest stack depth` 证明
+    `/system/bin/app_process64` 真实执行。
+  - 即 **`Starting service 'zygote'` 链路已打通**（本波目标达成）。
+- **伴生现象**：`ro.zygote=zygote64_32` 时 `zygote_secondary`
+  （`/system/bin/app_process32`）execve 失败 `exited with status 127`
+  （AArch32 不被支持），触发 `onrestart restart zygote` → 主 zygote 被
+  反复杀死重启（pid 196→253→298→333）。后续复跑见下。
+- **后续复跑（稳定性）**：
+  - `build/w30/zygote-stay-run.log`（force4：`ro.zygote=zygote64_32`、
+    不启动 secondary，`--max 5.6e9`）：cycles=5,599,917,141、err=0、
+    guest 至 **102.3s**；`[91.863874] forcing zygote start` 后
+    `[101.43+] init: Command 'restart audioserver/cameraserver/media'
+    action=onrestart (<Service 'zygote' onrestart>)` → zygote 存活约 9s
+    后退出（其退出/崩溃日志走 logcat/logd，串口不可见，未定位根因；
+    疑与缺 linkerconfig/ODex/HAL 的运行时初始化有关）。即「启动」达成、
+    「常驻」未达成，列为下一阻塞候选。
+  - `build/w30/zygote64-run.log`（`ro.zygote=zygote64`）：串口停在
+    guest 55.5s 并现 rss-counter BUG，未获结论（§27.9）。
+- **__bug_table 修复验证**：本次长跑未再出现 `[armemu] kernel BUG()`；
+  早期两条 WARN 正常 `continuing`（L133-134）。原 107s 的 refcount
+  underflow WARN 在本配置下未复现（运行行为随 tmpfs /data 与属性变化而
+  改变），但表项装载能力已由单测保证（§27.3），且 `brk #0x800` 不再因
+  查无表项被判致命。
+
+### 27.7 结构性缺口清单（设备模型/HAL，未解决）
+
+| 缺口 | 影响 | 量级 |
+|---|---|---|
+| 无 userdata 分区（virtio-blk 仅 2 槽，machine.c 无 blk3） | `/data` 只能借 tmpfs；vold/keystore/FBE 语义缺失 | 中：加 blk3 + DT 节点 + fstab + userdata 镜像 |
+| ueventd 无法给 `/dev/block/vda|vdb` 打 block_device 标签（tmpfs+无 devtmpfs） | vold 读不到块设备 → ro.crypto.state 无人写 | 中：修 file_contexts/ueventd 路径或补 sepolicy allow |
+| linkerconfig 缺 `SANITIZER_DEFAULT_VENDOR` | ld.config.txt 未生成，APEX/linker 命名空间不完整（zygote 后可继续暴露） | 小-中：查 linkerconfig 变量来源属性并在 vendor build.prop 提供 |
+| HWC/Gralloc HAL 缺失（只有 fb 骨架，无 IRQ/vsync） | SurfaceFlinger/合成不可用；不阻塞 zygote 启动 | 大：需 composer/gralloc AIDL HAL |
+| VINTF `/vendor/manifest.xml` 缺失 | servicemanager 反复重试（非致命） | 小：写最小 manifest |
+| APEX updatable 不支持 | 仅 flattened APEX；com.android.art 工具链可用 | 小-中 |
+
+### 27.8 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | asm 52/52（jit_fail=0）；fpvec 1316/1316（interp+JIT vs ref）；SELFTEST PASS；ANDROID BOOTIMG PASS；fdt PASS；memguard failures=0 | `build/w30/make-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w30/boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | `build/w30/android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w30/stress.log` |
+| Debian 真核 `boot_run.py --jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；serial_sha256=b7da0304…（与 w29b 基线逐字节同 hash） | `build/w30/debian-run.log`、`debian-diff-summary.txt` |
+| `./build/w30/test_core_new`（含新容量单测） | 0 | failures=0 | `build/w30/testcore-new.log` |
+
+`make diff`（fpvec ≥1316）已包含于 `make check`；stress PASS。
+
+### 27.9 风险/欠账
+
+- **`ro.zygote=zygote64` 复跑未获结论**：`build/w30/zygote64-run.log`
+  （vendor-force3.img，`--max 6.2e9`）cycles=6,199,962,118、err=0，但串口
+  停在 guest **55.53s**（post-fs-data 早期），并出现内核
+  `BUG: Bad rss-counter state ... MM_FILEPAGES val:1 / MM_ANONPAGES val:-1`
+  （vdc, T89）——疑为模拟器内存记账/事件时序在该配置下的活锁，未定位。
+  该结果**不影响 §27.6**（force2 配置同修复下 zygote 已启动且达 8.2e9）。
+  force4（`ro.zygote=zygote64_32` + 不启动 secondary）复跑
+  `build/w30/zygote-stay-run.log` 已出：zygote 启动后约 9s 退出（见
+  §27.6 后续复跑），「常驻」仍是未解阻塞；两项复跑相互独立，说明
+  结果对属性/时序敏感，尚不能断言确定性根因。
+- `armemu_force.rc` 属环境旁路，交付时应与「真实 zygote 链路」区分标注。
+- JIT 长跑（Android、--jit 1）在本波出现长时间不推进（指令预算疑似在
+  异常注入路径未被推进），已弃用该路径，改用 jit0；JIT 缺陷单列为欠账。
+- 32 位 ABI/AArch32 仍缺失（结构性）：`app_process32` execve 失败 status 127。

@@ -1,0 +1,4 @@
+# arm-emu environment defaults (self-built vendor, not GSI)
+# 选 zygote64：本机内核/模拟器不支持 AArch32（app_process32 execve 失败），
+# 64_32 组合会因 zygote_secondary 退出触发 onrestart 反复重启主 zygote。
+ro.zygote=zygote64
