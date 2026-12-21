@@ -2,7 +2,15 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-20（**波31：消除 32 位 zygote 依赖 + zygote 退出定性**——
+> 最近更新：2026-12-21（**波34：netd/statsd 死因闭环、四项 ISA 修复与
+> zygote 常驻验证**——① netd `exit(1)`＝libprocessgroup 读 `/dev/cgroup_info/
+> cgroup.rc` 被 SELinux 拒（`/dev` tmpfs 误标 `device:s0`），自建 vendor CIL
+> 放行；② statsd `exit(1)`＝linker 找不到 `libstatssocket.so`，vendor 符号
+> 链接到 APEX；③ netd SIGILL 补 LD2/3/4·ST2/3/4 后变址与 SCVTF(FP-lane)；
+> ④ surfaceflinger/zygote SIGILL 补 FMOV 向量立即数与标量 FMADD 族。
+> 回归 make check/boottest/android_check/stress RC=0（fpvec 1435/1435）、
+> Debian 归一化串口一致。详见 L4B-STATUS §31。）
+> 前一轮 2026-12-20（**波31：消除 32 位 zygote 依赖 + zygote 退出定性**——
 > ①`ro.zygote=zygote64`＋分区级 `ro.vendor.product.cpu.abilist*`（全局直写被
 > SELinux 拒）实测合成 `ro.product.cpu.abilist=arm64-v8a`、无 32 位 secondary；
 > ②zygote ~9s 死因定性为内核 SLUB/maple 元数据损坏→Oops（runG pid207
@@ -78,6 +86,23 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-21 · **波34：netd/statsd 死因闭环、四项 ISA 修复与 zygote 常驻验证**。
+  ① **netd `exit(1)` 根因（实测）**：`CgroupGetControllerPath("cgroup2")`
+  失败分支（反汇编 netd `main` `0x59a9c`/`0x59b08–0x59b34`）；运行期 AVC
+  拒绝 netd 读 `/dev/cgroup_info/cgroup.rc`（`/dev` tmpfs 误标 `device:s0`）。
+  自建 vendor CIL 放行后 netd 越过该分支（runFix3 无 denial/退出）。
+  ② **statsd `exit(1)` 根因（实测）**：linker 搜索 `/system/lib64`、
+  `/odm/lib64`、`/vendor/lib64` 找不到 `libstatssocket.so`；vendor 加
+  `/vendor/lib64/libstatssocket.so -> /apex/com.android.os.statsd/lib64/...`
+  后不再退出。
+  ③ **netd SIGILL（实测）**：补 LD2/3/4·ST2/3/4 后变址
+  （`ld2 .2d post #32`=netd+0x74488）与 SCVTF(FP-lane)
+  （`scvtf d1,d1`=libnetdutils+0x1b138）。
+  ④ **surfaceflinger/zygote SIGILL（实测）**：补 FMOV 向量立即数
+  （`.2s/.4s/.2d`）与标量 FMADD/FMSUB/FNMADD/FNMSUB。
+  ⑤ **回归**：make check/boottest/android_check/stress RC=0
+  （asm 52/52、fpvec **1316→1435**）、Debian 归一化串口一致。
+  zygote 稳定性见 L4B-STATUS §31.6（最终长跑）。
 - 2026-12-21 · **波32：mem_write 区间 watchpoint + freelist 污染写入者抓捕**。
   ① **工具（实测）**：`core/arm64.c` 新增 env 门控写点监视器——VA/PA 区间
   （起止/掩码、最多 4 段）、PC/EL/宽度/数据/cycle 环形记录、异常值过滤、
@@ -1062,3 +1087,32 @@
 - **风险/欠账**：**未达成 zygote 常驻**；netd exit(1) 分支、keystore2
   崩溃指令归因未闭环；实验 rc 脆弱性；既有结构缺口（HAL/VINTF/userdata/
   linkerconfig/AArch32）照旧。日志与证据见 docs/android/L4B-STATUS.md §30。
+
+## 24. 波34：netd/statsd 死因闭环与四项 ISA 修复（2026-12-21）
+
+- **netd `exit(1)`（实测闭环）**：`main` 分支
+  `CgroupGetControllerPath("cgroup2")` 失败 → "Failed to find cgroup v2
+  root" → exit(1)（反汇编 `build/w34/main.dis`）。根因＝`/dev` 为 tmpfs、
+  `/dev/cgroup_info/cgroup.rc` 继承 `device:s0`，netd 读取被 SELinux 拒
+  （runNetTrace.tee AVC）。处置＝自建 vendor CIL 放行 netd 读 device 文件
+  （环境旁路；restorecon 未生效）。
+- **statsd `exit(1)`（实测闭环）**：linker 找不到 APEX 内
+  `libstatssocket.so`（trace 捕获三次搜索路径 + 退出前 stderr 文本）；
+  处置＝vendor `/lib64/libstatssocket.so -> /apex/com.android.os.statsd/
+  lib64/libstatssocket.so` 符号链接。
+- **netd SIGILL ×2**：LD2/3/4·ST2/3/4 后变址（netd+0x74488，
+  `ld2 .2d post #32`）、SCVTF(FP-lane)（libnetdutils+0x1b138，
+  `scvtf d1,d1`），均已实现并补 fpvec/refmodel/test_core。
+- **surfaceflinger/zygote SIGILL ×2**：FMOV 向量立即数
+  (`0x0F03F600`)、标量 FMADD/FMSUB/FNMADD/FNMSUB（`0x1F400860`），
+  同上补齐。
+- **zygote 常驻：未达 >60s**。最长连续 ≈50s；确切阻塞＝surfaceflinger
+  SIGABRT（113.7s/138.9s）→ 其 rc `onrestart restart --only-if-running
+  zygote` 连带杀 zygote（runFinal2.tee L690–695）。取证跑 runSF.*。
+- **回归**：make check RC=0（asm 52/52、fpvec **1316→1435**、memguard=0）、
+  boottest RC=0、android_check RC=0、stress 4/4 PASS；Debian `--jit 0
+  --max 2e9` err=0、去摘要归一化串口 239/239 一致
+  （`build/w34/regress4.log`、`build/w34/debian4-summary.log`）。
+- **欠账**：netd CIL allow 触发 plat neverallow（secilc -N 接受）；
+  restorecon 未生效原因未定位；HWC/Gralloc/VINTF/userdata/linkerconfig/
+  AArch32 等结构缺口照旧；surfaceflinger abort 根因未取证完。

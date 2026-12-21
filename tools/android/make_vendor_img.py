@@ -64,6 +64,21 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 (allow init logcat_exec (file (read getattr map execute open watch watch_reads)))
 (typetransition init logcat_exec process dumpstate)
 (allow dumpstate logcat_exec (file (entrypoint)))
+; wave34: CONFIG_DEVTMPFS=n -> /dev is tmpfs; the /dev/cgroup_info created by
+; first-stage init inherits device:s0, but libprocessgroup must read cgroup.rc.
+; plat_file_contexts maps it to cgroup_rc_file and plat policy already allows
+; domain read/open there; permit init restorecon relabel of this tmpfs node.
+; Emulator-only environment bypass, not real-device semantics.
+(allow init device (dir (relabelfrom relabelto)))
+(allow init device (file (relabelfrom relabelto)))
+(allow init cgroup_rc_file (dir (relabelto)))
+(allow init cgroup_rc_file (file (relabelto)))
+; Fallback (wave34): if restorecon above cannot relabel the tmpfs node at
+; runtime, netd must still read the mislabeled device:s0 cgroup.rc to get
+; past its startup CgroupGetControllerPath() check. Emulator-only bypass;
+; real devices use devtmpfs and never hit this. Remove once relabel verified.
+(allow netd device (dir (search)))
+(allow netd device (file (read getattr open ioctl lock map watch watch_reads)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/

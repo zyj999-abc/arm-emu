@@ -2791,3 +2791,144 @@ Debian 真核路径内容逐字节同 w32 基线，未回退。
 4. 既有结构缺口照旧：HWC/Gralloc HAL、VINTF manifest、userdata 分区、
    linkerconfig 变量、AArch32。
 5. **不宣称 zygote 常驻、不宣称已 fork 应用。**
+
+## 31. 波34：netd/statsd 死因闭环、ISA 缺口修复与 zygote 常驻验证（本波）
+
+### 31.1 结论（先定性）
+
+- **【实测】netd `exit_group(1)` 的直接根因＝SELinux 拒绝读
+  `/dev/cgroup_info/cgroup.rc`**。netd `main` 的最早退出分支为
+  `CgroupGetControllerPath("cgroup2")` 失败 → `ALOGE("Failed to find
+  cgroup v2 root %s")` → `exit(1)`（反汇编 `build/w34/main.dis`
+  `0x59a9c bl CgroupGetControllerPath`；`0x59b08..0x59b34` 失败分支）。
+  本机 `CONFIG_DEVTMPFS=n`，`/dev` 为 tmpfs，init 第一阶段创建的
+  `cgroup_info` 继承 `device:s0`；netd 读取被拒（serial AVC，ino=326）。
+  自建 vendor CIL 显式允许 netd 读该 tmpfs 文件后，netd 越过该分支。
+- **【实测】statsd `exit_group(1)` 根因＝动态链接器找不到
+  `libstatssocket.so`**（APEX 二进制；trace 捕获 linker 依次搜索
+  `/system/lib64`、`/odm/lib64`、`/vendor/lib64` 均 ENOENT，随后向
+  stderr 打印 `library "libstatssocket.so" not found: needed by main
+  executable` 并退出）。在自建 vendor 放置
+  `/vendor/lib64/libstatssocket.so -> /apex/com.android.os.statsd/lib64/
+  libstatssocket.so` 符号链接后 statsd 不再退出。
+- **【实测】修好上述两项后核心服务转为 `SIGILL`，共命中四个模拟器未实现
+  编码**：① netd `ld2 {v6.2d,v7.2d},[x11],#32`（LD2/3/4、ST2/3/4 后变址，
+  netd 偏移 `+0x74488`）；② netd/libnetdutils `scvtf d1,d1`（SCVTF 标量
+  FP-lane 源，偏移 `+0x1b138`）；③ surfaceflinger `fmadd d0,d3,d0,d2`
+  （标量 FMADD/FMSUB/FNMADD/FNMSUB，pc=7ea4a57610）；④ surfaceflinger/
+  zygote `fmov v0.2s,#1.0`（FMOV 向量立即数 .2s/.4s/.2d）。均已实现
+  并补 fpvec/refmodel/test_core 用例。
+- **【实测】zygote 稳定性**：见 §31.6（本波最终长跑）。
+
+### 31.2 netd cgroup 分支：证据链
+
+| 环节 | 命令/文件 | 关键行 |
+|---|---|---|
+| main 分支 | 提取 `/system/bin/netd`（debugfs，仅读 GSI）→ `.gnu_debugdata` 取符号 → capstone 反汇编 | `0x59a9c bl CgroupGetControllerPath`；`0x59ae4 add x1,0x11e5f("libnetd_updatable_init success")`；失败串 `0x11143 "Failed to find cgroup v2 root %s"` |
+| 运行期 denial | `build/w34/runNetTrace.tee`（基线 vendor） | `[96.934786] avc: denied { read } comm="netd" name="cgroup.rc" dev="tmpfs" ... tcontext=u:object_r:device:s0`；`[98.161423] Service 'netd' (pid 182) exited with status 1` |
+| 同族服务 | 同上 | lmkd/logd 同文件 denial（L330/L361），logd `open() failed ... Permission denied` |
+| 修复生效 | `build/w34/runFix3.tee`（fix3 镜像） | 89s 后无 netd cgroup.rc denial；无 `Service 'netd'` 退出 |
+
+### 31.3 statsd 死因与修复
+
+- trace 取证：`ARMEMU_TRACE_PROC='netd,statsd'` 环形缓冲按退出线程 tid
+  反查（`core/arm64.c` 波34 重写追踪器；旧版 SP 精确过滤恒空）。
+  `build/w34/runNetTrace.err` L1138–1140 记录三次 openat 搜索路径，
+  L1159 记录退出前 stderr 文本。
+- 修复：`tools/android/make_vendor_img.py` 生成的 vendor 镜像中
+  `debugfs symlink /lib64/libstatssocket.so /apex/...`，并烧
+  `security.selinux=u:object_r:vendor_file:s0`。
+- 实证：`build/w34/runFix3.tee` 无 statsd 退出；后续长跑亦无。
+
+### 31.4 netd SIGILL：两条 ISA 缺口
+
+1. **LD2/3/4 与 ST2/3/4 后变址**（`0x4CDF8D66` = `ld2 .2d post #32`）。
+   - 现场：`build/w34/runDiag4.err [undef 0] pc=5c1b6b4488 insn=4cdf8d66`；
+     `pc-insn_off = 0x5c1b640000`（页对齐），指令字节存在于 netd
+     文件偏移 `0x74488`（脚本核验）。
+   - 修复：`neon_ldst_multi_one()` 支持 bit23=1（Rm=bits20:16，
+     Rm=31 立即数增量 `nstruct*(Q?16:8)`，否则 X[m]；访存成功后写回）。
+   - 基准：clang 对拍 `ld2/ld3/ld4/st2 .2d post-imm` 编码。
+2. **SCVTF（标量，FP lane 位型有符号整数源）**（`0x5E61D821` =
+   `scvtf d1,d1`）。
+   - 现场：`build/w34/runDiag5.err [undef 0] pc=7d9809d138 insn=5e61d821`；
+     `pc-0x1b138 = 0x7d98082000`（页对齐），指令位于
+     `libnetdutils.so` 计时路径（`fcvtzs d1,d0` 后紧接 `scvtf d1,d1`）。
+   - 修复：`fp_scalar_decode` 放行顶字节 `0x5E`，新增
+     `FPF_SCVTF_R`（与既有 `FPF_UCVTF_R` 同构、按有符号解释），
+     沿用 long double 精确转换 + IXC 判定。
+3. **标量 FMADD/FMSUB/FNMADD/FNMSUB**（`0x1F400860` 等）。
+   - 现场：`build/w34/runFixAll.err [undef 1] pc=7ea4a57610 insn=1f400860`；
+     `surfaceflinger` SIGILL → 其 rc `onrestart restart --only-if-running
+     zygote` 连带重启 zygote（runFixAll.tee L634–648）。
+   - 修复：`FPF_FMA` 族，宿主 libm `fma/fmaf` 单次舍入；精确值用
+     long double 比较置 IXC。编码字段 o1=bit21、o0=bit15、Ra=bits14:10。
+4. **FMOV 向量立即数 .2s/.4s/.2d**（`0x0F03F600` / `0x4F03F600` /
+   `0x6F03F600`）。
+   - 现场：`[undef 0]/[undef 3]` 命中；原实现把 cmode=F/op=0 判非法、
+     op=1（.2d）误按 MVNI/BIC 执行。
+   - 修复：在 AdvSIMD MOVI 块内实现；imm8[7]=符号，
+     E=((imm8[6:4]+4)&7)-3，尾数 imm8[3:0]/16；clang/Unicorn 逐值对拍。
+
+### 31.5 处置清单（均为自建 vendor / 模拟器语义，未改 GSI system.img）
+
+- `tools/android/assets/armemu_force_w34.rc`：post-fs-data 与 boot 各执行
+  `restorecon -R /dev/cgroup_info`（实测未改变标签，保留作诊断）。
+- `tools/android/make_vendor_img.py` VENDOR_CIL：`allow init device
+  {dir,file} relabelfrom/relabelto`、`allow init cgroup_rc_file ...
+  relabelto`；兜底 `allow netd device {dir(search),file(read...)}`
+  （仅模拟器环境旁路；真实设备用 devtmpfs，不需要）。
+- vendor 镜像 `/lib64/libstatssocket.so` 符号链接（statd 链接修复）。
+- `core/arm64.c`：诊断追踪器重写（多子串、tid 反查、write/xattr 捕获、
+  致命信号前导出、execve 门控）＋ LD234 后变址 ＋ SCVTF_R ＋ FMOV 向量
+  立即数 ＋ 标量 FMADD 族。
+- `tools/simd_ref.py`/`tools/fpvec_diff.py`/`tests/test_core.c`：同步
+  参考模型与测试。
+
+### 31.6 zygote 稳定性实测（结论：**未达 >60s，确切阻塞＝surfaceflinger SIGABRT**）
+
+- **`build/w34/runFixAll.*`（仅修 netd/statsd/LD2/SCVTF，未修 FMA/FMOV）**：
+  zygote 首实例约 89.2→139.1s（≈50s）后被杀；其间 netd 已无 exit(1)、
+  无 SIGILL；surfaceflinger 于 113.7s `received signal 6`（SIGABRT），
+  init 执行其 rc `onrestart restart --only-if-running zygote`
+  （L690–695）。
+- **`build/w34/runFinal2.*`（四项 ISA 全修 + netd/statsd vendor 修复）**：
+  - netd/statsd 全程存活（无退出、无 SIGILL）；
+  - surfaceflinger 仍于 113.7s / 138.9s 两次 SIGABRT（重启后再次），
+    连带 zygote 于 139.1s 重启；zygote 最长连续 **≈50s < 60s**；
+  - `[undef]` 计数 0（LD2/SCVTF/FMOV/FMA 缺口确实消除）。
+- **下一阻塞**：surfaceflinger SIGABRT 根因。取证跑 `build/w34/runSF.*`
+  （按 tid 导出致命信号前 syscall）未捕获到 abort 文本（该进程两次
+  SIGABRT，tgkill 路径未命中环形导出）；**【推断】** surfaceflinger
+  二进制含 `Could not initialize Vulkan RenderEngine!` 致命串，本环境
+  无 GPU/Vulkan/HWC/Gralloc HAL，属结构性缺口候选。其 rc
+  `onrestart restart --only-if-running zygote` 是 zygote 常驻的直接杀手；
+  且 SF 被杀后会被再次拉起（pid 178→247→312），仅靠 vendor rc
+  `stop surfaceflinger` 无法根治（实测自动重启）。
+
+### 31.7 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；asm 52/52（jit_fail=0）；fpvec **1435/1435**（1316→+63 LD234 post +16 SCVTF_R +24 FMOV/FMA）；SELFTEST/ANDROID BOOTIMG PASS；memguard failures=0 | `build/w34/regress-final.log`（同 `regress4.log`） |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | 同上 |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | 同上 |
+| Debian `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；去 JSON 摘要后归一化串口与 w17 基线 239/239 行一致 | `build/w34/debian4-summary.log` |
+
+### 31.8 结构性缺口与下一阻塞
+
+1. `restorecon /dev/cgroup_info` 未生效（无 setxattr 调用/标签仍
+   device:s0），netd 依赖 CIL 兜底 allow；理想修复＝启用 devtmpfs 或
+   正确 restorecon（未定位原因，欠账）。
+2. netd CIL allow 触发 plat neverallow（`base_typeattr_656 device file
+   read`）；当前 secilc 以 `-N` 接受。属环境旁路，需标注。
+3. `libstatssocket.so` 符号链接依赖 APEX 挂载路径；linkerconfig
+   `SANITIZER_DEFAULT_VENDOR` 缺失这一结构缺口仍在。
+4. **surfaceflinger SIGABRT（新增阻塞）**：两次 abort 后均被重新拉起，
+   其 rc 连带重启 zygote；根因疑为 Vulkan/RenderEngine/GPU HAL 结构缺口
+   （未取证到 abort 文本）。候选处置：`debug.renderengine.backend=gles`
+   属性或提供最小 GPU/HWC 桩；属下一波。
+5. 其它结构缺口照旧：HWC/Gralloc HAL、VINTF manifest、userdata 分区、
+   AArch32。
+6. **不宣称 zygote 常驻（本波 ≈50s < 60s）、不宣称已 fork 应用**；
+   常驻口径见 §31.6。

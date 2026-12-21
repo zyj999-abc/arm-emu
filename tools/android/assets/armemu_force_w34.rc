@@ -1,0 +1,63 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波34
+# 在波31/33 force.rc 基础上，增加 /dev/cgroup_info 的 restorecon。
+#
+# 依据（波33 实测）：netd exit_group(1) 触发 init onrestart restart zygote。
+# netd main 的最早退出分支为
+#   if (!CgroupGetControllerPath("cgroup2", &path)) {
+#       ALOGE("Failed to find cgroup v2 root %s", strerror(errno)); exit(1);
+#   }
+# （反汇编 build/w34/main.dis：0x59a9c bl CgroupGetControllerPath；
+#   0x59b08..0x59b34 为该失败分支）。而 libprocessgroup 的 CgroupMap 需要读
+# /dev/cgroup_info/cgroup.rc。本机内核 CONFIG_DEVTMPFS=n，/dev 为 tmpfs，
+# init 第一阶段创建的 cgroup_info 未被 relabel，实测 tcontext=device:s0，
+# netd/logd/lmkd/statsd 读取均被 SELinux 拒绝（build/w33/runNet.tee L564 等），
+# plat_sepolicy.cil 中 cgroup_rc_file 对 domain 已有 read/open（实测 grep），
+# 因此只需把标签恢复为 plat_file_contexts 规定的 cgroup_rc_file。
+#
+# 该修复只作用于自建 vendor 的 init rc，不改 GSI system.img。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    # /dev/cgroup_info 由 init 第一阶段创建（/dev 为 tmpfs、无 devtmpfs），
+    # 继承 device:s0。plat_file_contexts 规定 /dev/cgroup_info(/.*)? 应为
+    # cgroup_rc_file。此处显式 restorecon，使 libprocessgroup 能读 cgroup.rc。
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.product.cpu.abilist32:-U}] al64=[${ro.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    # 二次尝试：若 post-fs-data 时 /dev/cgroup_info 尚未创建，这里补 relabel。
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    # 波34 规避：surfaceflinger 在本环境约 113.7s 处 SIGABRT（无 HWC/Gralloc
+    # HAL，根因未定位），其 rc `onrestart restart --only-if-running zygote`
+    # 会连带杀死 zygote（实测 139.1s）。先停止该服务，隔离 zygote 稳定性；
+    # 属环境规避，非真实设备语义，欠账见 L4B-STATUS §31.8。
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    write /dev/kmsg "ARMEMU_LOGCAT tap begin\n"
+    exec_background - root root -- /system/bin/logcat -b crash
+    exec_background - root root -- /system/bin/logcat -b all -d -t 200
+    write /dev/kmsg "ARMEMU_LOGCAT tap end\n"
+    start netd
+    start statsd
+    start zygote
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d
+    exec_background - root root -- /system/bin/logcat -b main -d -t 800
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

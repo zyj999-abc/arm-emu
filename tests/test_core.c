@@ -2461,14 +2461,88 @@ static void test_simd_ldst_post(void) {
     CHECK(emu64_reg(e, 1) == 0x8140ull, "ld1 post：寄存器写回 x1 += x5(0x40)");
     emu64_free(e);
 
+    /* 波34：LD2/ST2 .2d 后变址（netd+0x74488 实测 ld2 {v6.2d,v7.2d},
+     * [x11],#32=0x4CDF8D66；原实现显式判非法 → EL0 undef → SIGILL）。
+     * 立即数增量 = nstruct*(Q?16:8)=32；寄存器写回用 Rm。 */
     e = mk();
     prog p3 = {0};
-    emit(&p3, 0x4CDFCC24u);                 /* LD2 形式（nibble=0xC，未分配） */
-    p3.n -= 4;
-    emu64_load(e, p3.buf, p3.n, ENTRY);
-    int rc2 = emu64_run(e, ENTRY, 100);
-    CHECK(rc2 == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
-          "ld2 post-index 未实现 → 显式非法（反向）");
+    uint32_t ld2_post_imm = 0x0C000000u | (1u << 30) | (1u << 22) |
+                           (1u << 23) | (31u << 16) | (8u << 12) |
+                           (3u << 10) | (1u << 5) | 4u;
+    emit(&p3, movz(1, 1, 0x8100, 0));
+    emit(&p3, movz(1, 3, 0x0201, 0));
+    emit(&p3, movk(1, 3, 0x0403, 1));
+    emit(&p3, movk(1, 3, 0x0605, 2));
+    emit(&p3, movk(1, 3, 0x0807, 3));
+    emit(&p3, str_x(3, 1, 0));
+    emit(&p3, str_x(3, 1, 8));
+    emit(&p3, str_x(3, 1, 16));
+    emit(&p3, str_x(3, 1, 24));
+    emit(&p3, ld2_post_imm);               /* ld2 {v4.2d,v5.2d},[x1],#32 */
+    emit(&p3, movz(1, 21, 0x9000, 0));
+    emit(&p3, 0x3C8002A4u);                /* stur q4,[x21] */
+    emit(&p3, ldr_x(6, 21, 0));
+    emit(&p3, 0x3C8002A5u);                /* stur q5,[x21] */
+    emit(&p3, ldr_x(7, 21, 0));
+    emit_exit(&p3);
+    run_prog(e, &p3, 1);
+    CHECK(emu64_reg(e, 6) == 0x0807060504030201ull &&
+          emu64_reg(e, 7) == 0x0807060504030201ull,
+          "ld2 .2d post-imm：v4/v5=模式");
+    CHECK(emu64_reg(e, 1) == 0x8120ull, "ld2 post-imm：x1 += 32");
+    emu64_free(e);
+
+    /* 寄存器写回（Rm=x5=+0x40）。 */
+    e = mk();
+    prog p4 = {0};
+    uint32_t ld2_post_reg = 0x0C000000u | (1u << 30) | (1u << 22) |
+                            (1u << 23) | (5u << 16) | (8u << 12) |
+                            (3u << 10) | (1u << 5) | 4u;
+    emit(&p4, movz(1, 1, 0x8100, 0));
+    emit(&p4, movz(1, 3, 0x0201, 0));
+    emit(&p4, movk(1, 3, 0x0403, 1));
+    emit(&p4, movk(1, 3, 0x0605, 2));
+    emit(&p4, movk(1, 3, 0x0807, 3));
+    emit(&p4, str_x(3, 1, 0));
+    emit(&p4, movz(1, 5, 0x0040, 0));
+    emit(&p4, ld2_post_reg);               /* ld2 {v4.2d,v5.2d},[x1],x5 */
+    emit_exit(&p4);
+    run_prog(e, &p4, 1);
+    CHECK(emu64_reg(e, 1) == 0x8140ull, "ld2 post-reg：x1 += x5(0x40)");
+    emu64_free(e);
+
+    /* ST2 .2d 后变址：先 ld2 填 v4/v5，再清零同缓冲并 st2 回写，校验内存与基址。 */
+    e = mk();
+    prog p5 = {0};
+    uint32_t st2_post_imm = 0x0C000000u | (1u << 30) |
+                           (1u << 23) | (31u << 16) | (8u << 12) |
+                           (3u << 10) | (1u << 5) | 4u;
+    emit(&p5, movz(1, 1, 0x8100, 0));
+    emit(&p5, movz(1, 3, 0x0201, 0));
+    emit(&p5, movk(1, 3, 0x0403, 1));
+    emit(&p5, movk(1, 3, 0x0605, 2));
+    emit(&p5, movk(1, 3, 0x0807, 3));
+    emit(&p5, str_x(3, 1, 0));
+    emit(&p5, str_x(3, 1, 8));
+    emit(&p5, str_x(3, 1, 16));
+    emit(&p5, str_x(3, 1, 24));
+    emit(&p5, ld2_post_imm);               /* 填 v4/v5，x1=0x8120 */
+    emit(&p5, movz(1, 1, 0x8100, 0));      /* 复位缓冲 */
+    emit(&p5, movz(1, 4, 0, 0));
+    emit(&p5, str_x(4, 1, 0));
+    emit(&p5, str_x(4, 1, 8));
+    emit(&p5, str_x(4, 1, 16));
+    emit(&p5, str_x(4, 1, 24));
+    emit(&p5, st2_post_imm);               /* st2 {v4.2d,v5.2d},[x1],#32 */
+    emit(&p5, movz(1, 22, 0x8100, 0));
+    emit(&p5, ldr_x(8, 22, 0));
+    emit(&p5, ldr_x(9, 22, 16));
+    emit_exit(&p5);
+    run_prog(e, &p5, 1);
+    CHECK(emu64_reg(e, 8) == 0x0807060504030201ull &&
+          emu64_reg(e, 9) == 0x0807060504030201ull,
+          "st2 .2d post-imm：交错落盘 pattern");
+    CHECK(emu64_reg(e, 1) == 0x8120ull, "st2 post-imm：x1 += 32");
     emu64_free(e);
 }
 
@@ -6624,6 +6698,73 @@ static void test_w26_isa_gaps(void) {
     emit_exit(&p);
     w26_run(e, &p);
     CHECK(emu64_reg(e, 29) == 0x40000000u, "ucvtf_r.s: 2 → 2.0f");
+    emu64_free(e);
+
+    /* --- 波34 SCVTF（标量 FP lane 位型→有符号 FP）：-2 → -2.0 --- */
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0xFFFE, 0));
+    emit(&p, movk(1, 4, 0xFFFF, 1));
+    emit(&p, movk(1, 4, 0xFFFF, 2));
+    emit(&p, movk(1, 4, 0xFFFF, 3));               /* x4 = -2 */
+    emit(&p, 0x9E670000u | (4 << 5) | 2);          /* d2 = x4 */
+    emit(&p, 0x5E61D841u);                          /* scvtf d1,d2 */
+    emit(&p, 0x9E660000u | (1 << 5) | 29);         /* x29 = d1 */
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0xC000000000000000ull, "scvtf_r.d: -2 → -2.0");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 4, 0xFFFE, 0));
+    emit(&p, movk(1, 4, 0xFFFF, 1));               /* w4 = -2（低 32 位） */
+    emit(&p, 0x1E270000u | (4 << 5) | 2);          /* fmov s2,w4 */
+    emit(&p, 0x5E21D841u);                          /* scvtf s1,s2 */
+    emit(&p, 0x1E260000u | (1 << 5) | 29);         /* fmov w29,s1 */
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0xC0000000u, "scvtf_r.s: -2 → -2.0f");
+    emu64_free(e);
+
+    /* --- 波34 FMOV 向量立即数与标量 FMADD（surfaceflinger/zygote 实测） --- */
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, 0x0F03F600u);                     /* fmov v0.2s,#1.0 */
+    emit(&p, 0x3C8002A0u);                     /* stur q0,[x21] */
+    emit(&p, ldr_x(29, 21, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x3F8000003F800000ull,
+          "fmov v0.2s,#1.0：两条 lane 均 1.0f");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    emit(&p, movz(1, 21, 0x9000, 0));
+    emit(&p, 0x6F03F600u);                     /* fmov v0.2d,#1.0 */
+    emit(&p, 0x3C8002A0u);                     /* stur q0,[x21] */
+    emit(&p, ldr_x(29, 21, 0));
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x3FF0000000000000ull,
+          "fmov v0.2d,#1.0：低 lane 1.0");
+    emu64_free(e);
+
+    e = mk(); p = (prog){0};
+    /* 直接用位型常数装载：d1=2.0、d2=3.0、d3=1.0 */
+    emit(&p, movz(1, 7, 0x0000, 0));
+    emit(&p, movk(1, 7, 0x4000, 3));           /* 0x4000_0000_0000_0000 */
+    emit(&p, 0x9E670000u | (7 << 5) | 1);      /* fmov d1,x7 */
+    emit(&p, movz(1, 7, 0x0000, 0));
+    emit(&p, movk(1, 7, 0x4008, 3));           /* 0x4008_0000_0000_0000=3.0 */
+    emit(&p, 0x9E670000u | (7 << 5) | 2);      /* fmov d2,x7 */
+    emit(&p, movz(1, 7, 0x0000, 0));
+    emit(&p, movk(1, 7, 0x3FF0, 3));           /* 1.0 */
+    emit(&p, 0x9E670000u | (7 << 5) | 3);      /* fmov d3,x7 */
+    emit(&p, 0x1F420C20u);                     /* fmadd d0,d1,d2,d3 = 2*3+1 */
+    emit(&p, 0x9E660000u | (0 << 5) | 29);     /* x29 = d0 */
+    emit_exit(&p);
+    w26_run(e, &p);
+    CHECK(emu64_reg(e, 29) == 0x401C000000000000ull,
+          "fmadd d0,d1,d2,d3：2*3+1=7.0");
     emu64_free(e);
 
     /* --- LDADD：旧值回写 + 内存加 Rs（64/32 位、A/L 变体） --- */

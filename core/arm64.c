@@ -2676,7 +2676,7 @@ typedef enum {
     FPF_FCVT_SD, FPF_FCVT_DS, FPF_SCVTF, FPF_UCVTF, FPF_FCVTZS,
     FPF_FCVTZU, FPF_FCVTPS, FPF_FCVTPU, FPF_FCVTMS, FPF_FCVTMU,
     FPF_FCVTAS, FPF_FCVTAU, FPF_FRINT,
-    FPF_FCSEL, FPF_UCVTF_R, FPF_FMAX, FPF_FMIN
+    FPF_FCSEL, FPF_UCVTF_R, FPF_SCVTF_R, FPF_FMAX, FPF_FMIN, FPF_FMA
 } fpf_t;
 
 typedef struct {
@@ -2690,7 +2690,9 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
      * （UCVTF <Sd>,<Sn>，init 实测 0x7e21d821/0x7e61d961）；其余 0x7E 词
      * （向量组）交回原分派链。 */
     if ((w & 0x7F000000u) != 0x1E000000u &&
-        (w & 0xFF000000u) != 0x7E000000u) return -1;
+        (w & 0xFF000000u) != 0x7E000000u &&
+        (w & 0xFF000000u) != 0x5E000000u &&
+        (w & 0xFF800000u) != 0x1F000000u) return -1;
     memset(d, 0, sizeof(*d));
     d->sf = (w >> 31) & 1;
     d->type = fld(w, 23, 22);
@@ -2720,6 +2722,24 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
      * clang 基准：ucvtf s1,s1=0x7e21d821、ucvtf d1,d2=0x7e61d841。 */
     if ((w & 0xFF3FFC00u) == 0x7E21D800u && d->type < 2) {
         d->f = FPF_UCVTF_R; return 0;
+    }
+    /* 波34：SCVTF（标量，源为 FP 寄存器 lane 的有符号整数位型）。
+     * 与 UCVTF_R 同编码空间，仅 bit30 区分符号（有符号=0/无符号=1）。
+     * clang 基准：scvtf s1,s1=0x5e21d821、scvtf d1,d2=0x5e61d841。
+     * Android netd 启动 libnetdutils 计时路径实测命中 0x5e61d821
+     * （fcvtzs d1,d0 后接 scvtf d1,d1），原未实现 → EL0 undef → SIGILL。 */
+    if ((w & 0xFF3FFC00u) == 0x5E21D800u && d->type < 2) {
+        d->f = FPF_SCVTF_R; return 0;
+    }
+    /* 波34：标量 FMADD/FMSUB/FNMADD/FNMSUB（3 源乘加）。
+     * 编码 sf 0 0 11111 type 0 o1 Rm o0 Ra Rn Rd；o1=bit21、o0=bit15。
+     * clang 基准：fmadd d0,d3,d2,d1=0x1f420460、fmsub=…8460、
+     * fnmadd=0x1f620460、fnmsub=0x1f628460；surfaceflinger 实测命中
+     * fmadd d0,d3,d0,d2=0x1f400860（pc=7ea4a57610），原未实现 → SIGILL。 */
+    if ((w & 0xFF800000u) == 0x1F000000u && ((w >> 23) & 1) == 0 &&
+        ((w >> 22) & 3) < 2) {
+        d->f = FPF_FMA;
+        return 0;
     }
     /* 波26：FCSEL（FP 条件选择）。sf 0 0 11110 type 0 0 Rm cond 11 Rn Rd
      * （bits11:10=11；FCCMP/FCCMPE 为 01，互不重叠）。
@@ -3079,6 +3099,70 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             uint32_t r = fp_f32_u32(vr);
             memset(e->fregs[d.rd], 0, 16);
             memcpy(e->fregs[d.rd], &r, 4);
+        }
+        e->fpsr |= fl;
+        return 0;
+    }
+    case FPF_SCVTF_R: {
+        /* SCVTF（标量，FP 寄存器源）：与 UCVTF_R 同构，按有符号解释。 */
+        if (wide) {
+            uint64_t b;
+            memcpy(&b, e->fregs[d.rn], 8);
+            long double lv = (long double)(int64_t)b;
+            volatile double vr = (double)lv;
+            fl = ((long double)vr != lv) ? ARMEMU_FPSR_IXC : 0;
+            uint64_t r = fp_f64_u64(vr);
+            memset(e->fregs[d.rd], 0, 16);
+            memcpy(e->fregs[d.rd], &r, 8);
+        } else {
+            uint32_t b;
+            memcpy(&b, e->fregs[d.rn], 4);
+            long double lv = (long double)(int32_t)b;
+            volatile float vr = (float)lv;
+            fl = ((long double)vr != lv) ? ARMEMU_FPSR_IXC : 0;
+            uint32_t r = fp_f32_u32(vr);
+            memset(e->fregs[d.rd], 0, 16);
+            memcpy(e->fregs[d.rd], &r, 4);
+        }
+        e->fpsr |= fl;
+        return 0;
+    }
+    case FPF_FMA: {
+        /* 标量融合乘加：用宿主 libm fma/fmaf（单次舍入）。 */
+        int o1 = (int)fld(w, 21, 21), o0 = (int)fld(w, 15, 15);
+        uint32_t ra = fld(w, 14, 10);
+        if (wide) {
+            uint64_t ub, vb, cb;
+            memcpy(&ub, e->fregs[d.rn], 8);
+            memcpy(&vb, e->fregs[d.rm], 8);
+            memcpy(&cb, e->fregs[ra], 8);
+            double a = fp_u64_f64(ub), b = fp_u64_f64(vb),
+                   c = fp_u64_f64(cb), r;
+            long double t;
+            if (!o1 && !o0)      { r = fma(a, b, c);   t = (long double)a * b + c; }
+            else if (!o1 && o0)  { r = fma(-a, b, c);  t = (long double)c - (long double)a * b; }
+            else if (o1 && !o0)  { r = -fma(a, b, c);  t = -((long double)a * b + c); }
+            else                 { r = fma(a, b, -c);  t = (long double)a * b - c; }
+            fl = ((long double)r != t) ? ARMEMU_FPSR_IXC : 0;
+            uint64_t rr = fp_f64_u64(r);
+            memset(e->fregs[d.rd], 0, 16);
+            memcpy(e->fregs[d.rd], &rr, 8);
+        } else {
+            uint32_t ub, vb, cb;
+            memcpy(&ub, e->fregs[d.rn], 4);
+            memcpy(&vb, e->fregs[d.rm], 4);
+            memcpy(&cb, e->fregs[ra], 4);
+            float a = fp_u32_f32(ub), b = fp_u32_f32(vb),
+                  c = fp_u32_f32(cb), r;
+            long double t;
+            if (!o1 && !o0)      { r = fmaf(a, b, c);   t = (long double)a * b + c; }
+            else if (!o1 && o0)  { r = fmaf(-a, b, c);  t = (long double)c - (long double)a * b; }
+            else if (o1 && !o0)  { r = -fmaf(a, b, c);  t = -((long double)a * b + c); }
+            else                 { r = fmaf(a, b, -c);  t = (long double)a * b - c; }
+            fl = ((long double)r != t) ? ARMEMU_FPSR_IXC : 0;
+            uint32_t rr = fp_f32_u32(r);
+            memset(e->fregs[d.rd], 0, 16);
+            memcpy(e->fregs[d.rd], &rr, 4);
         }
         e->fpsr |= fl;
         return 0;
@@ -4105,7 +4189,13 @@ static int neon_vneg_one(emu64 *e, uint32_t insn) {
 
 /* LD2/LD3/LD4/ST2/ST3/ST4（多结构交错）：第 i 个 lane 的第 s 个结构
  * （esz 字节）落到 V(t+s)[i]，地址 base+(i*nstruct+s)*esz。
- * Q=0 只用低 8 字节 lane 且目的高 64 位置零；该族无后变址形式。 */
+ * Q=0 只用低 8 字节 lane 且目的高 64 位置零。
+ * 波34：补后变址形式（bit23=1）：Rm=bits20:16，Rm=31 表示立即数增量
+ * nstruct*(Q?16:8)（即传输总字节），否则加 X[m]；访存成功后写回 Rn。
+ * clang 基准：ld2 {v6.2d,v7.2d},[x11],#32=0x4CDF8D66、
+ * ld3 {…},[x11],#48=0x4CDF4D66、ld4 {…},[x11],#64=0x4CDF0D66、
+ * st2 {…},[x11],#32=0x4C9F8D66；Android netd 启动在 netd+0x74488
+ * 命中 ld2 .2d post-index，原实现判非法 → EL0 undef → SIGILL。 */
 static int neon_ldst_multi_one(emu64 *e, uint32_t insn) {
     int q = (insn >> 30) & 1;
     int L = (insn >> 22) & 1;
@@ -4113,10 +4203,9 @@ static int neon_ldst_multi_one(emu64 *e, uint32_t insn) {
     int nstruct = nib == 8 ? 2 : nib == 4 ? 3 : 4;
     int esz = 1 << ((insn >> 10) & 3);
     int nlanes = (q ? 16 : 8) / esz;
-    /* LD2/LD3/LD4（含 ST）多结构形式无后变址变体（clang 拒绝 ld4 post；
-     * capstone 对 bit23=1 的同族词无解码）。Rm 域必须为 0。 */
-    if ((insn >> 23) & 1) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-    if (fld(insn, 20, 16) != 0) {
+    int wb = (insn >> 23) & 1;
+    uint32_t rmv = fld(insn, 20, 16);
+    if (!wb && rmv != 0) {
         e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
         return -1;
     }
@@ -4141,6 +4230,12 @@ static int neon_ldst_multi_one(emu64 *e, uint32_t insn) {
                 if (e->jit_seq != seq) e->jit_smc = 1;
             }
         }
+    }
+    /* 后变址写回在全部访存成功后进行（同 LD1/LDP 纪律）。 */
+    if (wb) {
+        uint64_t inc = (rmv == 31) ? (uint64_t)nstruct * (q ? 16 : 8)
+                                  : rd_r(e, rmv);
+        base_w(e, rn, base + inc);
     }
     return L ? 0 : 2;
 }
@@ -4963,20 +5058,51 @@ static int st_guest_str(emu64 *e, uint64_t va, char *buf, int cap) {
     return n;
 }
 
-/* ---------- 波33：按 execve 路径子串追踪指定服务的 syscall ----------
- * Android userspace 服务（netd/statsd/keystore2…）的失败原因走 logcat，
- * 串口不可见；本追踪器在 execve 路径含 ARMEMU_TRACE_PROC 子串时给该
- * 「当前进程」打标签，随后打印其 SVC 入口（nr+参数），退出时打印
- * exit_group/exit 状态，用于还原服务退出前最后调用序列。
- * 单解释器无 thread id，标签为全局态，并发窗口内可能混入其他进程的
- * SVC——仅作诊断线索，不作为因果证据。默认关闭。 */
-static char g_tp_sub[64], g_tp_tag[160];
+/* ---------- 波34：按 execve 路径子串追踪指定服务的 syscall ----------
+ * 波33 版本以「execve 时刻用户 SP 精确相等」过滤线程，实际几乎永不命中，
+ * 环形缓冲恒空（build/w33/runNet.err [trace-open] 后无任何记录即为此故）。
+ * 本版改为：命中 execve 后在 execve 返回 EL0 的首条指令处取 TPIDR_EL0/SP
+ * 作为线程身份，并在整个「已命中窗口」内记录全部 EL0 SVC 到环形缓冲
+ * （带 tid），退出时按退出线程 tid 反查最后 K 条 —— 即使并发进程交错，
+ * 也能把退出前的 syscall 序列与路径/日志写缓冲还原出来。
+ * 默认关闭，env 门控；热路径只增加一次字符串比较。 */
+#define ARMEMU_TP_MAXSUB 8
+static char g_tp_sub[ARMEMU_TP_MAXSUB][64];
+static int g_tp_nsub;
+static char g_tp_tag[160];
 static int g_tp_on, g_tp_live;
 static long g_tp_max = 4096, g_tp_lines;
-static uint64_t g_tp_tid;      /* TPIDR_EL1（实为 per-cpu 基址，不能区分线程） */
-static uint64_t g_tp_sp;       /* 打标签线程的用户 SP：可用的线程身份代理 */
+static uint64_t g_tp_tid;       /* execve 后首条 EL0 指令处的 TPIDR_EL0 */
+static uint64_t g_tp_sp;
+static int g_tp_wait;            /* execve 已命中，等待 EL0 首指令 */
+static uint64_t g_tp_last_cyc;   /* 最近一次命中 execve 的 cycle */
+static uint64_t g_tp_win = 100000000000ULL;  /* 退出事件归属窗口 */
+
+static int st_guest_mem(emu64 *e, uint64_t va, void *buf, int n) {
+    unsigned char *b = buf;
+    for (int i = 0; i < n; i++) {
+        uint64_t pa = st_translate(e, va + (uint64_t)i);
+        if (!pa || pa >= e->memsz) return i;
+        b[i] = (unsigned char)e->mem[pa];
+    }
+    return n;
+}
+static void fprint_san_n(FILE *f, const char *s, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        fputc((c >= 32 && c < 127) ? (int)c : '.', f);
+    }
+}
+
 /* syscall 环形：避免长跑时实时打印撑爆 stderr；进程退出时导出最后 K 条。 */
-struct armemu_tp_rec { uint64_t cyc, pc, nr, x0, x1, x2, x3; };
+struct armemu_tp_rec {
+    uint64_t cyc, pc, nr, x0, x1, x2, x3, tid;
+    char path[96];   /* openat/execve/mount 等第一路径参数 */
+    char name[64];   /* setxattr/lsetxattr 的 xattr 名 */
+    uint16_t namelen;
+    char msg[160];   /* write/writev/sendto/xattr 值原始缓冲 */
+    uint16_t msglen;
+};
 static struct armemu_tp_rec *g_tr;
 static uint32_t g_tr_n, g_tr_head, g_tr_cnt;
 static long g_tr_dump_k = 64;
@@ -4991,27 +5117,90 @@ static void tr_cfg(uint32_t cap) {
     fprintf(stderr, "[trace-ring] cap=%u dump_k=%ld\n", g_tr_n, g_tr_dump_k);
 }
 static inline void tr_push(emu64 *e) {
-    if (!g_tr) return;
+    if (!g_tr || !g_tp_tag[0]) return;
     struct armemu_tp_rec *r = &g_tr[g_tr_head];
-    r->cyc = e->cycles; r->pc = e->pc; r->nr = (uint32_t)(e->x[8] & 0xffffffffu);
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    r->cyc = e->cycles; r->pc = e->pc; r->nr = nr;
     r->x0 = e->x[0]; r->x1 = e->x[1]; r->x2 = e->x[2]; r->x3 = e->x[3];
+    r->tid = e->tpidr_el0;
+    r->path[0] = 0; r->msg[0] = 0; r->msglen = 0;
+    r->name[0] = 0; r->namelen = 0;
+    switch (nr) {
+        case 5: case 6: {                /* setxattr/lsetxattr：观察 restorecon */
+            if (e->x[0]) st_guest_str(e, e->x[0], r->path, sizeof r->path);
+            if (e->x[1]) st_guest_str(e, e->x[1], r->name, sizeof r->name);
+            if (e->x[2]) {
+                uint64_t n = e->x[3];
+                if (n > sizeof r->msg) n = sizeof r->msg;
+                st_guest_mem(e, e->x[2], r->msg, (int)n);
+                r->msglen = (uint16_t)n;
+            }
+            break;
+        }
+        case 56: case 79: case 48: case 291:  /* openat/newfstatat/faccessat/statx */
+            if (e->x[1]) st_guest_str(e, e->x[1], r->path, sizeof r->path);
+            break;
+        case 221: case 222: case 21:        /* execve/execveat/access */
+            if (e->x[0]) st_guest_str(e, e->x[0], r->path, sizeof r->path);
+            break;
+        case 165:                            /* mount：目标路径 x2 */
+            if (e->x[2]) st_guest_str(e, e->x[2], r->path, sizeof r->path);
+            break;
+        case 64: case 206:                   /* write/sendto：x1=buf x2=len */
+            if (e->x[1]) {
+                uint64_t n = e->x[2];
+                if (n > sizeof r->msg) n = sizeof r->msg;
+                st_guest_mem(e, e->x[1], r->msg, (int)n);
+                r->msglen = (uint16_t)n;
+            }
+            break;
+        case 66: {                           /* writev：取 iovec[0] */
+            uint64_t iv[2];
+            if (st_guest_mem(e, e->x[1], iv, sizeof iv) == (int)sizeof iv &&
+                iv[0] && iv[1]) {
+                uint64_t n = iv[1];
+                if (n > sizeof r->msg) n = sizeof r->msg;
+                st_guest_mem(e, iv[0], r->msg, (int)n);
+                r->msglen = (uint16_t)n;
+            }
+            break;
+        }
+        default: break;
+    }
     g_tr_head = (g_tr_head + 1) % g_tr_n;
     if (g_tr_cnt < g_tr_n) g_tr_cnt++;
 }
-static void tr_dump(const char *tag) {
+static void tr_dump_tid(uint64_t tid, const char *tag, unsigned nr_ex,
+                        uint64_t status) {
     if (!g_tr || !g_tr_cnt) return;
     uint32_t k = (uint32_t)g_tr_dump_k;
     if (k > g_tr_cnt) k = g_tr_cnt;
     uint32_t start = (g_tr_head + g_tr_n - k) % g_tr_n;
-    fprintf(stderr, "[trace-dump] %s cnt=%u k=%u\n", tag, g_tr_cnt, k);
+    uint32_t matched = 0;
     for (uint32_t i = 0; i < k; i++) {
         const struct armemu_tp_rec *r = &g_tr[(start + i) % g_tr_n];
+        if (!tid || r->tid == tid) matched++;
+    }
+    fprintf(stderr, "[trace-dump] %s tid=%llx exit_nr=%u status=%llx matched=%u/%u\n",
+            tag, (unsigned long long)tid, nr_ex, (unsigned long long)status,
+            matched, k);
+    for (uint32_t i = 0; i < k; i++) {
+        const struct armemu_tp_rec *r = &g_tr[(start + i) % g_tr_n];
+        if (tid && r->tid != tid) continue;
         fprintf(stderr,
-                "[tr] cyc=%llu pc=%llx nr=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                "[tr] cyc=%llu pc=%llx nr=%llx x0=%llx x1=%llx x2=%llx x3=%llx "
+                "tid=%llx path='",
                 (unsigned long long)r->cyc, (unsigned long long)r->pc,
-                (unsigned long long)r->nr, (unsigned long long)r->x0,
-                (unsigned long long)r->x1, (unsigned long long)r->x2,
-                (unsigned long long)r->x3);
+                (unsigned long long)r->nr,
+                (unsigned long long)r->x0, (unsigned long long)r->x1,
+                (unsigned long long)r->x2, (unsigned long long)r->x3,
+                (unsigned long long)r->tid);
+        fprint_san_n(stderr, r->path, (int)strlen(r->path));
+        fprintf(stderr, "' name='");
+        fprint_san_n(stderr, r->name, (int)strlen(r->name));
+        fprintf(stderr, "' msg='");
+        fprint_san_n(stderr, r->msg, r->msglen);
+        fprintf(stderr, "'\n");
     }
 }
 static void tp_cfg(void) {
@@ -5020,58 +5209,97 @@ static void tp_cfg(void) {
     done = 1;
     const char *s = getenv("ARMEMU_TRACE_PROC");
     if (!s || !*s) return;
-    snprintf(g_tp_sub, sizeof g_tp_sub, "%s", s);
+    /* 逗号分隔多子串：一次运行可同时跟踪 netd/statsd 等多个服务 */
+    g_tp_nsub = 0;
+    const char *p = s;
+    while (*p && g_tp_nsub < ARMEMU_TP_MAXSUB) {
+        const char *c = strchr(p, ',');
+        size_t n = c ? (size_t)(c - p) : strlen(p);
+        if (n >= sizeof g_tp_sub[0]) n = sizeof g_tp_sub[0] - 1;
+        memcpy(g_tp_sub[g_tp_nsub], p, n);
+        g_tp_sub[g_tp_nsub][n] = 0;
+        if (n) g_tp_nsub++;
+        if (!c) break;
+        p = c + 1;
+    }
+    if (!g_tp_nsub) return;
     g_tp_on = 1;
     const char *m = getenv("ARMEMU_TRACE_MAX");
     if (m) { long v = atol(m); if (v > 0) g_tp_max = v; }
     const char *rc = getenv("ARMEMU_TRACE_RING");
     if (rc) { long v = atol(rc); if (v > 0) tr_cfg((uint32_t)v); }
     g_tp_live = getenv("ARMEMU_TRACE_LIVE") != NULL;
-    fprintf(stderr, "[trace] proc='%s' max=%ld ring=%u live=%d\n",
-            g_tp_sub, g_tp_max, g_tr_n, g_tp_live);
+    fprintf(stderr, "[trace] proc='%s' nsub=%d max=%ld ring=%u live=%d\n",
+            s, g_tp_nsub, g_tp_max, g_tr_n, g_tp_live);
 }
 static void tp_execve(emu64 *e) {
     if (!g_tp_on) return;
+    unsigned nr0 = (unsigned)(e->x[8] & 0xffffffffu);
+    if (nr0 != 221 && nr0 != 222) return;   /* 仅 execve/execveat，避免误匹配 */
     char path[160];
     path[0] = 0;
     if (e->x[0]) st_guest_str(e, e->x[0], path, sizeof path);
-    if (strstr(path, g_tp_sub)) {
+    int hit = 0;
+    for (int i = 0; i < g_tp_nsub; i++)
+        if (g_tp_sub[i][0] && strstr(path, g_tp_sub[i])) { hit = 1; break; }
+    if (hit) {
         snprintf(g_tp_tag, sizeof g_tp_tag, "%s", path);
         g_tp_lines = 0;
-        g_tr_head = g_tr_cnt = 0;
-        g_tp_tid = e->tpidr_el1;
-        g_tp_sp = e->sp[e->el & 3];
-        fprintf(stderr, "[trace-open] %s cyc=%llu pc=%llx tid=%llx sp=%llx\n",
+        g_tp_last_cyc = e->cycles;
+        g_tp_wait = 1;          /* 待 EL0 首指令处取真正的线程身份 */
+        /* 不清环：多目标（netd/statsd）先后 exec 时保留各自退出前窗口。 */
+        fprintf(stderr, "[trace-open] %s cyc=%llu pc=%llx sp=%llx\n",
                 g_tp_tag, (unsigned long long)e->cycles,
                 (unsigned long long)e->pc,
-                (unsigned long long)e->tpidr_el1,
                 (unsigned long long)e->sp[e->el & 3]);
     }
 }
+/* execve 命中后、EL0 首条指令处调用：此刻 TPIDR_EL0/SP 才属于新进程。 */
+static void tp_post_exec(emu64 *e) {
+    if (!g_tp_wait || (e->el & 3)) return;
+    g_tp_wait = 0;
+    g_tp_tid = e->tpidr_el0;
+    g_tp_sp = e->sp[e->el & 3];
+    fprintf(stderr, "[trace-start] %s tid=%llx sp=%llx pc=%llx\n",
+            g_tp_tag, (unsigned long long)g_tp_tid,
+            (unsigned long long)g_tp_sp, (unsigned long long)e->pc);
+}
 static void tp_emit(emu64 *e) {
     if (!g_tp_on || !g_tp_tag[0]) return;
-    if (g_tp_sp && e->sp[e->el & 3] != g_tp_sp) return;   /* 仅被跟踪线程栈 */
     unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
-    if (nr == 93 || nr == 94) {                     /* exit / exit_group */
-        tr_dump(g_tp_tag);
-        fprintf(stderr, "[trace-exit] %s cyc=%llu nr=%u status=%llx pc=%llx\n",
+    if (g_tr) tr_push(e);
+    /* 致命信号（abort/SIGABRT、SIGSEGV、SIGILL）前导出该线程最后的 syscall，
+     * 用于还原服务 abort/assert 前动作（波34：surfaceflinger SIGABRT）。 */
+    if (g_tr && (nr == 131 || nr == 130)) {
+        uint64_t sg = nr == 131 ? e->x[2] : e->x[1];
+        if (sg == 4 || sg == 6 || sg == 11)
+            tr_dump_tid(e->tpidr_el0, g_tp_tag, nr, sg);
+    }
+    if (nr == 93 || nr == 94) {                      /* exit / exit_group */
+        if (e->x[0] && (e->cycles - g_tp_last_cyc) < g_tp_win)
+            tr_dump_tid(e->tpidr_el0, g_tp_tag, nr, e->x[0]);
+        fprintf(stderr,
+                "[trace-exit] %s cyc=%llu nr=%u status=%llx tid=%llx pc=%llx\n",
                 g_tp_tag, (unsigned long long)e->cycles, nr,
-                (unsigned long long)e->x[0], (unsigned long long)e->pc);
-        g_tp_tag[0] = 0;
+                (unsigned long long)e->x[0],
+                (unsigned long long)e->tpidr_el0, (unsigned long long)e->pc);
+        /* 不清 tag：同批其他被跟踪服务随后退出时仍按各自 tid 反查导出。 */
         return;
     }
-    if (g_tr) { tr_push(e); return; }
-    if (g_tp_lines >= g_tp_max) return;
-    g_tp_lines++;
-    if (!g_tp_live) return;
-    fprintf(stderr,
-            "[trace] %s cyc=%llu pc=%llx nr=%u x0=%llx x1=%llx x2=%llx "
-            "x3=%llx x4=%llx x5=%llx\n",
-            g_tp_tag, (unsigned long long)e->cycles,
-            (unsigned long long)e->pc, nr,
-            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
-            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
-            (unsigned long long)e->x[4], (unsigned long long)e->x[5]);
+    if (!g_tr) {
+        if (g_tp_tid && e->tpidr_el0 != g_tp_tid) return;
+        if (g_tp_lines >= g_tp_max) return;
+        g_tp_lines++;
+        if (!g_tp_live) return;
+        fprintf(stderr,
+                "[trace] %s cyc=%llu pc=%llx nr=%u x0=%llx x1=%llx x2=%llx "
+                "x3=%llx x4=%llx x5=%llx\n",
+                g_tp_tag, (unsigned long long)e->cycles,
+                (unsigned long long)e->pc, nr,
+                (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+                (unsigned long long)e->x[4], (unsigned long long)e->x[5]);
+    }
 }
 
 
@@ -5306,6 +5534,7 @@ static int step(emu64 *e) {
      * mem_read/mem_write 据此选择 EL0 翻译域与 AP 权限。 */
     e->unpriv_access = 0;
     base_step(e);        /* 波33：execve 后首条 EL0 指令 → ELF 基址 */
+    tp_post_exec(e);     /* 波34：命中 execve 后取新进程 TPIDR_EL0/SP 身份 */
     int diag = armemu_diag_on();   /* 每条指令只取一次开关（env 已缓存） */
     /* r41 限容探针：setup_arg_pages 的 stack_shift 计算点（
      * 0xffff8000083b25b0: x1 = x20(stack_top对齐) - x26(vma->vm_end)），
@@ -6456,11 +6685,40 @@ static int step(emu64 *e) {
         uint8_t pat[16];
         memset(pat, 0, 16);
         if (cmode == 0xF) {
-            /* .2d 移位形式（沿用 r35 既有语义，仅 op=1 合法） */
-            if (!op) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
-            uint64_t val = imm8 << 8;
-            memcpy(pat, &val, 8);
-            memcpy(pat + 8, &val, 8);
+            /* 波34：FMOV（向量立即数）。imm8[7]=符号；imm8[6:4] 经
+             * ((x+4)&7)-3 得指数；imm8[3:0]/16 为尾数。clang 基准：
+             * fmov v0.2s,#1.0=0x0F03F600、v1.4s,#1.0=0x4F03F601、
+             * v0.2d,#1.0=0x6F03F600。Android surfaceflinger/zygote 实测
+             * 命中 0x0F03F600，原实现按 MVNI/BIC 误执行或判非法。 */
+            unsigned top = (insn >> 24) & 0xFF;
+            if (top == 0x0F || top == 0x4F) {           /* .2s / .4s */
+                int E = (int)(((imm8 >> 4) + 4) & 7) - 3;
+                uint32_t bits = ((uint32_t)(imm8 >> 7) << 31) |
+                                ((uint32_t)((E + 127) & 0xFF) << 23) |
+                                ((uint32_t)(imm8 & 0xF) << 19);
+                memset(pat, 0, 16);
+                for (int i = 0; i < (q ? 4 : 2); i++)
+                    memcpy(pat + i * 4, &bits, 4);
+                memset(e->fregs[rd], 0, 16);
+                memcpy(e->fregs[rd], pat, 16);
+                e->pc = next; return 0;
+            } else if (top == 0x6F) {                  /* .2d */
+                int E = (int)(((imm8 >> 4) + 4) & 7) - 3;
+                uint64_t bits = ((uint64_t)(uint32_t)(imm8 >> 7) << 63) |
+                                ((uint64_t)(uint32_t)((E + 1023) & 0x7FF) << 52) |
+                                ((uint64_t)(imm8 & 0xF) << 48);
+                memset(pat, 0, 16);
+                memcpy(pat, &bits, 8);
+                memcpy(pat + 8, &bits, 8);
+                memset(e->fregs[rd], 0, 16);
+                memcpy(e->fregs[rd], pat, 16);
+                e->pc = next; return 0;
+            } else {
+                if (!op) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+                uint64_t val = imm8 << 8;
+                memcpy(pat, &val, 8);
+                memcpy(pat + 8, &val, 8);
+            }
         } else {
             uint64_t lane = 0;
             int nb = 0;
@@ -8352,10 +8610,14 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
                 st_undef_note(e);
                 if (armemu_diag_on()) {
                     static int n_undef = 0;
-                    if (n_undef < 24)
-                        fprintf(stderr, "[undef %d] pc=%llx insn=%08x\n",
+                    if (n_undef < 64)
+                        fprintf(stderr,
+                                "[undef %d] pc=%llx insn=%08x tid=%llx "
+                                "cyc=%llu\n",
                                 n_undef, (unsigned long long)e->pc,
-                                e->cur_insn);
+                                e->cur_insn,
+                                (unsigned long long)e->tpidr_el0,
+                                (unsigned long long)e->cycles);
                     n_undef++;
                 }
                 take_sync_exception(e, ARMEMU_EC_UNDEF,

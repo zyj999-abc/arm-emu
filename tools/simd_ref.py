@@ -15,6 +15,13 @@ tools/refmodel.py 逐步差分调用。与 core/arm64.c 的实现相互独立：
   * 非法/未建模形式抛 RefError，由 difftest 与「预期非法」用例对齐。
 """
 from refmodel import RefError
+import ctypes as _ct
+
+_libm = _ct.CDLL("libm.so.6")
+_libm.fma.restype = _ct.c_double
+_libm.fma.argtypes = [_ct.c_double, _ct.c_double, _ct.c_double]
+_libm.fmaf.restype = _ct.c_float
+_libm.fmaf.argtypes = [_ct.c_float, _ct.c_float, _ct.c_float]
 
 M64 = (1 << 64) - 1
 Z16 = b"\x00" * 16
@@ -1264,9 +1271,10 @@ def _ldst_multi(m, w):
     rn = (w >> 5) & 31
     base = _base(m, rn)
     rm = (w >> 16) & 31
-    # LD2/LD3/LD4 多结构形式无后变址变体（与 core 同门）
-    if (w >> 23) & 1 or rm != 0:
-        raise RefError("LD234 无后变址且 Rm 必须为 0")
+    wb = (w >> 23) & 1
+    # 波34：无后变址形式要求 Rm=0；后变址 bit23=1，Rm=31 为立即数增量。
+    if not wb and rm != 0:
+        raise RefError("LD234 无后变址时 Rm 必须为 0")
     if L:
         for s in range(nstruct):
             m.fregs[(rt + s) & 31][:] = _zeroed()
@@ -1280,6 +1288,9 @@ def _ldst_multi(m, w):
             else:
                 v = int.from_bytes(m.fregs[reg][i * esz:(i + 1) * esz], "little")
                 m._wr(addr, esz, v)
+    if wb:
+        inc = nstruct * (16 if q else 8) if rm == 31 else _gpr(m, rm)
+        _base_w(m, rn, base + inc)
     return True
 
 
@@ -1673,9 +1684,12 @@ def _fp_cmp_nib(fa, fb, a_nan, b_nan):
 def _scalar_fp(m, w):
     """标量 FP/CVT/FRINT/FCMP/FCCMP/FCSEL/FMAX。返回 True=消费；False=不属于本族。
 
-    波26：顶字节 0x7E 仅接纳 UCVTF <Sd>,<Sn>（源为 FP lane 的整数位型），
-    其余 0x7E 词交回后续族。"""
-    if (w & 0x7F000000) != 0x1E000000 and (w & 0xFF000000) != 0x7E000000:
+    波26：顶字节 0x7E 仅接纳 UCVTF <Sd>,<Sn>（源为 FP lane 的整数位型）；
+    波34：顶字节 0x5E 为同构有符号 SCVTF <Sd>,<Sn>。其余 0x7E/0x5E 词交回后续族。"""
+    if w & 0xFF800000 == 0x1F000000:                # 波34：标量 FMADD 族
+        pass
+    elif (w & 0x7F000000) != 0x1E000000 and \
+            (w & 0xFF000000) not in (0x7E000000, 0x5E000000):
         return False
     sf = (w >> 31) & 1
     typ = (w >> 22) & 3
@@ -1853,6 +1867,61 @@ def _scalar_fp(m, w):
         _fpsr(m, FP_IXC if ixc else 0)
         _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
         return True
+    # 波34：SCVTF（标量，FP lane 位型按有符号整数解释；netd/libnetdutils 实测）
+    if (w & 0xFF3FFC00) == 0x5E21D800 and typ < 2:
+        u = _scalar_lane(m, rn, wide)
+        fl = 0
+        if wide:
+            s = u - (1 << 64) if u >> 63 else u
+            f = float(s)
+            r = _f64u(f)
+            ixc = int(f) != s if math.isfinite(f) else True
+        else:
+            s = (u & 0xFFFFFFFF) - (1 << 32) if (u >> 31) & 1 else (u & 0xFFFFFFFF)
+            rf = struct.unpack("<f", struct.pack("<f", float(s)))[0]
+            r = _f32u(rf)
+            ixc = int(rf) != s if math.isfinite(rf) else True
+        _fpsr(m, FP_IXC if ixc else 0)
+        _set_reg(m, rd, r.to_bytes(8 if wide else 4, "little"), 16)
+        return True
+    # 波34：标量 FMADD/FMSUB/FNMADD/FNMSUB（与内核同用宿主 libm fma，
+    # 保证单次舍入语义一致；NaN 载荷/符号未建模，测试用例避让）。
+    if (w & 0xFF800000) == 0x1F000000 and ((w >> 23) & 1) == 0 and typ < 2:
+        o1 = (w >> 21) & 1
+        o0 = (w >> 15) & 1
+        ra = (w >> 10) & 31
+        a = _scalar_lane(m, rn, wide)
+        b = _scalar_lane(m, rm, wide)
+        c = _scalar_lane(m, ra, wide)
+        if wide:
+            fa, fb, fc = _u64f(a), _u64f(b), _u64f(c)
+            if not o1 and not o0:      r = _libm.fma(fa, fb, fc)
+            elif not o1 and o0:        r = _libm.fma(-fa, fb, fc)
+            elif o1 and not o0:        r = -_libm.fma(fa, fb, fc)
+            else:                      r = _libm.fma(fa, fb, -fc)
+            rr = _f64u(r)
+            if not o1 and not o0:      t = fa * fb + fc       # FMADD
+            elif not o1:               t = fc - fa * fb       # FMSUB
+            elif not o0:               t = -(fa * fb + fc)    # FNMADD
+            else:                      t = fa * fb - fc       # FNMSUB
+            ixc = bool(r == r) and int(r) != int(t) if math.isfinite(r) else False
+            _fpsr(m, FP_IXC if ixc else 0)
+            _set_reg(m, rd, rr.to_bytes(8, "little"), 16)
+        else:
+            fa, fb, fc = _u32f(a), _u32f(b), _u32f(c)
+            if not o1 and not o0:      r = _libm.fmaf(fa, fb, fc)
+            elif not o1 and o0:        r = _libm.fmaf(-fa, fb, fc)
+            elif o1 and not o0:        r = -_libm.fmaf(fa, fb, fc)
+            else:                      r = _libm.fmaf(fa, fb, -fc)
+            rr = _f32u(r)
+            if not o1 and not o0:      t = fa * fb + fc       # FMADD
+            elif not o1:               t = fc - fa * fb       # FMSUB
+            elif not o0:               t = -(fa * fb + fc)    # FNMADD
+            else:                      t = fa * fb - fc       # FNMSUB
+            ixc = bool(r == r) and int(r) != int(t) if math.isfinite(r) else False
+            _fpsr(m, FP_IXC if ixc else 0)
+            _set_reg(m, rd, rr.to_bytes(4, "little"), 16)
+        return True
     # 波26：FCSEL（FP 条件选择）
     if (w & 0xFF200C00) == 0x1E200C00 and typ < 2:
         cond = (w >> 12) & 0xF
@@ -1987,9 +2056,33 @@ def _movi(m, w):
         return False
     if ((w >> 10) & 1) != 1 or ((w >> 19) & 7) != 0:
         return False
+    q = (w >> 30) & 1
+    op = (w >> 29) & 1
+    rd = w & 31
     cmode = (w >> 12) & 0xF
     if cmode == 0xF:
-        return False                   # FMOV 向量立即数不在本波范围
+        # 波34：FMOV（向量立即数）。imm8[7]=符号，E=((imm8[6:4]+4)&7)-3，
+        # 尾数=imm8[3:0]/16。clang/Unicorn 基准：0x0F03F600=1.0(2s)、
+        # 0x4F03F601=1.0(4s)、0x6F03F600=1.0(2d)。
+        top = (w >> 24) & 0xFF
+        imm8v = ((w >> 5) & 0x1F) | (((w >> 16) & 7) << 5)
+        e3 = (imm8v >> 4) & 7
+        E = ((e3 + 4) & 7) - 3
+        out = bytearray(16)
+        if top in (0x0F, 0x4F):
+            bits = (((imm8v >> 7) & 1) << 31) | (((E + 127) & 0xFF) << 23) | \
+                   ((imm8v & 0xF) << 19)
+            for i in range(4 if q else 2):
+                out[i * 4:i * 4 + 4] = bits.to_bytes(4, "little")
+        elif top == 0x6F:
+            bits = (((imm8v >> 7) & 1) << 63) | \
+                   (((E + 1023) & 0x7FF) << 52) | ((imm8v & 0xF) << 48)
+            out[0:8] = bits.to_bytes(8, "little")
+            out[8:16] = bits.to_bytes(8, "little")
+        else:
+            return False
+        m.fregs[rd][:] = bytes(out)
+        return True
     q = (w >> 30) & 1
     op = (w >> 29) & 1
     rd = w & 31

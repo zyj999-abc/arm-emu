@@ -335,6 +335,10 @@ def fp_ucvtf_r(wide, rd, rn):
     return 0x7E21D800 | (wide << 22) | (rn << 5) | rd
 
 
+def fp_scvtf_r(wide, rd, rn):
+    return 0x5E21D800 | (wide << 22) | (rn << 5) | rd
+
+
 def n_uaddw(sz, q, rd, rn, rm):
     return 0x2E201000 | (q << 30) | (sz << 22) | (rm << 16) | (rn << 5) | rd
 
@@ -933,6 +937,18 @@ def case_w26_fp_sel_max():
             p.w(fp_ucvtf_r(wide, 1, 2))
             p.res_d(1) if wide else p.res_s(1)
             out.append((f"ucvtf_r.{'d' if wide else 's'}({u:#x})", p.finish()))
+    # 波34：SCVTF（FP lane 位型→有符号 FP）；netd/libnetdutils 计时路径实测。
+    for wide in (0, 1):
+        for u in (0, 1, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000,
+                  0x12345678, 0xDEADBEEF, 0xFFFFFFFFFFFFFFFF):
+            p = P()
+            if wide:
+                p.set_d(2, u)
+            else:
+                p.set_s(2, u & 0xFFFFFFFF)
+            p.w(fp_scvtf_r(wide, 1, 2))
+            p.res_d(1) if wide else p.res_s(1)
+            out.append((f"scvtf_r.{'d' if wide else 's'}({u:#x})", p.finish()))
     return out
 
 
@@ -992,6 +1008,90 @@ def case_w26_neon_ld234():
                     p.res_q(nstruct + s, (5 + s) & 31)
                 p.res_x(8, 10)
                 out.append((f"st{nstruct} sz={sz} q={q}", p.finish()))
+                # 波34：后变址（立即数 Rm=31）——传输总字节 nstruct*(Q?16:8)。
+                inc = nstruct * (16 if q else 8)
+                p = P()
+                buf = p.const(payload)
+                p.set_x(10, buf)
+                p.w(ld234(nib, sz, q, 1, 1, 0x1F, 10, 5))
+                for s in range(nstruct):
+                    p.res_q(s, (5 + s) & 31)
+                p.res_x(8, 10)
+                out.append((f"ld{nstruct} post-imm sz={sz} q={q} +{inc}", p.finish()))
+                p = P()
+                buf = p.const(b"\x00" * 64)
+                p.set_x(10, buf)
+                p.set_x(11, buf)          # 回读用不动指针
+                for s in range(nstruct):
+                    p.set_q((5 + s) & 31,
+                             bytes(((i + s * 17 + 1) & 0xFF) for i in range(16)))
+                p.w(ld234(nib, sz, q, 0, 1, 0x1F, 10, 5))
+                for s in range(nstruct):
+                    p.w(ldr_q((5 + s) & 31, 11))
+                    p.res_q(nstruct + s, (5 + s) & 31)
+                p.res_x(8, 10)
+                out.append((f"st{nstruct} post-imm sz={sz} q={q} +{inc}", p.finish()))
+                # 波34：后变址（寄存器 Rm=12）。
+                p = P()
+                buf = p.const(payload)
+                p.set_x(10, buf)
+                p.set_x(12, 0x25)
+                p.w(ld234(nib, sz, q, 1, 1, 12, 10, 5))
+                for s in range(nstruct):
+                    p.res_q(s, (5 + s) & 31)
+                p.res_x(8, 10)
+                out.append((f"ld{nstruct} post-reg sz={sz} q={q} +0x25", p.finish()))
+    return out
+
+
+def fmov_vec_imm(q, imm8, rd, d2=False):
+    """波34：FMOV 向量立即数。imm8[7]=符号，E=((imm8[6:4]+4)&7)-3。"""
+    hi = (imm8 >> 5) & 7
+    lo = imm8 & 0x1F
+    if d2:
+        return (0x6F000000 | (0xF << 12) | (hi << 16) | (1 << 10) |
+                (lo << 5) | rd)
+    top = 0x4F if q else 0x0F
+    return (top << 24) | (q << 30) | (0xF << 12) | (hi << 16) | \
+           (1 << 10) | (lo << 5) | rd
+
+
+def fma_scalar(wide, o1, o0, rd, rn, rm, ra):
+    return (0x1F000000 | (wide << 22) | (o1 << 21) | (rm << 16) |
+            (o0 << 15) | (ra << 10) | (rn << 5) | rd)
+
+
+def case_w34_fmov_fma():
+    out = []
+    for d2 in (False, True):
+        for q in ((0, 1) if not d2 else (0,)):
+            for imm in (0x70, 0x00, 0x40, 0x80, 0x01, 0xFF, 0xF0, 0x71):
+                p = P()
+                p.w(fmov_vec_imm(q, imm, 0, d2=d2))
+                p.res_q(0, 0)
+                out.append((f"fmov_{'2d' if d2 else ('4s' if q else '2s')}"
+                            f"_imm={imm:#x}", p.finish()))
+    # 标量 FMADD/FMSUB/FNMADD/FNMSUB：简单可精确表示值
+    vals_d = [(0x4000000000000000, 0x4008000000000000, 0x3FF0000000000000),
+              (0xC000000000000000, 0x4008000000000000, 0x4000000000000000)]
+    vals_s = [(0x40000000, 0x40400000, 0x3F800000),
+              (0xC0000000, 0x40400000, 0x40000000)]
+    for wide in (0, 1):
+        for o1, o0 in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            for k, (abits, bbits, cbits) in enumerate(vals_d if wide
+                                                       else vals_s):
+                p = P()
+                if wide:
+                    p.set_d(1, abits); p.set_d(2, bbits); p.set_d(3, cbits)
+                    p.w(fma_scalar(wide, o1, o0, 0, 1, 2, 3))
+                    p.res_d(0)
+                else:
+                    p.set_s(1, abits); p.set_s(2, bbits); p.set_s(3, cbits)
+                    p.w(fma_scalar(wide, o1, o0, 0, 1, 2, 3))
+                    p.res_s(0)
+                name = (f"{'fmadd' if not o1 and not o0 else 'fmsub' if not o1 else 'fnmadd' if not o0 else 'fnmsub'}"
+                        f".{'d' if wide else 's'}(#{k})")
+                out.append((name, p.finish()))
     return out
 
 
@@ -1000,6 +1100,7 @@ CASES += case_fmov_imm()
 CASES += case_w26_fp_sel_max()
 CASES += case_w26_neon_widen_cmp()
 CASES += case_w26_neon_ld234()
+CASES += case_w34_fmov_fma()
 
 
 def case_w26_ldadd():
