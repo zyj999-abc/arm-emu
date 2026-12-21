@@ -1,0 +1,46 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波33 变体
+# 与 armemu_force.rc 的差异：不再在 on boot 过早 start netd/statsd。
+#
+# 依据（波33 实测）：netd.rc 带 `updatable` 标记，注释明确「netd 启动时
+# dlopen DNS resolver APEX 中的库；标记 updatable 使 init 等到所有 APEX
+# 就绪后再启动它」。原 force.rc 在 on boot（本环境约 guest 89s）手工
+# `start netd`，早于 `apexd.status=ready`（本环境约 93s），导致 netd
+# 初始化失败 exit(1)（serial 98.16s），触发 netd.rc 的
+# `onrestart restart zygote`，成为 zygote 每 5–10s 被重启的第一张多米诺。
+# 本变体改为：boot 只拉起 zygote；netd/statsd 等 apexd 就绪后再启动。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    write /dev/kmsg "ARMEMU_ENV post-fs-data reached\n"
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.product.cpu.abilist32:-U}] al64=[${ro.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start (netd/statsd deferred)\n"
+    write /dev/kmsg "ARMEMU_LOGCAT tap begin\n"
+    exec_background - root root -- /system/bin/logcat -b crash
+    exec_background - root root -- /system/bin/logcat -b all -d -t 200
+    write /dev/kmsg "ARMEMU_LOGCAT tap end\n"
+    start zygote
+
+on property:apexd.status=ready
+    write /dev/kmsg "ARMEMU_ENV apexd ready: start netd/statsd\n"
+    start netd
+    start statsd
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d
+    exec_background - root root -- /system/bin/logcat -b main -d -t 800
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

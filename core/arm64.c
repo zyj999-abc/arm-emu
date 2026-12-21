@@ -1728,6 +1728,256 @@ static void abort_note(emu64 *e, uint64_t va) {
     depth = 0;
 }
 
+/* ---------- 波33：EL0 重复故障点监视器 ----------
+ * 用途：抓「同一用户态 PC 在短时间内反复注入同步中止」的崩溃循环现场
+ * （Android userspace SIGSEGV 每 ~5s 复发的形态）。按需分页的首末次
+ * fault 每个 PC 通常只出现一次；同一 PC 在短间隔内重复命中即高度可疑。
+ * 直接映射哈希（8192 桶），记录首现场寄存器/编码，第二次命中打印。
+ * 默认关闭：ARMEMU_UFAULT_REPEAT=1；间隔上限 ARMEMU_UFAULT_GAP（默认 5e8
+ * 周期≈9s@54.5MHz），命中上限 ARMEMU_UFAULT_MAX（默认 64）。 */
+#define ARMEMU_UF_HASH 8192
+struct armemu_uf_rec {
+    uint64_t pc, far, cyc0, cyc1, insn0, esr0;
+    uint64_t x0, x1, x2, x3, x8, x29, x30;
+    uint32_t cnt;
+};
+static struct armemu_uf_rec *g_uf;
+static int g_uf_on;
+static uint64_t g_uf_gap = 500000000ull;
+static long g_uf_max = 64, g_uf_hits;
+static int g_uf_log;
+static long g_uf_log_max = 200000, g_uf_logg;
+static void uf_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    g_uf_on = getenv("ARMEMU_UFAULT_REPEAT") != NULL;
+    g_uf_log = getenv("ARMEMU_UFAULT_LOG") != NULL;
+    if (g_uf_log) {
+        const char *l = getenv("ARMEMU_UFAULT_MAXLOG");
+        if (l) { long v = atol(l); if (v > 0) g_uf_log_max = v; }
+        fprintf(stderr, "[ufault] log on max=%ld\n", g_uf_log_max);
+    }
+    if (!g_uf_on && !g_uf_log) return;
+    const char *g = getenv("ARMEMU_UFAULT_GAP");
+    if (g) { unsigned long long v = strtoull(g, NULL, 0); if (v) g_uf_gap = v; }
+    const char *m = getenv("ARMEMU_UFAULT_MAX");
+    if (m) { long v = atol(m); if (v > 0) g_uf_max = v; }
+    g_uf = calloc(ARMEMU_UF_HASH, sizeof *g_uf);
+    fprintf(stderr, "[ufault] repeat-monitor on gap=%llu max=%ld hash=%d\n",
+            (unsigned long long)g_uf_gap, g_uf_max, ARMEMU_UF_HASH);
+}
+static inline uint32_t uf_hash(uint64_t pc) {
+    uint64_t h = pc * 11400714819323198485ull;
+    return (uint32_t)((h >> 32) & (ARMEMU_UF_HASH - 1));
+}
+
+/* 环形记录：默认关闭，ARMEMU_UFAULT_RING=N 分配 N 条；execve 路径含
+ * ARMEMU_UFAULT_DUMP_ON（默认 crash_dump）时打印最近 K 条，把「崩溃转储
+ * 时刻前最后一批用户态中止」与具体 crash 对齐，避免全量日志撑爆磁盘。 */
+/* ---------- 波33：ELF 装载基址跟踪 ----------
+ * 目的：把「崩溃进程的用户态 PC」映射到具体可执行文件。execve 路径含
+ * ARMEMU_TRACK_BASE 子串时，记录该次 execve 返回 EL0 的第一条指令 PC，
+ * 减去 ELF 入口偏移（ARMEMU_TRACK_ENTRY）即得装载基址；随后落在
+ * [base, base+ARMEMU_TRACK_SIZE) 的 abort PC 标记 bh=1，用于从并发
+ * 中止流中筛出目标进程自身的指令地址。仅诊断用，默认关闭。 */
+#define ARMEMU_BASE_MAX 8
+static int g_base_on, g_base_wait;
+static char g_base_sub[64];
+static uint64_t g_base_entry, g_base_size, g_base_addr[ARMEMU_BASE_MAX];
+static int g_base_n;
+static void base_cfg(void) {
+    const char *s = getenv("ARMEMU_TRACK_BASE");
+    if (!s || !*s) return;
+    snprintf(g_base_sub, sizeof g_base_sub, "%s", s);
+    const char *en = getenv("ARMEMU_TRACK_ENTRY");
+    const char *sz = getenv("ARMEMU_TRACK_SIZE");
+    g_base_entry = en ? strtoull(en, NULL, 0) : 0;
+    g_base_size = sz ? strtoull(sz, NULL, 0) : 0;
+    g_base_on = 1;
+    fprintf(stderr, "[base] track='%s' entry=%llx size=%llx\n",
+            g_base_sub, (unsigned long long)g_base_entry,
+            (unsigned long long)g_base_size);
+}
+static void base_exec(const char *path) {
+    if (g_base_on && path && strstr(path, g_base_sub)) g_base_wait = 1;
+}
+static int base_hit(uint64_t pc) {
+    if (!g_base_on) return 0;
+    for (int i = 0; i < g_base_n; i++)
+        if (pc >= g_base_addr[i] && pc < g_base_addr[i] + g_base_size) return 1;
+    return 0;
+}
+static inline void base_step(emu64 *e) {
+    if (!g_base_wait || (e->el & 3)) return;
+    g_base_wait = 0;
+    uint64_t b = e->pc - g_base_entry;
+    if (g_base_n < ARMEMU_BASE_MAX) g_base_addr[g_base_n++] = b;
+    fprintf(stderr, "[base] %s base=%llx pc=%llx cyc=%llu\n", g_base_sub,
+            (unsigned long long)b, (unsigned long long)e->pc,
+            (unsigned long long)e->cycles);
+}
+
+struct armemu_uf_ring_rec {
+    uint64_t cyc, pc, far, esr, x30, sp, x0, x1, x2, x3;
+    uint32_t insn;
+    uint8_t  kind;   /* 0=数据中止 1=指令中止 */
+    uint8_t  bh;     /* PC 命中被跟踪 ELF 文本区间 */
+    int8_t   fsc;    /* ESR DFSC 低 6 位；-1=未知 */
+    uint64_t tid;    /* TPIDR_EL1（当前 task_struct，线程归属） */
+};
+static struct armemu_uf_ring_rec *g_ur;
+static uint32_t g_ur_n, g_ur_head, g_ur_cnt;
+static long g_ur_dump_k = 32;
+/* 时间窗日志：ARMEMU_UFAULT_WIN_LO/HI（cycle）内的 EL0 中止全量打印，
+ * 用于在已知崩溃时刻附近做全事件审计。 */
+static uint64_t g_ur_lo, g_ur_hi;
+static long g_ur_win_max = 200000, g_ur_win_n;
+static void ur_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *n = getenv("ARMEMU_UFAULT_RING");
+    if (!n) return;
+    long v = atol(n);
+    if (v <= 0) return;
+    if (v > (1 << 18)) v = 1 << 18;
+    g_ur = calloc((size_t)v, sizeof *g_ur);
+    if (!g_ur) return;
+    g_ur_n = (uint32_t)v;
+    const char *k = getenv("ARMEMU_UFAULT_DUMP_K");
+    if (k) { long kk = atol(k); if (kk > 0 && kk <= 256) g_ur_dump_k = kk; }
+    const char *lo = getenv("ARMEMU_UFAULT_WIN_LO");
+    const char *hi = getenv("ARMEMU_UFAULT_WIN_HI");
+    if (lo) g_ur_lo = strtoull(lo, NULL, 0);
+    if (hi) g_ur_hi = strtoull(hi, NULL, 0);
+    const char *wm = getenv("ARMEMU_UFAULT_WIN_MAX");
+    if (wm) { long vv = atol(wm); if (vv > 0) g_ur_win_max = vv; }
+    fprintf(stderr, "[ufault-ring] cap=%u dump_k=%ld win=%llu..%llu wmax=%ld\n",
+            g_ur_n, g_ur_dump_k, (unsigned long long)g_ur_lo,
+            (unsigned long long)g_ur_hi, g_ur_win_max);
+}
+static inline void ur_push(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
+                           int kind, int fsc) {
+    ur_cfg();
+    if (!g_ur) return;
+    struct armemu_uf_ring_rec *r = &g_ur[g_ur_head];
+    r->cyc = e->cycles; r->pc = e->pc; r->far = va; r->esr = esr;
+    r->insn = insn; r->x30 = e->x[30]; r->sp = e->sp[e->el & 3];
+    r->x0 = e->x[0]; r->x1 = e->x[1]; r->x2 = e->x[2]; r->x3 = e->x[3];
+    r->kind = (uint8_t)kind; r->fsc = (int8_t)fsc;
+    r->bh = (uint8_t)base_hit(e->pc);
+    r->tid = e->tpidr_el1;
+    g_ur_head = (g_ur_head + 1) % g_ur_n;
+    if (g_ur_cnt < g_ur_n) g_ur_cnt++;
+}
+static void ur_dump(const char *tag) {
+    if (!g_ur || !g_ur_cnt) return;
+    uint32_t k = (uint32_t)g_ur_dump_k;
+    if (k > g_ur_cnt) k = g_ur_cnt;
+    uint32_t start = (g_ur_head + g_ur_n - k) % g_ur_n;
+    fprintf(stderr, "[ufault-dump] %s cnt=%u k=%u\n", tag, g_ur_cnt, k);
+    for (uint32_t i = 0; i < k; i++) {
+        const struct armemu_uf_ring_rec *r = &g_ur[(start + i) % g_ur_n];
+        fprintf(stderr,
+                "[urd] cyc=%llu pc=%llx far=%llx esr=%llx insn=%08x "
+                "k=%u fsc=%d bh=%u tid=%llx x30=%llx sp=%llx "
+                "x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                (unsigned long long)r->cyc, (unsigned long long)r->pc,
+                (unsigned long long)r->far, (unsigned long long)r->esr,
+                r->insn, (unsigned)r->kind, (int)r->fsc, (unsigned)r->bh,
+                (unsigned long long)r->tid,
+                (unsigned long long)r->x30,
+                (unsigned long long)r->sp, (unsigned long long)r->x0,
+                (unsigned long long)r->x1, (unsigned long long)r->x2,
+                (unsigned long long)r->x3);
+    }
+}
+static inline void ur_window_log(emu64 *e, uint64_t va, uint32_t insn,
+                                 uint64_t esr, int kind, int fsc) {
+    (void)esr;
+    if (!g_ur || !g_ur_hi || e->cycles < g_ur_lo || e->cycles > g_ur_hi) return;
+    if (g_ur_win_n >= g_ur_win_max) return;
+    g_ur_win_n++;
+    fprintf(stderr,
+            "[ufw] cyc=%llu pc=%llx far=%llx insn=%08x k=%u fsc=%d "
+            "bh=%u tid=%llx x30=%llx sp=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
+            (unsigned long long)e->cycles, (unsigned long long)e->pc,
+            (unsigned long long)va, insn, (unsigned)kind, fsc,
+            (unsigned)base_hit(e->pc), (unsigned long long)e->tpidr_el1,
+            (unsigned long long)e->x[30], (unsigned long long)e->sp[e->el & 3],
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3]);
+}
+/* 在 execve 路径命中目标子串时导出环形现场（内核/调用方需在 EL0 SVC 处调用）。 */
+static void ur_exec_watch(const char *path) {
+    ur_cfg();
+    if (!g_ur) return;
+    const char *pat = getenv("ARMEMU_UFAULT_DUMP_ON");
+    if (!pat) pat = "crash_dump";
+    if (path && strstr(path, pat))
+        ur_dump(path);
+}
+static void ufault_note(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
+                       int kind, int fsc) {
+    uf_cfg();
+    if ((e->el & 3) != 0) return;               /* 仅 EL0 用户态 */
+    ur_push(e, va, insn, esr, kind, fsc);
+    ur_window_log(e, va, insn, esr, kind, fsc);
+    if (g_uf_log && g_uf_logg < g_uf_log_max) {
+        g_uf_logg++;
+        fprintf(stderr,
+                "[uf %ld] cyc=%llu pc=%llx far=%llx esr=%llx insn=%08x "
+                "x30=%llx sp=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                g_uf_logg, (unsigned long long)e->cycles,
+                (unsigned long long)e->pc, (unsigned long long)va,
+                (unsigned long long)esr, insn,
+                (unsigned long long)e->x[30],
+                (unsigned long long)e->sp[e->el & 3],
+                (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                (unsigned long long)e->x[2], (unsigned long long)e->x[3]);
+    }
+    if (!g_uf_on || !g_uf) return;
+    uint32_t h = uf_hash(e->pc);
+    struct armemu_uf_rec *r = &g_uf[h];
+    if (r->cnt == 0) {
+        r->pc = e->pc; r->far = va; r->cyc0 = r->cyc1 = e->cycles;
+        r->insn0 = insn; r->esr0 = esr;
+        r->x0 = e->x[0]; r->x1 = e->x[1]; r->x2 = e->x[2]; r->x3 = e->x[3];
+        r->x8 = e->x[8]; r->x29 = e->x[29]; r->x30 = e->x[30];
+        r->cnt = 1;
+        return;
+    }
+    if (r->pc != e->pc) {                       /* 桶冲突：新 PC 覆盖 */
+        r->pc = e->pc; r->far = va; r->cyc0 = r->cyc1 = e->cycles;
+        r->insn0 = insn; r->esr0 = esr;
+        r->x0 = e->x[0]; r->x1 = e->x[1]; r->x2 = e->x[2]; r->x3 = e->x[3];
+        r->x8 = e->x[8]; r->x29 = e->x[29]; r->x30 = e->x[30];
+        r->cnt = 1;
+        return;
+    }
+    uint64_t gap = e->cycles - r->cyc1;
+    r->cyc1 = e->cycles;
+    r->cnt++;
+    if (gap > g_uf_gap) { r->cyc0 = e->cycles; return; }   /* 间隔过长视为首轮 */
+    if (g_uf_hits >= g_uf_max) return;
+    g_uf_hits++;
+    fprintf(stderr,
+            "[ufault-repeat %ld] pc=%llx far=%llx gap=%llu cnt=%u "
+            "insn=%08x esr=%llx\n",
+            g_uf_hits, (unsigned long long)e->pc, (unsigned long long)va,
+            (unsigned long long)gap, r->cnt, insn,
+            (unsigned long long)esr);
+    fprintf(stderr,
+            "[ufault-regs %ld] cyc=%llu first_cyc=%llu x0=%llx x1=%llx x2=%llx "
+            "x3=%llx x8=%llx x29=%llx x30=%llx\n",
+            g_uf_hits, (unsigned long long)e->cycles,
+            (unsigned long long)r->cyc0, (unsigned long long)e->x[0],
+            (unsigned long long)e->x[1], (unsigned long long)e->x[2],
+            (unsigned long long)e->x[3], (unsigned long long)e->x[8],
+            (unsigned long long)e->x[29], (unsigned long long)e->x[30]);
+}
+
 /* 数据中止按来源 EL 选 EC：来自 EL0=0x24，同 EL（EL1→EL1）=0x25。 */
 static void take_sync_data_abort(emu64 *e, uint64_t va, int is_write, int fsc) {
     int ec = ((e->el & 3) == 0) ? 0x24 : 0x25;
@@ -2149,6 +2399,8 @@ static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc
      * +0x400：EC=0x25 在 el0_sync 无分支 → arm64_notify_die/Oops。 */
     uint32_t iss = (uint32_t)(fsc & 0x3Fu) | (is_write ? (1u << 6) : 0);
     e->far_el1 = va;
+    if (cur == 0) ufault_note(e, va, e->cur_insn, e->esr_el1,
+                              ec == 0x20 || ec == 0x21, fsc);
     take_sync_exception_vec(e, ec, iss, e->pc, 1, cur == 0 ? 0x400 : 0x200);
     e->exc_injected = 1;           /* emu64_run 据此从异常向量续跑 */
 }
@@ -4711,6 +4963,155 @@ static int st_guest_str(emu64 *e, uint64_t va, char *buf, int cap) {
     return n;
 }
 
+/* ---------- 波33：按 execve 路径子串追踪指定服务的 syscall ----------
+ * Android userspace 服务（netd/statsd/keystore2…）的失败原因走 logcat，
+ * 串口不可见；本追踪器在 execve 路径含 ARMEMU_TRACE_PROC 子串时给该
+ * 「当前进程」打标签，随后打印其 SVC 入口（nr+参数），退出时打印
+ * exit_group/exit 状态，用于还原服务退出前最后调用序列。
+ * 单解释器无 thread id，标签为全局态，并发窗口内可能混入其他进程的
+ * SVC——仅作诊断线索，不作为因果证据。默认关闭。 */
+static char g_tp_sub[64], g_tp_tag[160];
+static int g_tp_on, g_tp_live;
+static long g_tp_max = 4096, g_tp_lines;
+static uint64_t g_tp_tid;      /* TPIDR_EL1（实为 per-cpu 基址，不能区分线程） */
+static uint64_t g_tp_sp;       /* 打标签线程的用户 SP：可用的线程身份代理 */
+/* syscall 环形：避免长跑时实时打印撑爆 stderr；进程退出时导出最后 K 条。 */
+struct armemu_tp_rec { uint64_t cyc, pc, nr, x0, x1, x2, x3; };
+static struct armemu_tp_rec *g_tr;
+static uint32_t g_tr_n, g_tr_head, g_tr_cnt;
+static long g_tr_dump_k = 64;
+static void tr_cfg(uint32_t cap) {
+    if (cap == 0) return;
+    if (cap > (1 << 18)) cap = 1 << 18;
+    g_tr = calloc((size_t)cap, sizeof *g_tr);
+    if (!g_tr) return;
+    g_tr_n = cap;
+    const char *k = getenv("ARMEMU_TRACE_DUMP_K");
+    if (k) { long v = atol(k); if (v > 0 && v <= 256) g_tr_dump_k = v; }
+    fprintf(stderr, "[trace-ring] cap=%u dump_k=%ld\n", g_tr_n, g_tr_dump_k);
+}
+static inline void tr_push(emu64 *e) {
+    if (!g_tr) return;
+    struct armemu_tp_rec *r = &g_tr[g_tr_head];
+    r->cyc = e->cycles; r->pc = e->pc; r->nr = (uint32_t)(e->x[8] & 0xffffffffu);
+    r->x0 = e->x[0]; r->x1 = e->x[1]; r->x2 = e->x[2]; r->x3 = e->x[3];
+    g_tr_head = (g_tr_head + 1) % g_tr_n;
+    if (g_tr_cnt < g_tr_n) g_tr_cnt++;
+}
+static void tr_dump(const char *tag) {
+    if (!g_tr || !g_tr_cnt) return;
+    uint32_t k = (uint32_t)g_tr_dump_k;
+    if (k > g_tr_cnt) k = g_tr_cnt;
+    uint32_t start = (g_tr_head + g_tr_n - k) % g_tr_n;
+    fprintf(stderr, "[trace-dump] %s cnt=%u k=%u\n", tag, g_tr_cnt, k);
+    for (uint32_t i = 0; i < k; i++) {
+        const struct armemu_tp_rec *r = &g_tr[(start + i) % g_tr_n];
+        fprintf(stderr,
+                "[tr] cyc=%llu pc=%llx nr=%llx x0=%llx x1=%llx x2=%llx x3=%llx\n",
+                (unsigned long long)r->cyc, (unsigned long long)r->pc,
+                (unsigned long long)r->nr, (unsigned long long)r->x0,
+                (unsigned long long)r->x1, (unsigned long long)r->x2,
+                (unsigned long long)r->x3);
+    }
+}
+static void tp_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("ARMEMU_TRACE_PROC");
+    if (!s || !*s) return;
+    snprintf(g_tp_sub, sizeof g_tp_sub, "%s", s);
+    g_tp_on = 1;
+    const char *m = getenv("ARMEMU_TRACE_MAX");
+    if (m) { long v = atol(m); if (v > 0) g_tp_max = v; }
+    const char *rc = getenv("ARMEMU_TRACE_RING");
+    if (rc) { long v = atol(rc); if (v > 0) tr_cfg((uint32_t)v); }
+    g_tp_live = getenv("ARMEMU_TRACE_LIVE") != NULL;
+    fprintf(stderr, "[trace] proc='%s' max=%ld ring=%u live=%d\n",
+            g_tp_sub, g_tp_max, g_tr_n, g_tp_live);
+}
+static void tp_execve(emu64 *e) {
+    if (!g_tp_on) return;
+    char path[160];
+    path[0] = 0;
+    if (e->x[0]) st_guest_str(e, e->x[0], path, sizeof path);
+    if (strstr(path, g_tp_sub)) {
+        snprintf(g_tp_tag, sizeof g_tp_tag, "%s", path);
+        g_tp_lines = 0;
+        g_tr_head = g_tr_cnt = 0;
+        g_tp_tid = e->tpidr_el1;
+        g_tp_sp = e->sp[e->el & 3];
+        fprintf(stderr, "[trace-open] %s cyc=%llu pc=%llx tid=%llx sp=%llx\n",
+                g_tp_tag, (unsigned long long)e->cycles,
+                (unsigned long long)e->pc,
+                (unsigned long long)e->tpidr_el1,
+                (unsigned long long)e->sp[e->el & 3]);
+    }
+}
+static void tp_emit(emu64 *e) {
+    if (!g_tp_on || !g_tp_tag[0]) return;
+    if (g_tp_sp && e->sp[e->el & 3] != g_tp_sp) return;   /* 仅被跟踪线程栈 */
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    if (nr == 93 || nr == 94) {                     /* exit / exit_group */
+        tr_dump(g_tp_tag);
+        fprintf(stderr, "[trace-exit] %s cyc=%llu nr=%u status=%llx pc=%llx\n",
+                g_tp_tag, (unsigned long long)e->cycles, nr,
+                (unsigned long long)e->x[0], (unsigned long long)e->pc);
+        g_tp_tag[0] = 0;
+        return;
+    }
+    if (g_tr) { tr_push(e); return; }
+    if (g_tp_lines >= g_tp_max) return;
+    g_tp_lines++;
+    if (!g_tp_live) return;
+    fprintf(stderr,
+            "[trace] %s cyc=%llu pc=%llx nr=%u x0=%llx x1=%llx x2=%llx "
+            "x3=%llx x4=%llx x5=%llx\n",
+            g_tp_tag, (unsigned long long)e->cycles,
+            (unsigned long long)e->pc, nr,
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5]);
+}
+
+
+/* ---------- 波33：致命信号 / 退出码全局日志 ----------
+ * 服务死亡时 init 只打印 "received signal N"，无堆栈；本日志在 SVC 边界
+ * 记录 tgkill/tkill 的 signo 与 exit_group 状态，用于把每个用户态进程
+ * 的退出事件与串口 init 行对齐。默认关闭。 */
+static int g_sig_log, g_exit_log;
+static void sig_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    g_sig_log = getenv("ARMEMU_SIGNAL_LOG") != NULL;
+    g_exit_log = getenv("ARMEMU_EXIT_LOG") != NULL;
+    if (g_sig_log || g_exit_log)
+        fprintf(stderr, "[sig] signal_log=%d exit_log=%d\n",
+                g_sig_log, g_exit_log);
+}
+static void sig_emit(emu64 *e) {
+    if (!g_sig_log && !g_exit_log) return;
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    uint64_t sig = 0;
+    if (nr == 131) sig = e->x[2];              /* tgkill(tgid,pid,sig) */
+    else if (nr == 130) sig = e->x[1];         /* tkill(tid,sig) */
+    else if (nr == 129) sig = e->x[1];         /* kill(pid/pgid,sig) */
+    if (g_sig_log && (sig == 4 || sig == 6 || sig == 9 || sig == 11)) {
+        fprintf(stderr,
+                "[sig] cyc=%llu pc=%llx nr=%u tgid/pid=%llx pid/tid=%llx "
+                "sig=%llx\n",
+                (unsigned long long)e->cycles, (unsigned long long)e->pc, nr,
+                (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                (unsigned long long)sig);
+    }
+    if (g_exit_log && (nr == 93 || nr == 94))
+        fprintf(stderr,
+                "[exit] cyc=%llu pc=%llx nr=%u status=%llx\n",
+                (unsigned long long)e->cycles, (unsigned long long)e->pc, nr,
+                (unsigned long long)e->x[0]);
+}
+
 static void st_log_svc(emu64 *e) {
     static long n = 0;
     if (n >= g_st.max || !st_window(e)) return;
@@ -4904,6 +5305,7 @@ static int step(emu64 *e) {
     /* r50 D13：每条指令默认非 unprivileged；LDTR/STTR 解码时置位，
      * mem_read/mem_write 据此选择 EL0 翻译域与 AP 权限。 */
     e->unpriv_access = 0;
+    base_step(e);        /* 波33：execve 后首条 EL0 指令 → ELF 基址 */
     int diag = armemu_diag_on();   /* 每条指令只取一次开关（env 已缓存） */
     /* r41 限容探针：setup_arg_pages 的 stack_shift 计算点（
      * 0xffff8000083b25b0: x1 = x20(stack_top对齐) - x26(vma->vm_end)），
@@ -5077,6 +5479,9 @@ static int step(emu64 *e) {
          * EC=0x15(SVC64) | IL=1 | ISS=imm16，ELR = SVC+4，入口屏蔽 D/A/I/F。 */
         if ((e->el & 3) == 0) {
             st_svc_record(e);
+            tp_execve(e);
+            tp_emit(e);
+            sig_emit(e);
             if (__builtin_expect(g_st_svc_active, 0)) st_log_svc(e);
             /* 波31：记录最近一次 app_process* execve（zygote 主进程启动点）。 */
             {
@@ -5086,6 +5491,8 @@ static int step(emu64 *e) {
                     st_guest_str(e, e->x[0], ap, sizeof ap);
                     if (strstr(ap, "app_process"))
                         g_last_app_proc_cyc = e->cycles;
+                    ur_exec_watch(ap);
+                    base_exec(ap);
                 }
             }
             /* 波31：退出现场。exit/exit_group 是进程终止点；tgkill 带致命
@@ -7855,6 +8262,9 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     e->last_err = ARMEMU_OK;
     if (!g_st.init) st_probe_init();
     wp_cfg_once();   /* 波32：允许 armemu_watch_reset() 后重读 env 配置 */
+    tp_cfg();        /* 波33：按 execve 路径追踪服务 syscall */
+    sig_cfg();       /* 波33：致命信号/退出码日志 */
+    base_cfg();      /* 波33：ELF 装载基址跟踪 */
     g_st_active = g_st.on;
     g_st_svc_active = g_st.svc;
     /* 波5/6 JIT 切换点：开关在本次时间片内采样一次；默认关闭时仅一次分支。 */

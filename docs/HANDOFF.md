@@ -1031,3 +1031,34 @@
   结构性缺口＝userdata 分区、`/dev/block` 标签、linkerconfig 变量、
   HWC/Gralloc HAL、VINTF manifest、AArch32；JIT Android 长跑疑似预算不推进
   （已弃用 jit1 长跑路径）。
+
+## 23. 波33：zygote 用户态重启循环定位（2026-12-21）
+
+- **直接原因链（实测钉死）**：zygote 每次被杀不是自身崩溃，而是 init
+  `onrestart`——`runGfix.tee` L571 `netd (pid182) exited with status 1`
+  → L576 `Command 'restart zygote' action=onrestart (<Service 'netd'
+  onrestart>:1)` → L578 `zygote (pid185) received signal 9`。
+  `/system/etc/init/netd.rc` 明示 `onrestart restart zygote`。
+  `ARMEMU_SIGNAL_LOG=1`（新增 nr=129 kill）在 `build/w33/runNet.err`
+  记录 init 的进程组 SIGKILL（`nr=129 pid=ffffff52 sig=9` ×N）。
+- **上游不稳定源（实测）**：keystore2 SIGSEGV ~2.9s/次（80.5s/85.6s，
+  crash_dump 被 SELinux 拒绝 ptrace，无 tombstone）；statsd 反复 exit(1)；
+  audioserver 118.3s 死亡触发 onrestart；netd 98.16s exit(1)。
+- **根因收敛但未闭环**：netd 死于 `exit_group(1)`；AOSP netd main.cpp 的
+  exit(1) 候选＝cgroup v2 控制器路径失败 / `libnetd_updatable_init`
+  （DNS resolver APEX dlopen）失败。并发 syscall 归因未解决，不做「已定位」。
+- **修复尝试（未采纳）**：`tools/android/assets/armemu_force_w33.rc` +
+  `build/w33/vendor-w33fix.img` 把 netd/statsd 延迟到 `apexd.status=ready`，
+  实测 **zygote 未启动**（新异常，未定位），故不用于交付；基线仍 w31g。
+- **诊断设施（默认关闭，core/arm64.c）**：EL0 abort 环形/窗口日志
+  （`ARMEMU_UFAULT_RING/DUMP_ON/WIN_*`）、致命信号与退出日志
+  （`ARMEMU_SIGNAL_LOG`/`ARMEMU_EXIT_LOG`，含 kill/tkill/tgkill）、
+  按 execve 路径的 syscall 环形追踪（`ARMEMU_TRACE_PROC/RING`）、
+  ELF 基址跟踪（实验性）。
+- **回归**：`make check` RC=0（asm 52/52、fpvec 1316/1316、memguard=0）、
+  `make boottest` RC=0、`make android_check` RC=0、stress 4/4 PASS；
+  Debian `--jit 0 --max 2e9` err=0、serial_sha256=`1a298914…d04f0` 与 w32
+  同 hash、去时间戳 239/239 行一致（`build/w33/debian-diff-summary.txt`）。
+- **风险/欠账**：**未达成 zygote 常驻**；netd exit(1) 分支、keystore2
+  崩溃指令归因未闭环；实验 rc 脆弱性；既有结构缺口（HAL/VINTF/userdata/
+  linkerconfig/AArch32）照旧。日志与证据见 docs/android/L4B-STATUS.md §30。

@@ -2694,3 +2694,100 @@ build/w32/runF-like 证据:
 build/w32/{make-check-final,boottest-final,android-check-final,stress-final}.log
 build/w32/debian-run-final.{log,stdout}
 ```
+
+## 30. 波33：zygote 用户态重启循环定位（本波）
+
+### 30.1 结论（先定性）
+
+- **【实测】每次 zygote 重启的直接机制＝init `onrestart` 链，不是 zygote 自身崩溃。**
+  `build/w32/runGfix.tee` L571 `[98.161423] init: Service 'netd' (pid 182)
+  exited with status 1` → L576 `Command 'restart zygote'
+  action=onrestart (<Service 'netd' onrestart>:1)` → L578
+  `Service 'zygote' (pid 185) received signal 9`。`/system/etc/init/netd.rc`
+  明示 `onrestart restart zygote`（debugfs 实测 dump）。新诊断
+  （`ARMEMU_SIGNAL_LOG=1`，含 nr=129 kill）在 `runNet.err` 记录到 init 的
+  进程组 SIGKILL（如 `cyc=5395999616 nr=129 pid=ffffff52 sig=9`），
+  与「init 主动杀 zygote 进程组」一致。
+- **【实测】上游服务持续不稳定，构成重启源**：keystore2 SIGSEGV 约每 2.9s
+  一次（runGfix.tee L497 pid151、L517 pid163）；statsd 反复 `exit(1)`
+  （L548/L709/L763）；audioserver 于 118.28s 死亡并触发其 onrestart
+  （L632–634）；netd 于 98.16s `exit(1)`。
+- **【实测】netd 死于 `exit_group(1)`（WIFEXITED，非信号）。** AOSP
+  `system/netd/server/main.cpp`（Gitiles main 实测源码）存在多个
+  `exit(1)` 分支：① `CgroupGetControllerPath(CGROUP_V2_HIERARCHY_NAME)`
+  失败（"Failed to find cgroup v2 root"）；② `libnetd_updatable_init()`
+  失败（"netd 启动时 dlopen DNS resolver APEX"，netd.rc `updatable`
+  注释同义）。**具体命中分支未取证闭环**（并发 syscall 归因未解决，
+  见 §30.6），不做「已定位」表述。
+- **【实测】本波未能达成 zygote 常驻**；重启循环触发链已钉死，根因收敛为
+  「netd 上游初始化失败 exit(1) → init restart zygote」。
+- **【实测】修复尝试未采纳**：新增 `armemu_force_w33.rc`（boot 仅启
+  zygote，netd/statsd 延迟到 `apexd.status=ready`）在长跑中 **zygote 未
+  启动**（串口无任何 zygote/app_process 行，`/dev/socket/zygote` 未创建），
+  原因未定位；该变体不用于交付，基线仍为 w31g 配置。
+
+### 30.2 取证证据链（实测）
+
+| 环节 | 命令 | 关键输出 |
+|---|---|---|
+| 重启链 | `python3 tools/boot_android_run.py … --disk2 build/w31/vendor-w31g.img --max 9e9 --tee build/w32/runGfix.tee` | summary `cycles=8,999,855,122 err=0`、guest 165.3s、`Oops\|kernel BUG`=0；L571/L576/L578 三行闭合「netd exit(1)→restart zygote→SIGKILL」 |
+| zygote 多次被杀 | 同上 | L744/745（pid293）、L791/792（pid309）`received signal 9` + `Sending signal 9 to service 'zygote'`；无 zygote 自身 `exited` 行 |
+| keystore SIGSEGV 周期 | 同上 | L497 `[80.535609] Service 'keystore2' (pid 151) received signal 11`、L517 `[85.641017] (pid 163)`；两次间隔 5.1s，距各自 execve 约 2.9s |
+| crash_dump 被拒 | 同上 | L392/394 等 `avc: denied { ptrace } scontext=u:r:crash_dump:s0 tcontext=u:r:keystore:s0`；`ls -l /data/tombstones` 亦被 `toolbox` 域拒绝（L120/L124） |
+| EL0 中止现场 | `ARMEMU_UFAULT_RING/…` 本轮 | `runNet.err` 11 个 `ufault-dump`（crash_dump execve 触发），含 pc/far/esr/insn/k/fsc/x0..x3/sp；keystore 崩溃窗口 fsc 分布 `{5,6,7,15}`，致命指令未归因 |
+| 信号/退出 | `ARMEMU_SIGNAL_LOG=1 ARMEMU_EXIT_LOG=1` | `runNet.err` 138 条 `[sig]`（含 nr=129 kill(-pgid,9)）、全量 `[exit]`；netd 死亡窗口候选 `cyc≈5.299–5.326e9 status=1`（未归因到 netd 线程） |
+
+### 30.3 诊断设施（core/arm64.c，默认关闭，env 门控）
+
+- `ARMEMU_UFAULT_REPEAT=1`：EL0 同一 PC 短间隔重复中止监视（哈希表，
+  打印首现场寄存器）；对 demand-paging 噪声敏感，本轮大量误报。
+- `ARMEMU_UFAULT_RING=N` + `ARMEMU_UFAULT_DUMP_K` + `ARMEMU_UFAULT_DUMP_ON`：
+  EL0 中止环形缓冲；execve 路径命中子串（默认 `crash_dump`）时导出最近
+  K 条，把崩溃转储时刻前的最后中止与具体 crash 对齐。
+- `ARMEMU_UFAULT_WIN_LO/HI/MAX`：cycle 窗口内 EL0 中止全量日志
+  （`[ufw]`），带 kind/fsc/tid/sp/寄存器。
+- `ARMEMU_SIGNAL_LOG=1`：tgkill/tkill/**kill** 致命信号日志（含 init
+  进程组 SIGKILL）；`ARMEMU_EXIT_LOG=1`：全量 exit/exit_group 状态。
+- `ARMEMU_TRACE_PROC=<substr>` + `ARMEMU_TRACE_RING/K`：按 execve 路径
+  标记并环形记录 syscall，退出时导出最后 K 条。
+- `ARMEMU_TRACK_BASE/ENTRY/SIZE`：ELF 装载基址跟踪（实验性）。
+- `tools/android/assets/armemu_force_w33.rc` + `build/w33/vendor-w33fix.img`：
+  延迟 updatable netd/statsd 的实验 rc（未采纳，见 §30.1）。
+
+### 30.4 修复/推进
+
+- 本波**未证实任何确定性模拟器缺陷**，故无 C 层修复与对应双向单测落地；
+  新增内容均为诊断设施（默认关闭、env 门控，热路径仅增加常数判断）。
+- netd 重启链的根因候选（cgroup v2 控制器 / libnetd_updatable_init）需要
+  下一波定向取证后再定修法；当前**不得宣称已修**。
+
+### 30.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check`（复跑取 RC） | 0 | MAKE_CHECK_RC=0；test_core `failures = 0`；asm **52/52**（jit_fail=0）；fpvec **1316/1316**（interp+JIT vs ref）；SELFTEST PASS；ANDROID BOOTIMG PASS；fdt PASS×3；memguard failures=0 | `build/w33/make-check-final.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w33/regress-extra.log`（BOOTTEST_RC=0） |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | 同上（ANDROIDCHECK_RC=0） |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | 同上（STRESS_RC=0） |
+| Debian 真核 `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；serial_sha256=`1a298914…d04f0`，与 w32 基线**同 hash**；去 printk 时间戳归一化 **239/239 行逐字节一致**（diffs=0） | `build/w33/debian-run.{log,stdout}`、`debian-diff-summary.txt` |
+
+**回归补记（实测）**：`make check` 两次运行均 RC=0（首次
+`build/w33/make-check.log`，复跑取 RC `build/w33/make-check-final.log`）；
+Debian 真核路径内容逐字节同 w32 基线，未回退。
+
+### 30.6 结构性缺口与下一阻塞
+
+1. **netd exit(1) 分支未归因**：需 per-thread 归因（TPIDR_EL0/TLS 稳定标识）
+   或在 guest 内把 `/sys/fs/cgroup/cgroup.controllers`、
+   `/apex/com.android.resolv` 存在性与 netd 启动早期 logcat 转发到 kmsg；
+   若确为 updatable APEX/dlopen 时序，则属环境 rc 配置问题（③类）。
+2. **keystore2 SIGSEGV 未归因到指令**：并发中止流 + `crash_dump` 被
+   SELinux 拒绝 ptrace，无 tombstone。下一步：vendor CIL 增
+   `allow crash_dump <domain>:process ptrace` 与 tombstone 读取/转发，
+   或按 TPIDR_EL0 归因中止线程。
+3. **实验 rc 脆弱性**：`armemu_force_w33.rc` 导致 zygote 未启动，说明
+   手工 start 顺序/时序对启动链影响大，需另行定位（可能与 init 动作队列
+   或 updatable 门控交互）。
+4. 既有结构缺口照旧：HWC/Gralloc HAL、VINTF manifest、userdata 分区、
+   linkerconfig 变量、AArch32。
+5. **不宣称 zygote 常驻、不宣称已 fork 应用。**
