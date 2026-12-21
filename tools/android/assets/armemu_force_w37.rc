@@ -1,0 +1,90 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波37
+#
+# 目标：让 zygote 连续常驻 >=60s。波34..36 的结论是本环境 netd/SF 周期性死亡
+# 经各自 rc 的 `onrestart restart [zygote|--only-if-running zygote]` 连带杀
+# zygote；波36 尝试用 init `override` 重定义 netd/SF 删除 onrestart，运行期
+# 未见效。本波先做实证定位，再修。
+#
+# ── 波37 关键判断（依据 AOSP ServiceParser::EndSection 与本地反汇编）──
+# init 对同名服务：非 override 的重复定义报 "ignored duplicate definition" 并
+# 丢弃新定义；`override` 只有在「不跨越 treble 边界」（系统服务 vs vendor
+# 服务，即定义来源分区不同）时才允许替换旧定义，否则报
+# "service 'X' overrides another service across the treble boundary."。
+# /system/etc/init/netd.rc、surfaceflinger.rc 都是 system 侧服务，因此
+# /vendor/etc/init/*.rc 里的 override 永远不会生效——这就是波35/36 override
+# 「运行期未见效」的根因（结构性限制，不是写法问题）。故本 rc 不再使用
+# override 改 netd/SF 的 onrestart。
+#
+# ── 处置（规避，欠账见 docs/android/L4B-STATUS.md §37）──
+# ① surfaceflinger 在本环境无 GPU/Vulkan/HWC HAL，启动约 25s 后必
+#    LOG_ALWAYS_FATAL(SIGABRT)，其 system rc 的
+#    `onrestart restart --only-if-running zygote` 会直接杀 zygote。
+#    实测（build/w37/long-j0-w37c）：`disable` 不是该 init 的内建命令
+#    （二进制中无 "disable" 命令行，只有 enable/stop/start），故改用
+#    init 原生的 `stop`：SF 进入 running 时立即停掉，init 不会自动拉起
+#    （该轮 SF 仅 exec 一次，未见 signal 6）。性质＝环境规避（headless）：
+#    真实设备应提供 Vulkan/GLES RenderEngine 或 HWC/Gralloc HAL 让 SF 存活；
+#    停 SF 意味着无图形合成（无 surface），欠账。
+# ② statsd 依赖 /apex/com.android.os.statsd/lib64/libstatssocket.so，由
+#    make_vendor_img.py 以符号链接注入 /vendor/lib64/（w34 的修复此前只存在
+#    于临时镜像，未纳入可复现构建，本波补上）。
+# ③ netd 不再 override：若它本轮死亡，由模拟器侧 SIGKILL/exit 取证定位真实
+#    杀手（见同波 build/w37/long-j0-w37.err）。
+#
+# 该 rc 只作用于自建 vendor 的 init rc，不改 GSI system.img。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    # 波35 取证：crash 缓冲区实时落 /dev/kmsg（logd 在 first stage 已起）。
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/kmsg
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    # 若在 class_start core 之后 SF 已起来，先停一次（starting 态可能不生效）。
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 关键触发器：SF 每次进入 running/restarting 立即停掉，使其永远到不了
+# ~25s 后的 SIGABRT，从而其 onrestart 不会杀 zygote。
+# 实测（w37c）：running 态 stop 生效且 init 不再自动拉起。
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.netd=restarting
+    write /dev/kmsg "ARMEMU_NETD restarting: dump rings\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -d -t 400 -f /dev/kmsg
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -d -t 800 -f /dev/kmsg
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

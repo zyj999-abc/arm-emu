@@ -147,6 +147,13 @@ def main() -> int:
     #         --init-rc armemu_force.rc=tools/android/assets/armemu_force.rc
     ap.add_argument("--build-prop", default="")
     ap.add_argument("--init-rc", action="append", default=[], metavar="NAME=PATH")
+    # 波37：允许注入任意文件（--file REL=PATH）与符号链接
+    # （--symlink LINK=TARGET，TARGET 为 guest 内绝对路径）。
+    # 用途：把 w34 的 statsd 修复（/vendor/lib64/libstatssocket.so ->
+    # /apex/com.android.os.statsd/lib64/libstatssocket.so）纳入可复现构建，
+    # 不再依赖对历史镜像的临时 debugfs 修改。
+    ap.add_argument("--file", action="append", default=[], metavar="REL=PATH")
+    ap.add_argument("--symlink", action="append", default=[], metavar="LINK=TARGET")
     a = ap.parse_args()
 
     stage = os.path.join(ROOT, a.stage)
@@ -171,6 +178,20 @@ def main() -> int:
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
             f.write(data)
+
+    # 波37：普通注入文件（与 --init-rc 同样按 guest 相对路径放置）
+    for spec in a.file:
+        rel, path = spec.split("=", 1)
+        p = os.path.join(stage, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(open(os.path.join(ROOT, path), "rb").read())
+    # 波37：符号链接（stage 内创建，mke2fs -d 会保留 soft link）
+    for spec in a.symlink:
+        link, target = spec.split("=", 1)
+        p = os.path.join(stage, link)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.symlink(target, p)
 
     if a.check_system_img:
         check_mapping(os.path.join(ROOT, a.system_img), a.vers)
@@ -199,6 +220,21 @@ def main() -> int:
     for spec in a.init_rc:
         name, _ = spec.split("=", 1)
         xattrs.append(("/etc/init/" + name, "u:object_r:vendor_configs_file:s0"))
+    # 波37：注入文件（--file/--symlink）及其父目录默认标 vendor_file。
+    # 必要性（实测）：/vendor/lib64 目录 inode 未标时 tcontext=unlabeled，
+    # 动态链接器 getattr/search 被拒，符号链接 libstatssocket.so 不可遍历
+    # （build/w37/long-j0-w37c.tee：avc denied getattr path=/vendor/lib64）。
+    labeled = {p for p, _ in xattrs}
+    extra = []
+    for spec in list(a.file) + list(a.symlink):
+        rel = spec.split("=", 1)[0]
+        parts = rel.strip("/").split("/")
+        for i in range(1, len(parts) + 1):
+            sub = "/" + "/".join(parts[:i])
+            if sub not in labeled:
+                extra.append((sub, "u:object_r:vendor_file:s0"))
+                labeled.add(sub)
+    xattrs.extend(extra)
     for path, ctx in xattrs:
         try:
             subprocess.run(["debugfs", "-w", "-R",
@@ -212,6 +248,11 @@ def main() -> int:
     print("vendor 镜像: %s (%d bytes, sha256=%s)" % (a.o, sz, h))
     for rel, data in files.items():
         print("  %-42s %6d B  %r" % (rel, len(data), data.split(b"\n")[0][:52]))
+    for spec in a.file:
+        print("  %-42s (injected file)" % spec.split("=", 1)[0])
+    for spec in a.symlink:
+        link, target = spec.split("=", 1)
+        print("  %-42s -> %s" % (link, target))
     return 0
 
 

@@ -2,7 +2,17 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-21（**波34：netd/statsd 死因闭环、四项 ISA 修复与
+> 最近更新：2026-12-22（**波37：zygote 单次连续常驻 ≥60s 达成**
+> （w37h 68.4s / w37i 66.5s）——①定性 `override` 未见效根因＝init 拒绝
+> 跨 treble 边界的 system↔vendor override；②本轮 netd 非自身 exit(1)，
+> 而是 zygote 死亡后其 rc onrestart 级联 SIGKILL（与波34 分支不同）；
+> ③补三项 ISA 缺口：SIMD&FP LDR(literal) S/D/Q、FCVTZS/ZU 标量 FP-lane
+> 目的、SHLL/SHLL2；④vendor 停 SF（headless 规避）切断 SF→zygote 杀链；
+> ⑤make_vendor_img.py 修复注入路径 xattr（statsd libstatssocket 可遍历）。
+> 下一阻塞＝zygote ~175s 主动 exit_group(0)（疑 system_server 崩溃级联）。
+> 回归 make check/boottest/android_check/stress RC=0（fpvec 1435/1435）、
+> Debian serial_sha256 与基线一致。详见 L4B-STATUS §34。）
+> 前一轮 2026-12-21（**波34：netd/statsd 死因闭环、四项 ISA 修复与
 > zygote 常驻验证**——① netd `exit(1)`＝libprocessgroup 读 `/dev/cgroup_info/
 > cgroup.rc` 被 SELinux 拒（`/dev` tmpfs 误标 `device:s0`），自建 vendor CIL
 > 放行；② statsd `exit(1)`＝linker 找不到 `libstatssocket.so`，vendor 符号
@@ -86,6 +96,22 @@
 - 交接记录：`docs/HANDOFF.md`（本文件）与 `build/` 下实测日志
 
 ## 4. 进度区（每轮迭代结束时更新，格式：日期 · 事项 · 证据）
+- 2026-12-22 · **波37：清 netd 周期死亡、override 根因定性、zygote ≥60s**。
+  ① **override 未见效＝跨 treble 边界被拒**（实测+init 反汇编/AOSP 语义）：
+  system 服务不可被 `/vendor/etc/init/*.rc` override；w36 仍执行系统
+  netd.rc 的 `onrestart :2`。② **本轮 netd 非 exit(1)**：无自身退出/
+  SIGILL；其 SIGKILL 在 zygote 死亡后（zygote.rc onrestart restart netd），
+  与波34 分支不同。③ **zygote 直接杀手＝SF SIGABRT→onrestart 杀 zygote**
+  （波34 已实测）；本波 vendor rc 用 `stop surfaceflinger`（该 init 无
+  `disable`）切断，实测 SF 仅 exec 一次。④ **三项 ISA 修复**（EL0 undef→
+  SIGILL）：LDR(literal) S/D/Q（0x1C0008E8）、FCVTZS/ZU 标量 FP-lane
+  （0x5EA1B801）、SHLL/SHLL2（0x2E213820），均补 test_core 单测。
+  ⑤ **zygote 连续常驻**：w37h 107.98→~176.4s（≈68.4s）、w37i
+  107.98→~174.5s（≈66.5s），均 ≥60s。⑥ **下一阻塞**：zygote ~175s
+  `exit_group(0)`（cyc=9,439,020,121，无新 undef），疑 system_server
+  崩溃级联；keystore2/audioserver SIGSEGV 风暴仍在。⑦ **回归**：make
+  check/boottest/android_check/stress RC=0（fpvec 1435/1435）、Debian
+  serial_sha256=`1a298914…d04f0` 同基线。详见 L4B-STATUS §34。
 - 2026-12-21 · **波34：netd/statsd 死因闭环、四项 ISA 修复与 zygote 常驻验证**。
   ① **netd `exit(1)` 根因（实测）**：`CgroupGetControllerPath("cgroup2")`
   失败分支（反汇编 netd `main` `0x59a9c`/`0x59b08–0x59b34`）；运行期 AVC
@@ -1179,3 +1205,33 @@
 - **欠账**：SMC 页粒度失效（代码页/PT 页分别失效 + PT→TB 反演索引）；
   TLB 全局 epoch 失效偏保守；JIT 代码缓冲/TB 容量；`g_fpdc/g_syscache` 单例。
   未改 GSI system.img、未 git commit/push。
+
+## 27. 波37：zygote 单次连续常驻 ≥60s（2026-12-22）
+
+- **override 根因（实测+反汇编）**：init `ServiceParser::EndSection` 拒绝
+  跨 treble 边界的 override（system↔vendor）；netd/SF 均为 system 服务，
+  故 `/vendor/etc/init/*.rc` 的 `service ... override` 永远不生效。w36 仍
+  执行系统 netd.rc 的 `<Service 'netd' onrestart>:2 restart zygote_secondary`。
+- **本轮 netd 死因（实测）**：netd 无自身 exit/SIGILL；其 SIGKILL 发生在
+  zygote 死亡之后（zygote.rc `onrestart restart netd` 级联）。与波34 的
+  `exit_group(1)` 分支不同。zygote 的直接杀手仍是 SF SIGABRT→其 rc
+  `onrestart restart --only-if-running zygote`；本波 vendor rc 以
+  `stop surfaceflinger`（running/restarting 触发器）切断，SF 实测只 exec 一次。
+- **ISA 修复 ×3（EL0 undef→SIGILL）**：SIMD&FP `LDR(literal)` S/D/Q
+  （现场 0x1C0008E8）、`FCVTZS/ZU` 标量 FP-lane 目的（0x5EA1B801）、
+  `SHLL/SHLL2`（0x2E213820）；test_core 新增 3 组单测（编码 clang +
+  Unicorn 语义对拍）。
+- **zygote 连续常驻（实测）**：w37h 107.98→~176.4s≈68.4s；w37i
+  107.98→~174.5s≈66.5s（`build/w37/long-j0-w37{h,i}.tee`），均 ≥60s。
+- **下一阻塞**：zygote ~175s `exit_group(0)`（cyc=9,439,020,121；无新
+  undef），疑 system_server/PackageManager 崩溃级联；keystore2 SIGSEGV、
+  audioserver SIGSEGV 风暴仍在。需 `ARMEMU_TRACE_PROC=app_process` 定向取证。
+- **结构修复**：`make_vendor_img.py` 增 `--file/--symlink` 及注入路径
+  xattr 烧制（`/vendor/lib64` unlabeled 致 statsd linker 找不到
+  libstatssocket.so 的问题纳入可复现构建）。
+- **回归**：make check/boottest/android_check/stress RC=0（asm 53/53、
+  fpvec 1435/1435、memguard=0、fb PASS）；Debian serial_sha256=
+  `1a298914…d04f0` 同基线。日志 `build/w37/reg-*final*.log`。
+- **欠账**：停 SF 属 headless 规避（无图形合成）；真实设备应提供 Vulkan/
+  GLES RenderEngine 或 HWC/Gralloc HAL；system 服务 onrestart 无法经
+  vendor override 修改。未改 GSI system.img、未 git commit/push。

@@ -1663,6 +1663,115 @@ static void test_fcvt_round_w15(void) {
     }
 }
 
+/* 波37：SIMD&FP LDR (literal) S/D/Q（zygote SIGILL 现场 ldr s8,[pc+0x11c]
+ * =0x1C0008E8 落 EL0 undef）。编码基准 clang：s=0x1C000088、d=0x5C000088、
+ * q=0x9C000088；测试把 literal 池放在出口序列之后（imm19=3 → +12B）。 */
+static void test_fp_lit_w37(void) {
+    printf("== test_fp_lit_w37\n");
+    struct { uint32_t enc; uint32_t w[4]; int bytes; } cs[] = {
+        { 0x1C000000u | (3u << 5) | 8, { 0x3f800000u, 0, 0, 0 }, 4 },
+        { 0x5C000000u | (3u << 5) | 8, { 0x55667788u, 0x11223344u, 0, 0 }, 8 },
+        { 0x9C000000u | (3u << 5) | 8,
+          { 0x55667788u, 0x11223344u, 0xddeeff00u, 0x99aabbccu }, 16 },
+    };
+    for (unsigned i = 0; i < sizeof(cs)/sizeof(cs[0]); i++) {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, cs[i].enc);
+        emit_exit(&p);                 /* literal 池不可执行，置于 exit 之后 */
+        for (int k = 0; k < 4; k++) emit(&p, cs[i].w[k]);
+        run_prog(e, &p, 1);
+        uint8_t got[16];
+        memset(got, 0, sizeof got);
+        memcpy(got, e->fregs[8], 16);
+        uint8_t want[16] = {0};
+        memcpy(want, cs[i].w, cs[i].bytes);
+        if (memcmp(got, want, 16) != 0) {
+            printf("  FAIL: fp literal case %u (bytes=%d)\n", i, cs[i].bytes);
+            failures++;
+        } else {
+            printf("  ok:   fp literal case %u bytes=%d\n", i, cs[i].bytes);
+        }
+        emu64_free(e);
+    }
+}
+
+/* 波37：FCVTZS/FCVTZU（标量，目的为 SIMD&FP lane）。编码基准 clang：
+ * fcvtzs s1,s0=0x5EA1B801、fcvtzu s1,s0=0x7EA1B801、
+ * fcvtzs d1,d0=0x5EE1B801、fcvtzu d1,d0=0x7EE1B801。
+ * 结果＝向零舍入的整数位型写入低 lane，128b 其余位清零（Unicorn 对拍）。 */
+static void test_fcvtzs_r_w37(void) {
+    printf("== test_fcvtzs_r_w37\n");
+    struct { uint32_t enc; double dv; float fv; int bytes; uint64_t lo; } cs[] = {
+        { 0x5EA1B800u | (0u << 5) | 8, 0, 3.7f,    4, 3ull },
+        { 0x5EA1B800u | (0u << 5) | 8, 0, -3.7f,   4, (uint64_t)(uint32_t)-3 },
+        { 0x7EA1B800u | (0u << 5) | 8, 0, -3.7f,   4, 0 },  /* unsigned 下溢→0 */
+        { 0x5EE1B800u | (0u << 5) | 8, 3.71, 0,    8, 3ull },
+        { 0x7EE1B800u | (0u << 5) | 8, -3.71, 0,   8, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cs)/sizeof(cs[0]); i++) {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, cs[i].enc);
+        emit_exit(&p);
+        if (cs[i].bytes == 4) memcpy(e->fregs[0], &cs[i].fv, 4);
+        else                 memcpy(e->fregs[0], &cs[i].dv, 8);
+        run_prog(e, &p, 1);
+        uint8_t got[16];
+        memset(got, 0, sizeof got);
+        memcpy(got, e->fregs[8], 16);
+        uint8_t want[16] = {0};
+        uint64_t lo = cs[i].lo;
+        memcpy(want, &lo, cs[i].bytes > 8 ? 8 : (size_t)cs[i].bytes);
+        if (memcmp(got, want, 16) != 0) {
+            printf("  FAIL: fcvtzs_r case %u\n", i);
+            failures++;
+        } else {
+            printf("  ok:   fcvtzs_r case %u\n", i);
+        }
+        emu64_free(e);
+    }
+}
+
+/* 波37：SHLL/SHLL2（USHLL 别名，零扩展左移 esize）。编码基准 clang：
+ * shll .8h<-.8b=0x2E213820、shll2=0x6E213820；.4s<-.4h=0x2E613820；
+ * .2d<-.2s=0x2EA13820。现场 zygote SIGILL（0x2E213820）。 */
+static void test_shll_w37(void) {
+    printf("== test_shll_w37\n");
+    struct { uint32_t enc; uint8_t src[16]; uint8_t want[16]; } cs[] = {
+        { 0x2E213800u | (1u << 5) | 8,
+          { 0x80,0x7f,0x01,0x00,0xff,0x00,0x80,0x7f, 0,0,0,0,0,0,0,0 },
+          { 0x00,0x80, 0x00,0x7f, 0x00,0x01, 0,0, 0x00,0xff, 0,0, 0x00,0x80, 0x00,0x7f } },
+        { 0x2E613800u | (1u << 5) | 8,
+          { 0xff,0xff, 0x02,0x00, 0x00,0x80, 0x01,0x00, 0,0,0,0,0,0,0,0 },
+          { 0x00,0x00,0xff,0xff, 0x00,0x00,0x02,0x00,
+            0x00,0x00,0x00,0x80, 0x00,0x00,0x01,0x00 } },
+        { 0x2EA13800u | (1u << 5) | 8,
+          { 0xff,0xff,0xff,0xff, 0x02,0x00,0x00,0x00, 0,0,0,0,0,0,0,0 },
+          { 0,0,0,0,0xff,0xff,0xff,0xff, 0,0,0,0,0x02,0x00,0x00,0x00 } },
+        { 0x6E213800u | (1u << 5) | 8,     /* shll2：取源高 64 位 */
+          { 0,0,0,0,0,0,0,0, 0x80,0x7f,0x01,0x00,0xff,0x00,0x80,0x7f },
+          { 0x00,0x80, 0x00,0x7f, 0x00,0x01, 0,0, 0x00,0xff, 0,0, 0x00,0x80, 0x00,0x7f } },
+    };
+    for (unsigned i = 0; i < sizeof(cs)/sizeof(cs[0]); i++) {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, cs[i].enc);
+        emit_exit(&p);
+        memcpy(e->fregs[1], cs[i].src, 16);
+        run_prog(e, &p, 1);
+        uint8_t got[16];
+        memcpy(got, e->fregs[8], 16);
+        if (memcmp(got, cs[i].want, 16) != 0) {
+            printf("  FAIL: shll case %u\n", i);
+            failures++;
+        } else {
+            printf("  ok:   shll case %u\n", i);
+        }
+        emu64_free(e);
+    }
+}
+
 /* r21：tpidrro_el0 写回环（tls_thread_switch 的 msr tpidrro_el0, xzr 路径） */
 static void test_tpidrro(void) {
     printf("== test_tpidrro\n");
@@ -7361,6 +7470,9 @@ int main(void) {
     test_w28_selftest_reboot();
     test_va_bits_walk();
     test_fcvt_round_w15();
+    test_fp_lit_w37();
+    test_fcvtzs_r_w37();
+    test_shll_w37();
     test_jit_infra();
     test_jit_exec();
     test_jit_branch();

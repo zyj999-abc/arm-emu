@@ -3195,3 +3195,136 @@ wall 为脚本内 `emu64_run` 墙钟，cycles 为内核精确计数。
    AArch32；SF/netd 解耦镜像属环境规避，语义欠账。
 6. **不宣称** JIT 对 Android 有端到端加速；**不宣称** 9e9 已在单窗口内完成
    （见 33.4 口径与量化差距）。
+
+---
+
+## 34. 波37：清 netd 周期死亡、override 根因与 zygote ≥60s（本波）
+
+> 日期：2026-12-22。基线 HEAD=84ca646。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；
+> **【未核验】**＝未完成运行期实证。不改 GSI `system.img`，不 git commit/push。
+
+### 34.1 结论（先定性）
+
+- **【实测+源码语义】`override` 运行期未见效的根因＝init 拒绝跨 treble
+  边界的 override。** AOSP `ServiceParser::EndSection` 语义：同名服务非
+  `override` 的重复定义报 `ignored duplicate definition of service` 并丢弃；
+  `override` 仅当新旧定义不跨 treble 边界（`/system` 服务 vs `/vendor`
+  服务）才允许替换，否则报 `service 'X' overrides another service across
+  the treble boundary.`。本地 `/system/bin/init`（GSI 提取，mini-debuginfo
+  含符号 `ServiceParser::EndSection`=0x13d980）反汇编同样可见这两条串与
+  `RemoveService/AddService` 分支。**netd/surfaceflinger 都是 system 侧
+  服务，因此 `/vendor/etc/init/*.rc` 的 override 永远不会生效**——波35/36
+  的 SF/netd override 均属此类（与 §32「override 未核验」一致，本波定性）。
+  实证：w36 串口在 netd 死亡时仍执行 `<Service 'netd' onrestart>:2
+  restart zygote_secondary`（系统 netd.rc 的动作），且 vendor rc 的 actions
+  正常执行（`action=... (/vendor/etc/init/armemu_force_w36.rc:85)`）。
+- **【实测】本轮 netd 并非自身 exit(1)**：w37 系列长跑中 netd 无 exit/
+  SIGILL（trace 无 trace-exit）；w36/w37h 中 netd 的 `received signal 9`
+  出现在 **zygote 死亡之后**，是 zygote.rc `onrestart restart netd` 的
+  级联 SIGKILL（kill pc 为 init/libprocessgroup 固定路径），随后 netd.rc
+  `onrestart` 再尝试重启 zygote。与波34 的 netd `exit_group(1)`（cgroup.rc
+  SELinux / APEX 依赖）是**不同分支**。
+- **【实测】zygote 周期死亡的直接触发者＝surfaceflinger SIGABRT**（波34 已
+  实测 113.7s；其 system rc `onrestart restart --only-if-running zygote`
+  杀 zygote），本波用 init 原生 `stop surfaceflinger` 触发器切断（该 init
+  无 `disable` 内建命令，二进制无该行；`stop` 实测有效且 init 不再自动拉起，
+  w37c 中 SF 仅 exec 一次、无 signal 6）。性质＝headless 环境规避（欠账
+  见 34.6）。
+- **【实测】zygote 连续常驻达 ≥60s**：补三项 ISA 缺口后，
+  - `build/w37/long-j0-w37h.tee`：107.983796 `ARMEMU_ZYGOTE running` →
+    ~176.4s 因 `shll` undef SIGILL，**连续 ≈68.4s**；
+  - `build/w37/long-j0-w37i.tee`：107.983796 → ~174.5s（`exit_group(0)`，
+    见下），**连续 ≈66.5s**。
+  两轮均 ≥60s，达成本波验收。
+- **【实测】新增/修复的三个 ISA 缺口**（均为 EL0 undef → SIGILL）：
+  ① SIMD&FP `LDR (literal)` S/D/Q（现场 `ldr s8,[pc+0x11c]`=0x1C0008E8）；
+  ② `FCVTZS/FCVTZU`（标量，目的为 SIMD&FP lane，现场 0x5EA1B801）；
+  ③ `SHLL/SHLL2`（USHLL 别名，现场 0x2E213820）。均已实现并补 test_core
+  单测（编码基准 clang + Unicorn/clang 语义对拍）。
+- **下一阻塞**：zygote 在 guest ~173–176s 主动 `exit_group(0)`
+  （`build/w37/long-j0-w37i.err` `[exit] cyc=9439020121 ... nr=94 status=0`，
+  与 init 重启 zygote 的时刻吻合），无新增 `[undef]`/SIGILL/SIGABRT 证据；
+  同期 keystore2 每 ~5–10s SIGSEGV、audioserver 周期性 SIGSEGV。**【推断】**
+  疑为 system_server/PackageManager 崩溃级联致 zygote 退出，需下一波以
+  `ARMEMU_TRACE_PROC=app_process` 定向取证归因。
+
+### 34.2 override 根因证据链（任务 1）
+
+| 环节 | 命令/文件 | 关键行/事实 |
+|---|---|---|
+| init 语义 | GSI `/system/bin/init`（debugfs 只读提取） | strings 含 `ignored duplicate definition of service '`、`across the treble boundary.`；mini-debuginfo `ServiceParser::EndSection`@0x13d980；AOSP 源码同语义 |
+| vendor rc 被加载 | w36 串口 | `Command 'exec_background ...' action=init.svc.zygote=restarting (/vendor/etc/init/armemu_force_w36.rc:85) took 515ms` |
+| override 未替换 netd | w36 串口 L633 | netd 死亡仍执行 `<Service 'netd' onrestart>:2 restart zygote_secondary`（该动作只存在于 system netd.rc） |
+| override 未替换 SF | w34 串口 | SF 于 113.730765 `received signal 6`（vendor override 去 onrestart 未生效；同 §32） |
+
+结论：不是写法/路径问题，而是 **system 服务不可被 vendor override**。修正
+做法：改用运行时命令（`stop`）与 vendor 资产，不再依赖 override。
+
+### 34.3 statsd/libstatssocket 结构修复（可复现化）
+
+- **【实测】** w36/w37c 中 statsd 反复 `exited with status 1`，trace 显示
+  linker 依次搜索 `/system/lib64`、`/odm/lib64`、`/vendor/lib64` 后打印
+  `library "libstatssocket.so" not found: needed by main executable`
+  （execve 实为 `/apex/com.android.os.statsd/bin/statsd`；旧 TRACE_PROC
+  tag sticky 使该 dump 头部误显 netd）。
+- **【实测】** 仅把符号链接放入 vendor 镜像不够：`/vendor/lib64` 目录
+  inode 未标（tcontext=unlabeled），linker getattr/search 被拒
+  （`avc: denied { getattr } ... path="/vendor/lib64"`），链接不可遍历。
+- **修复**：`tools/android/make_vendor_img.py` 增 `--file/--symlink` 注入与
+  **注入文件及其父目录的 `security.selinux=u:object_r:vendor_file:s0` 烧制**；
+  vendor 构建恢复 `--build-prop armemu_build.prop`（`ro.zygote=zygote64`
+  缺失曾导致 w37 首跑无 zygote）。产物
+  `build/w37/vendor-w37b.img` sha256
+  `8ba3dd5ed77db4cdc48754de432be00273b3d66d7e6415d9493439a2392c8235`。
+
+### 34.4 zygote 稳定性实测（任务 2/4）
+
+| 跑次 | vendor/core 状态 | zygote 区间（guest） | 连续 | 死因证据 |
+|---|---|---|---|---|
+| w37d | FP-literal 未修 | 107.97 → 150.88 | ≈42.9s | `[undef] pc=72394e68 insn=1c0008e8`（`ldr s8,[pc+0x11c]`）→ signal 4（tee L687） |
+| w37g | FP-literal 已修，fcvtzs 未修 | 107.97 → 154.16 | ≈46.2s | `[undef] insn=5ea1b801`（`fcvtzs s1,s0`）→ signal 4（tee L690） |
+| w37h | +fcvtzs 已修，shll 未修 | 107.98 → ~176.4 | **≈68.4s** | `[undef] cyc=8225226698 pc=736c54b108 insn=2e213820`（`shll v0.8h,v1.8b,#8`）→ signal 4 |
+| w37i | 三项全修 | 107.98 → ~174.5 | **≈66.5s** | 无新 undef；`[exit] cyc=9439020121 nr=94 status=0`（zygote 主动退出）→ init 174.6 重启 |
+
+补充：w37i 第二次 zygote（177.34 running）持续至跑次结束（cycles
+9,799,845,005 / wall 801.7s / 12.22M insn/s），未再观测到退出。
+
+### 34.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（新增 fp literal ×3、fcvtzs_r ×5、shll ×4）；asm 53/53；fpvec **1435/1435**；ANDROID BOOTIMG PASS；fb `bad=0 pattern=PASS`；memguard failures=0 | `build/w37/reg-check-final2.log`（`rc_check_final2.txt`=0） |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w37/reg-boot-final.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w37/reg-stress-final.log` |
+| Debian `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790；serial_sha256=`1a298914…d04f0` 与 w33/w36 基线**完全相同** | `build/w37/debian-run-final.log` |
+| Android 长跑 | rc=1 err=0 | w37i cycles=9,799,845,005、wall 801.678s、12.22M insn/s；zygote 连续 ≥66.5s | `build/w37/long-j0-w37i.{json,tee,err}` |
+
+### 34.6 结构性缺口与下一阻塞
+
+1. **zygote ~173–176s `exit_group(0)` 未归因**（任务指定下一进展方向）：
+   需 `ARMEMU_TRACE_PROC=app_process` 环形导出其退出前 syscall，确认是否
+   system_server 崩溃级联；另 keystore2 SIGSEGV / audioserver SIGSEGV 风暴
+   仍在（既有缺口）。
+2. **SF headless 规避的语义欠账**：真实设备 SF 不应被停；应提供
+   Vulkan/GLES RenderEngine 或 HWC/Gralloc HAL 让 SF 存活。本波停 SF 使
+   zygote 不再被其 onrestart 杀，但无图形合成。
+3. **`override` 不可用于 system 服务**：后续若需改 system 服务的 onrestart，
+   只能走模拟器内核/系统镜像或「让服务不崩」路线，不能靠 vendor rc。
+4. **statsd 依赖**：libstatssocket 符号链接 + xattr 已纳入可复现构建；
+   `SANITIZER_DEFAULT_VENDOR` linkerconfig 结构缺口仍在。
+5. 其它照旧：Vulkan/HWC/Gralloc HAL、VINTF manifest、userdata、AArch32。
+6. **不宣称** zygote 「长期常驻」：本波达成单次连续 ≥60s（66.5/68.4s），
+   但 ~175s 仍有未归因重启。
+
+### 34.7 本波新增/改动文件
+
+- `core/arm64.c`：SIMD&FP LDR(literal) S/D/Q；FCVTZS/ZU 标量 FP-lane 目的；
+  SHLL/SHLL2；`[undef]` 诊断增 cycle/tid。
+- `tests/test_core.c`：`test_fp_lit_w37`/`test_fcvtzs_r_w37`/`test_shll_w37`。
+- `tools/android/make_vendor_img.py`：`--file/--symlink` 注入 + 注入路径
+  xattr 自动烧制（修复 /vendor/lib64 unlabeled）。
+- `tools/android/assets/armemu_force_w37.rc`（新增；停 SF + 启动/取证触发器）。
+- `build/w37/vendor-w37b.img`；`build/w37/long-j0-w37{d,f,g,h,i}.*`。
+- 未改 `core/` 既有语义（Debian 逐字节一致）、未改 GSI `system.img`、
+  未 git commit/push。

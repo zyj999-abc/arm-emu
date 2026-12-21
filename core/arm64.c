@@ -2900,7 +2900,8 @@ typedef enum {
     FPF_FCVT_SD, FPF_FCVT_DS, FPF_SCVTF, FPF_UCVTF, FPF_FCVTZS,
     FPF_FCVTZU, FPF_FCVTPS, FPF_FCVTPU, FPF_FCVTMS, FPF_FCVTMU,
     FPF_FCVTAS, FPF_FCVTAU, FPF_FRINT,
-    FPF_FCSEL, FPF_UCVTF_R, FPF_SCVTF_R, FPF_FMAX, FPF_FMIN, FPF_FMA
+    FPF_FCSEL, FPF_UCVTF_R, FPF_SCVTF_R, FPF_FMAX, FPF_FMIN, FPF_FMA,
+    FPF_FCVTZS_R, FPF_FCVTZU_R   /* 波37：FCVTZS/ZU 目的为 SIMD&FP 寄存器 */
 } fpf_t;
 
 typedef struct {
@@ -2955,6 +2956,14 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
     if ((w & 0xFF3FFC00u) == 0x5E21D800u && d->type < 2) {
         d->f = FPF_SCVTF_R; return 0;
     }
+    /* 波37：FCVTZS/FCVTZU（标量，目的为 SIMD&FP 寄存器 lane）。
+     * 编码 sf=U 1 11110 1 size 1 00001 Rn 000001 Rd；size(bit22)=0 S/1 D。
+     * clang 基准：fcvtzs s1,s0=0x5EA1B801、fcvtzu s1,s0=0x7EA1B801、
+     * fcvtzs d1,d0=0x5EE1B801、fcvtzu d1,d0=0x7EE1B801。
+     * 现场：Android 服务命中 0x5EA1B801 落 EL0 undef（build/w37 长跑）。
+     * 掩码 0x7FBFFC00 固定 bits31(U)/bits23:21/opcode/Rn/Rt 之外的位。 */
+    if ((w & 0x7FBFFC00u) == 0x5EA1B800u) { d->f = FPF_FCVTZS_R; return 0; }
+    if ((w & 0x7FBFFC00u) == 0x7EA1B800u) { d->f = FPF_FCVTZU_R; return 0; }
     /* 波34：标量 FMADD/FMSUB/FNMADD/FNMSUB（3 源乘加）。
      * 编码 sf 0 0 11111 type 0 o1 Rm o0 Ra Rn Rd；o1=bit21、o0=bit15。
      * clang 基准：fmadd d0,d3,d2,d1=0x1f420460、fmsub=…8460、
@@ -3160,6 +3169,28 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         e->fpsr |= fl;
         if (d.sf) rd_w(e, d.rd, res);
         else      rd_w(e, d.rd, res & 0xFFFFFFFFu);
+        return 0;
+    }
+    case FPF_FCVTZS_R: case FPF_FCVTZU_R: {
+        /* 目的为 SIMD&FP 寄存器：结果整数的位型写入 lane（S=低 32b /
+         * D=低 64b），128b 寄存器其余位清零；mode=0 向零舍入。 */
+        int unsign = (d.f == FPF_FCVTZU_R);
+        int wd = (w >> 22) & 1;
+        int ftz = fp_ftz(e);
+        uint64_t res;
+        if (wd) {
+            uint64_t b; memcpy(&b, e->fregs[d.rn], 8);
+            if (ftz && fp64_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x8000000000000000ull; }
+            res = fp_fcvtr(0, 0, unsign, fp_u64_f64(b), &fl);
+        } else {
+            uint32_t b; memcpy(&b, e->fregs[d.rn], 4);
+            if (ftz && fp32_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x80000000u; }
+            res = fp_fcvtr(0, 0, unsign, (double)fp_u32_f32(b), &fl);
+        }
+        e->fpsr |= fl;
+        memset(e->fregs[d.rd], 0, 16);
+        if (wd) memcpy(e->fregs[d.rd], &res, 8);
+        else    memcpy(e->fregs[d.rd], &res, 4);
         return 0;
     }
     case FPF_FRINT: {
@@ -3479,6 +3510,7 @@ typedef enum {
     NF_NONE = 0, NF_DUP, NF_MOVI, NF_LD1_ST1, NF_LD1S, NF_IVEC, NF_FVEC, NF_CSEL,
     NF_LONGSHL,                        /* SSHLL/SSHLL2/USHLL/USHLL2（波19） */
     NF_LDR,                            /* LD1R/LD2R/LD3R/LD4R（波19） */
+    NF_SHLL,                           /* 波37：SHLL/SHLL2（无符号长移位别名） */
     NF_INSE,                           /* INS/MOV(element)（波20） */
     NF_PMULL,                          /* PMULL/PMULL2（波21：多项式乘，加密簇） */
     NF_WIDEN,                          /* UADDW/UADDW2（波26：无符号加宽加） */
@@ -3538,6 +3570,15 @@ static int neon_decode(uint32_t w, ndec *d) {
      * 目的排列 .8H/.4S/.2D 占满 128 位；Q 只选源半区，不存在高位清零语义。 */
     if ((w & 0x9FC0FC00u) == 0x0F00A400u && ((w >> 19) & 0xF) != 0) {
         d->f = NF_LONGSHL;
+        return 0;
+    }
+    /* 波37：SHLL/SHLL2（ARM ARM 中 SHLL 为 USHLL 的别名，零扩展后左移
+     * esize）。clang 基准：shll v0.8h,v1.8b,#8=0x2E213820、
+     * shll2=0x6E213820；.4s<-.4h=0x2E613820；.2d<-.2s=0x2EA13820。
+     * 现场：zygote 执行 `shll v0.8h,v1.8b,#8`=0x2E213820 落 EL0 undef
+     * → SIGILL（build/w37/long-j0-w37h.err:244）。 */
+    if ((w & 0xBF3FFC00u) == 0x2E213800u && ((w >> 22) & 3) != 3) {
+        d->f = NF_SHLL;
         return 0;
     }
     /* 波19：LD1R/LD2R/LD3R/LD4R（load one structural element and replicate；
@@ -3898,6 +3939,29 @@ static int neon_longshl_one(emu64 *e, uint32_t insn) {
         memcpy(tmp + i * dlb, &r, dlb);    /* 小端截断到目的宽度 */
     }
     memcpy(e->fregs[rd], tmp, 16);     /* 整寄存器写回 */
+    return 0;
+}
+
+/* 波37：SHLL/SHLL2（USHLL 别名）：源 esz=1/2/4B 零扩展后左移 esz*8，
+ * 写入 2*esz 宽目的 lane；Q=1 取源寄存器高 64 位。Unicorn 对拍确认
+ * shll v0.8h,v1.8b,#8 为零扩展（0x80 -> 0x8000 而非 0xFF80）。 */
+static int neon_shll_one(emu64 *e, uint32_t insn) {
+    uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
+    int q = (insn >> 30) & 1;
+    int size = (insn >> 22) & 3;          /* 0=B->H, 1=H->S, 2=S->D */
+    if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+    int esz = 1 << size;
+    int dlb = esz * 2, nlanes = 16 / dlb;
+    uint8_t tmp[16];
+    memset(tmp, 0, 16);
+    for (int i = 0; i < nlanes; i++) {
+        int off = (q ? 8 : 0) + i * esz;
+        uint64_t a = 0;
+        memcpy(&a, e->fregs[rn] + off, esz);
+        uint64_t r = a << (esz * 8);      /* 零扩展左移 */
+        memcpy(tmp + i * dlb, &r, dlb);
+    }
+    memcpy(e->fregs[rd], tmp, 16);
     return 0;
 }
 
@@ -4617,6 +4681,8 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
         if (rc == 2) rc = 0;
     } else if (d.f == NF_LONGSHL) {
         rc = neon_longshl_one(e, w);
+    } else if (d.f == NF_SHLL) {
+        rc = neon_shll_one(e, w);
     } else if (d.f == NF_LDR) {
         rc = neon_ldr_repl_one(e, w);
     } else if (d.f == NF_INSE) {
@@ -6344,6 +6410,29 @@ static int step(emu64 *e) {
         if (mem_read(e, (uint64_t)((int64_t)e->pc + off), bytes, &v) != 0) return -1;
         if (!is64) v &= 0xFFFFFFFFu;
         rd_w(e, rt, v);
+        e->pc = next; return 0;
+    }
+
+    /* --- LDR (literal) SIMD&FP：PC 相对加载 S/D/Q ---
+     * clang 编码基准：ldr s8,[pc+16]=0x1C000088、d8=0x5C000088、
+     * q8=0x9C000088。位段 bits29:24=011100 固定，size=bits31:30
+     * （0=S 4B / 1=D 8B / 2=Q 16B；3 未分配），imm19=bits23:5 ×4。
+     * 现场（波37）：zygote 执行 `ldr s8,[pc+0x11c]`=0x1C0008E8 落 EL0
+     * undef → SIGILL（build/w37/long-j0-w37e.err:376）。 */
+    if ((insn & 0x3F000000u) == 0x1C000000u && ((insn >> 30) & 3) != 3) {
+        int sz = (insn >> 30) & 3;
+        int bytes = sz == 0 ? 4 : sz == 1 ? 8 : 16;
+        uint32_t rt = insn & 31;
+        int64_t off = sext(fld(insn, 23, 5), 19) * 4;
+        memset(e->fregs[rt], 0, 16);
+        int ok = 1;
+        for (int o = 0; o < bytes && ok; o += 8) {
+            int chunk = bytes - o < 8 ? bytes - o : 8;
+            uint64_t v;
+            ok = mem_read(e, (uint64_t)((int64_t)e->pc + off + o), chunk, &v) == 0;
+            if (ok) memcpy(e->fregs[rt] + o, &v, chunk);
+        }
+        if (!ok) return -1;
         e->pc = next; return 0;
     }
 
@@ -8623,8 +8712,9 @@ static int step(emu64 *e) {
     }
 
     if (getenv("ARMEMU_TRACE_UNDEF"))
-        fprintf(stderr, "[undef] pc=%llx insn=%08x\n",
-                (unsigned long long)e->pc, insn);
+        fprintf(stderr, "[undef] cyc=%llu pc=%llx insn=%08x tid=%llx\n",
+                (unsigned long long)e->cycles, (unsigned long long)e->pc,
+                insn, (unsigned long long)e->tpidr_el0);
     DISP_66: dc_put(insn, 66);
     e->last_err = ARMEMU_ERR_ILLEGAL_INSN;
     return -1;
