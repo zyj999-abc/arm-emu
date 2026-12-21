@@ -57,6 +57,9 @@ build/test_bootimg: $(CORE) tests/test_bootimg.c $(HDRS)
 android_check: build/test_bootimg $(DTB)
 	python3 tools/android/bootimg.py selftest
 	./build/test_bootimg $(DTB)
+	# 波35：fb 扫描区端到端（guest 写 + MMIO 寄存器 + 宿主读回出图）
+	python3 tools/asm.py tools/programs/fb_scanout.asm -o build/fb_scanout.bin
+	python3 tools/android/fb_dump.py --bin build/fb_scanout.bin --out build/fb_scanout.ppm
 
 # 波10：virtio-mmio transport + 宿主 NIC/NAT 后端单测
 build/test_virtio: $(CORE) tests/test_virtio.c $(HDRS)

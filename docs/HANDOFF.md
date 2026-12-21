@@ -1116,3 +1116,34 @@
 - **欠账**：netd CIL allow 触发 plat neverallow（secilc -N 接受）；
   restorecon 未生效原因未定位；HWC/Gralloc/VINTF/userdata/linkerconfig/
   AArch32 等结构缺口照旧；surfaceflinger abort 根因未取证完。
+
+## 25. 波35：surfaceflinger 崩溃定位与图形解耦/落地（2026-12-21）
+
+- **崩溃定性（实测+静态，abort 文本未抓到）**：既有 `build/w34/runFinal2.tee`
+  L610/L690 实测 SF SIGABRT（113.7s、138.9s；启动后 ~25.3s），L695 其 rc
+  `onrestart restart --only-if-running zygote` 连带杀 zygote。从 GSI 提取的
+  `surfaceflinger` 经 `.gnu_debugdata` 解出 19,454 符号
+  （`build/w35/mini.elf`/`sym.txt`），候选 fatal 全部为 `__android_log_assert`：
+  `SkiaVkRenderEngine::createDirectContexts`→“Could not initialize Vulkan
+  RenderEngine!”、`Hwc::HidlComposer`→“failed to get hwcomposer service”、
+  `SkiaGLRenderEngine::create`/`GLESRenderEngine::create`→EGL 失败串、
+  `initVulkanInterface`→“Could not find a Vulkan 1.1+ physical device”。
+  【推断】崩因＝无 Vulkan HAL/ICD 导致 RenderEngine 初始化失败；~25s 延迟
+  未定位。运行期取证被工具预算阻塞（见下）。
+- **解耦（规避，已实施未运行期验证）**：`armemu_force_w35.rc` 用 init
+  `override` 重定义 surfaceflinger，删除 `onrestart restart zygote`；
+  镜像 `build/w35/vendor-w35dec.img`（sha256 64022e05…）。真实设备语义欠账。
+- **图形第一段（实测 PASS）**：新增裸机 `tools/programs/fb_scanout.asm`
+  + `tools/android/fb_dump.py`，扫描区写满并读回校验：`regs_w5=0x46424d45`
+  （FBME）、`regs_w6=0x3`、460800 槽 `bad=0 pattern=PASS`、PPM 2764800B；
+  接入 `make android_check`。`boot_android_run.py` 增 `--fb-out`。
+  **不是** Android 合成出画，dummy HWC/Gralloc/SwiftShader 仍缺。
+- **zygote 稳定性**：本波未达 >60s、未取得新运行期验证。确切阻塞＝本环境
+  模拟器吞吐 ~3M insn/s（实测紧循环 5e7 insn/16.8s），Android 全 boot
+  ~9e9 cycles≈50min，单次工具调用 ≤10min。
+- **回归**：`make check` RC=0（test_core failures=0；asm 53/53；fpvec
+  1435/1435；enc 53/53；memguard=0；fb PASS）、`make boottest` RC=0、
+  `make android_check` RC=0、stress 4/4 PASS；日志 `build/w35/reg_*.log`。
+- **欠账/下一阻塞**：SF abort 文本与 ~25s 延迟根因；HWC/Gralloc/Vulkan/
+  VINTF/userdata/AArch32 结构缺口（方案与工作量级见 L4B-STATUS §32.5）；
+  override 效果待运行期验证。未改 core/、未改 GSI system.img、未 commit。

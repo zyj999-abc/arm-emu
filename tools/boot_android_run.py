@@ -37,6 +37,12 @@ def main():
     # 波31：--tee PATH 把 guest 串口实时落盘（回调即写即 flush），长跑不再
     # 盲等结束时才可见；便于提前发现 panic / zygote 事件并中止。
     ap.add_argument("--tee", default="")
+    # 波35：跑完把 framebuffer 扫描区（默认 GPA 0x5F00_0000，1280x720 XRGB8888）
+    # 读出成 PPM，作为 D1「能出画」的验收通道。
+    ap.add_argument("--fb-out", default="")
+    ap.add_argument("--fb-gpa", type=lambda x: int(x, 0), default=0x5F000000)
+    ap.add_argument("--fb-width", type=int, default=1280)
+    ap.add_argument("--fb-height", type=int, default=720)
     a = ap.parse_args()
 
     libpath = a.lib if a.lib else os.path.join(ROOT, "build", "libarmemu.so")
@@ -114,6 +120,23 @@ def main():
     t0 = time.monotonic()
     rc = lib.emu64_run(e, entry.value, a.max)
     wall = time.monotonic() - t0
+    if a.fb_out:
+        lib.emu64_mem.restype = ctypes.POINTER(ctypes.c_uint8)
+        lib.emu64_mem.argtypes = [ctypes.c_void_p]
+        mem = lib.emu64_mem(e)
+        n = a.fb_width * a.fb_height * 4
+        raw = bytes(mem[a.fb_gpa:a.fb_gpa + n])
+        rgb = bytearray(a.fb_width * a.fb_height * 3)
+        j = 0
+        for i in range(0, n, 4):
+            rgb[j] = raw[i + 2]
+            rgb[j + 1] = raw[i + 1]
+            rgb[j + 2] = raw[i]
+            j += 3
+        with open(os.path.join(ROOT, a.fb_out), "wb") as f:
+            f.write(b"P6\n%d %d\n255\n" % (a.fb_width, a.fb_height))
+            f.write(rgb)
+        print("fb dump: %s (%d B rgb)" % (a.fb_out, len(rgb)))
     serial = "".join(outs)
     summary = {
         "rc": rc, "cycles": lib.emu64_cycles(e), "pc": lib.emu64_pc(e),

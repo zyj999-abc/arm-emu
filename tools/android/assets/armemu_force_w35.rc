@@ -1,0 +1,69 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波35（surfaceflinger 崩溃取证/解耦）
+#
+# ── 解耦（规避，非真实设备语义；欠账见 docs/android/L4B-STATUS.md §32）──
+# GSI /system/etc/init/surfaceflinger.rc 含 `onrestart restart --only-if-running
+# zygote`。SF 每 ~25s SIGABRT 一次并被 init 自动重启，zygote 随之被杀，无法常驻。
+# init 支持 `override` 重定义同名服务（字符串 "' overrides another service"），
+# 这里完整复制原服务属性但去掉 onrestart：SF 仍可启动/自动重启，但不再连带杀
+# zygote。真实设备上 SF 重启后应重建 surface（由 zygote 重启触发），故本项为
+# 模拟器环境规避，需补回等价语义。
+
+service surfaceflinger /system/bin/surfaceflinger
+    override
+    class core animation
+    user system
+    group graphics drmrpc readproc
+    capabilities SYS_NICE
+    task_profiles HighPerformance
+    socket pdx/system/vr/display/client     stream 0666 system graphics u:object_r:pdx_display_client_endpoint_socket:s0
+    socket pdx/system/vr/display/manager    stream 0666 system graphics u:object_r:pdx_display_manager_endpoint_socket:s0
+    socket pdx/system/vr/display/vsync      stream 0666 system graphics u:object_r:pdx_display_vsync_endpoint_socket:s0
+
+# 在 w34 force rc 基础上：
+#   1) 不再 stop surfaceflinger（本波要先抓到它的 abort 文本）；
+#   2) 把 logcat crash 缓冲区实时镜像到 /dev/kmsg。init 给服务进程的
+#      stdin/out/err 均为 /dev/null，直接 exec_background logcat 的 stdout
+#      不会上串口；`-f /dev/kmsg` 才能看到内容。
+#   3) SF 死亡时（init.svc.surfaceflinger=dead）再倒一次 main 环形缓冲区。
+#
+# 该 rc 只作用于自建 vendor 的 init rc，不改 GSI system.img。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    # 波35 取证：crash 缓冲区实时落 /dev/kmsg（logd 在 first stage 已起）。
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/kmsg
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 波35 取证触发：SF 死时把 main 环形缓冲区尾部倒到 /dev/kmsg。
+on property:init.svc.surfaceflinger=dead
+    write /dev/kmsg "ARMEMU_SF dead: dump main ring\n"
+    exec_background - root root -- /system/bin/logcat -b main -d -t 6000 -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b crash -d -t 2000 -f /dev/kmsg
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -d -t 800 -f /dev/kmsg
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

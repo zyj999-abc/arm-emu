@@ -1,6 +1,6 @@
 # M9 设备模型改造设计（devices）
 
-> 版本：v1.3（2026-12-17，波17：virtio-blk 槽 + 宿主 raw image 后端；Android /system 经 ext4 挂载成功）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport（net+blk）、DTB fstab 注入、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
+> 版本：v1.4（2026-12-21，波35：fb 扫描区端到端验收 PASS + SF 图形栈解耦/取证）。范围：SP804 迁址、DRAM 扩容、virtio-mmio transport（net+blk）、DTB fstab 注入、DIY framebuffer + dummy HWC/Gralloc/SwiftShader 集成点。
 > 实现状态见 §0.1（实测地址映射）与各节「实现状态」标注；未实现项一律写「占位未实现」。
 > 定位：v1 仅设计；**v1.1 起 D0（DEV-01/03/05）已实施并实测收口**；**v1.2 起 virtio-net transport + 宿主后端（D1 网络环）已实施并实测收口**，接口草案中为签名级、已落地的标注实现状态。
 > 标注：**【事实】**＝本地代码/调研一手；**【推断】**＝本设计分析；**【未核验】**＝需在实现期实测核对。
@@ -292,6 +292,17 @@ reserved-memory {                 /* 扫描区 no-map 排除出 System RAM */
 **分辨率固定 1280×720 XRGB8888**（每像素 4B，单缓冲 3,686,400B ≈ 3.5MiB）。M9 不做动态改分辨率（D2 再做）。
 
 > **实现状态（波9）**：✅ 寄存器骨架已实现于 `core/machine.c`（fb_rd/fb_wr，MMIO 窗 `0x0A00_5000` 大小 `0x40`，覆盖上表偏移并留余量）。只读字段（MAGIC/VERSION/WIDTH/HEIGHT/FORMAT）写忽略；PANESTART 可读写回显；FB_VSYNC 写 1 递增计数并置 STATUS bit1，STATUS 写 bit1 为 W1C。DTB 侧两个节点：`framebuffer@0a005000`（compatible=`armemu,framebuffer`，reg=寄存器窗+扫描区）与 `simple-framebuffer@5f000000`（reg=扫描区，供 simpledrm 自动接管）；另有 `reserved-memory/framebuffer@5f000000`（no-map）把扫描区从 System RAM 排除。实测真核 `simpledrm` 成功注册 `fb0`。**占位未实现**：IRQ 注入、vblank 定时、双缓冲切换时序、动态分辨率、宿主 fb dump 子命令（guest 侧显示链路已可用但无内容合成验证）。
+
+> **实现状态（波35）**：✅ 扫描区端到端内容验收已闭环。新增
+> `tools/programs/fb_scanout.asm`（裸机写满 `0x5F00_0000` 扫描区 + 写
+> `FB_PANESTART`/`FB_VSYNC` + 读回 `FB_MAGIC`/`FB_STATUS`）与
+> `tools/android/fb_dump.py`（宿主经 `emu64_mem()` 读回并校验、输出 PPM），
+> 已接入 `make android_check`。实测（`build/w35/reg_check.log`）：
+> `regs_w5=0x46424d45`（FBME）、`regs_w6=0x3`（ready+vblank_pending）、
+> 460800 槽图案 `bad=0 pattern=PASS`、PPM 2764800B。`tools/boot_android_run.py`
+> 增 `--fb-out` 供 Android 长跑导出扫描区。**仍非** Android 合成出画：
+> dummy HWC/Gralloc、SwiftShader 未实现；IRQ/vblank/双缓冲时序仍占位。
+> SF 崩溃定性与解耦见 `docs/android/L4B-STATUS.md` §32。
 
 ### 4.2 扫描区内存布局
 

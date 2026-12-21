@@ -2932,3 +2932,134 @@ Debian 真核路径内容逐字节同 w32 基线，未回退。
    AArch32。
 6. **不宣称 zygote 常驻（本波 ≈50s < 60s）、不宣称已 fork 应用**；
    常驻口径见 §31.6。
+
+---
+
+## 32. 波35：surfaceflinger 崩溃定位与图形栈解耦/落地（本波）
+
+> 日期：2026-12-21。基线 HEAD=ca50624。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志/文件一手证据；**【推断】**＝多源归纳；
+> **【未核验】**＝未完成运行期实测。本波明确区分三者，不把静态分析冒充运行期取证。
+
+### 32.1 崩溃定性（结论）
+
+- **【实测】既有证据**：`build/w34/runFinal2.tee`
+  - L533 `88.404069 init: ... started service 'surfaceflinger' has pid 178`；
+  - L610 `113.730765 init: Service 'surfaceflinger' (pid 178) received signal 6`
+    （SIGABRT，启动后 **≈25.3s**）；
+  - L690 `138.851905 ... (pid 247) received signal 6`（自动重启后再次，间隔 ≈25.1s）；
+  - L695 `Command 'restart --only-if-running zygote' action=onrestart
+    (<Service 'surfaceflinger' onrestart>:1)`——zygote 被杀的直接执行点。
+  - `[undef]` 计数 0（`runFinal2.err`），排除 ISA 缺口致崩。
+- **【实测】二进制静态定位**（提取 `/system/bin/surfaceflinger` →
+  `build/w35/surfaceflinger`；`.gnu_debugdata` xz 解压得 mini-debuginfo
+  `build/w35/mini.elf`，含 **19,454** 符号 `build/w35/sym.txt`）：
+  所有候选 fatal 串均为 `__android_log_assert` 调用点（PLT 映射用 GOT 初值
+  反查，`.rela.plt[4]=__android_log_assert`），逐条归属：
+
+  |  fatal 串（.rodata） | 代码地址 | 所属函数（mini-debuginfo） |
+  |---|---|---|
+  | `Could not initialize Vulkan RenderEngine!` | 0x40ad2c | `renderengine::skia::SkiaVkRenderEngine::createDirectContexts`+0x288 |
+  | `failed to get hwcomposer service` | 0x331c98 | `Hwc::HidlComposer::HidlComposer`+0x434 |
+  | `failed to initialize EGL` | 0x400474 | `skia::SkiaGLRenderEngine::create`+0x470 |
+  | `failed to initialize EGL. EGL error=0x%x` | 0x3ebe54 | `gl::GLESRenderEngine::create`+0x17c4 |
+  | `Could not find a Vulkan 1.1+ physical device, bailing` | 0x409bf0 | `initVulkanInterface`+0x800 |
+
+- **【推断】崩因＝Vulkan RenderEngine 初始化失败**：本机无
+  `/vendor/lib64/hw/vulkan.*.so`、无 GPU/HWC/Gralloc HAL（vendor 为最小
+  自建镜像），`libvulkan.so` 加载不到 ICD；SF 的 RenderEngine 创建失败后
+  `LOG_ALWAYS_FATAL`（abort）。`initVulkanInterface`/`SkiaVk…` 路径与
+  “Could not initialize Vulkan RenderEngine!” 属同一后端链，优先级高于
+  HWC/EGL 站点。**~25s 延迟成因未定位**（推断为服务等待/首次合成时机，
+  不作已定位结论）。
+- **【未核验】abort 文本尚未抓到**：波35 取证跑 `build/w35/cap.*`
+  （rc 实时镜像 logcat crash/main 到 `/dev/kmsg`）在本会话工具预算内只推进到
+  secilc 编译（guest 16.9s，`cap.tee` L239 停在 `Compiling SELinux policy`），
+  未达 SF 启动点。原因是本环境模拟器吞吐实测仅 ~3M insn/s（裸机紧循环
+  `./build/armemu run build/w35/bench_int.bin --max 5e7` = 16.8s），
+  Android 全 boot 约需 ~9e9 cycles ≈ 50min，而单次工具调用上限 10min。
+  故**不写“已确认 abort 文本”**。
+
+### 32.2 图形解耦（先做，规避+欠账）
+
+- **手段**：`tools/android/assets/armemu_force_w35.rc` 用 init `override`
+  重定义 surfaceflinger（init 二进制含 `' overrides another service`，
+  实测字符串证据）：完整复制原属性（class core animation / user system /
+  group graphics drmrpc readproc / SYS_NICE / pdx socket ×3 /
+  task_profiles HighPerformance），**删除 `onrestart restart --only-if-running
+  zygote`**。SF 仍可启动并被 init 自动重启，但不再连带杀 zygote。
+- **产物**：`build/w35/vendor-w35dec.img`（16MiB，sha256
+  `64022e05bcb045c7b64ce5e4310b3396100d4117ad1a219a1b020d8be028b1ac`）。
+- **性质**：**规避**。真实设备 SF 重启后由 zygote 重启重建 surface；删除该
+  onrestart 会留下“SF 崩溃后应用 surface 失效”的语义缺口。欠账：需在
+  system_server/Surface 侧补齐等价恢复，或让 SF 真正不再崩溃。
+- **未核验**：override 语法/效果需 guest 内第二 stage init 解析（≥35s guest），
+  本会话未能跑到；已用 init 二进制字符串证明解析器支持 override，但不宣称
+  “已生效”。另有 headless 备选（override + `disabled` + `oneshot`，彻底不启
+  SF）未实施。
+
+### 32.3 图形最小路径第一段（已落地并验收）
+
+按 `docs/research/graphics-perf.md` D1 拆段，本波完成**设备/扫描区段**：
+
+- **新增** `tools/programs/fb_scanout.asm`：裸机写满扫描区
+  （GPA `0x5F00_0000`，1280×720×4B = `0x38_4000`，图案＝槽位 GPA），
+  随后写 MMIO 窗 `0x0A00_5000` 的 `FB_PANESTART`(0x18) 与 `FB_VSYNC`(0x20)，
+  读回 `FB_MAGIC`/`FB_STATUS`。
+- **新增** `tools/android/fb_dump.py`：经 `emu64_mem()` 读回扫描区、校验
+  8B 槽图案、输出 PPM（XRGB8888→RGB）。
+- **接入回归** `make android_check`（`Makefile`）：
+  命令 `python3 tools/asm.py ... -o build/fb_scanout.bin &&
+  python3 tools/android/fb_dump.py --bin build/fb_scanout.bin --out
+  build/fb_scanout.ppm`。
+- **实测结果**（`build/w35/reg_check.log`）：
+  `rc=0 cycles=1,843,214 regs_w5=0x46424d45 regs_w6=0x3`；
+  `checked=460800 bad=0 pattern=PASS sha256=0f21b0298be302ba…`；
+  `ppm=build/fb_scanout.ppm (2764800 B)`。即：扫描区可写、PANESTART/VSYNC
+  可访问（MAGIC/STATUS 正确）、宿主可读回像素。
+- **`tools/boot_android_run.py` 新增** `--fb-out/--fb-gpa/--fb-width/--fb-height`，
+  Android 长跑结束可导出扫描区 PPM（D1 出画验收通道）。
+- **明确边界**：这**不是** Android 合成出画，只证明 DEV-05 帧缓冲设备链路；
+  dummy HWC/Gralloc、SwiftShader 软件渲染仍未做（见 §32.5），故**不宣称
+  “图形已通”**。
+
+### 32.4 zygote 稳定性
+
+- **本波未达成 >60s，也未取得新的运行期验证**。确切阻塞＝运行时间预算：
+  SF 首次 abort 在 guest 113.7s，需要连续观测到 guest ≥150s 才能判定 60s
+  窗口；本环境 ~3M insn/s × 单次 ≤10min 只能推进 ~2e9 cycles（≈17 guest-s，
+  且大半耗在 secilc 编译）。波34 基线仍为最长连续 ≈50s（§31.6）。
+- 解耦镜像 `vendor-w35dec.img` 的预期效果是“SF 仍 abort 但 zygote 存活”，
+  需在解除时间预算后验证；本波不做乐观结论。
+
+### 32.5 结构性缺口与方案/工作量级
+
+| 缺口 | 现状 | 方案 | 工作量级 |
+|---|---|---|---|
+| Vulkan HAL/ICD | 无 `/vendor/lib64/hw/vulkan.*.so` | ①`debug.renderengine.backend=gles` 强制 GLES；②vendor 提供 SwiftShader（`libvulkan_swiftshader.so`+`icd.json` 或 `libEGL_swiftshader.so`/`libGLESv2_swiftshader.so`） | 获取/移植 SwiftShader arm64 预编译：天级；自编译：周级 |
+| HWC HAL | 无 composer 服务（VINTF manifest 也缺，serial `Cannot read /vendor/manifest.xml`） | 复用 emulator vendor 的 `android.hardware.graphics.composer3-service.ranchu`（依赖 cuttlefish/goldfish 库，需一并 vendor 化并验证）或自写 client-only dummy HIDL/AIDL HAL | 复用+适配：2~5 人日；自写最小 HAL：1~2 人周 |
+| Gralloc HAL | 无 allocator/mapper 服务 | 复用 emulator `allocator@3.0-service.ranchu`（需 mapper 库）或自写退化 mmap/ashmem 版 | 复用+适配：1~3 人日；自写：3~5 人日 |
+| VINTF manifest | `/vendor/manifest.xml` 缺失，servicemanager 每次报错 | make_vendor_img.py 生成最小 manifest（声明 graphics/net 等） | 0.5 人日 |
+| userdata 分区 | 无独立 userdata，`/data` 为 tmpfs（自建 rc 挂载） | fstab 增加 userdata 或继续 tmpfs 规避 | 0.5 人日（tmpfs 已规避） |
+| AArch32 | 内核不支持 | 保 64 位 ABI（现状 abilist64=arm64-v8a） | — |
+
+### 32.6 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | **0** | test_core failures=0；asm **53/53**；fpvec **1435/1435**；enc 53/53；ANDROID BOOTIMG PASS；memguard failures=0；fb pattern=PASS | `build/w35/reg_check.log` |
+| `make boottest` | **0** | BOOTTEST PASS + PARSE-ONLY PASS | `build/w35/reg_boot.log` |
+| `make android_check` | **0** | BOOTIMG PASS + fb `regs_w5=0x46424d45 regs_w6=0x3`、`bad=0 pattern=PASS` | `build/w35/reg_ac.log` |
+| `python3 tools/stress.py` | **0** | 4/4 PASS，0 FAIL | `build/w35/reg_stress.log` |
+| `make diff` | **0** | 53/53 asm；fpvec 1435/1435（interp+JIT vs ref，jit_fail=0） | `build/w35/reg_diff.log` |
+| Debian 真核 | 见 §31.7 | 本波未重跑（无 core 改动；core 源码 mtime 早于 lib） | — |
+
+### 32.7 本波新增/改动文件
+
+- `tools/android/assets/armemu_force_w35.rc`（新增；SF override 解耦 + logcat 取证）
+- `tools/android/make_vendor_img.py`（VENDOR_CIL 增补 dumpstate→tmpfs kmsg、crash_dump tombstone/ptrace 放行）
+- `tools/programs/fb_scanout.asm`、`tools/android/fb_dump.py`（新增）
+- `tools/boot_android_run.py`（--fb-out 等）
+- `Makefile`（android_check 增 fb 端到端）
+- `build/w35/vendor-w35cap.img`、`build/w35/vendor-w35dec.img`
+- 未改 `core/`、未改 GSI `system.img`、未 git commit/push。

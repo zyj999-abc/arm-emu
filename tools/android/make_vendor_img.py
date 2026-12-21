@@ -79,6 +79,17 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 ; real devices use devtmpfs and never hit this. Remove once relabel verified.
 (allow netd device (dir (search)))
 (allow netd device (file (read getattr open ioctl lock map watch watch_reads)))
+; wave35: init-spawned logcat runs in dumpstate and mirrors the crash/main
+; ring buffers to /dev/kmsg.  With CONFIG_DEVTMPFS=n /dev is tmpfs, so the
+; kmsg node is labeled tmpfs:s0 (not kmsg_device).  Emulator-only forensics
+; bypass, not real-device semantics.
+(allow dumpstate tmpfs (chr_file (write getattr open ioctl lock append map)))
+; wave35 forensics: let crash_dump produce a tombstone for surfaceflinger
+; (abort message + native backtrace) instead of being blocked at /data.
+(allow crash_dump system_data_root_file (dir (read search getattr open watch watch_reads)))
+(allow crash_dump tombstone_data_file (dir (read write search add_name remove_name open getattr)))
+(allow crash_dump tombstone_data_file (file (read write create getattr open)))
+(allow crash_dump surfaceflinger (process (ptrace)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/
