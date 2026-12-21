@@ -1147,3 +1147,35 @@
 - **欠账/下一阻塞**：SF abort 文本与 ~25s 延迟根因；HWC/Gralloc/Vulkan/
   VINTF/userdata/AArch32 结构缺口（方案与工作量级见 L4B-STATUS §32.5）；
   override 效果待运行期验证。未改 core/、未改 GSI system.img、未 commit。
+
+## 26. 波36：Android 长跑提速（2026-12-22）
+
+- **归因（实测）**：内核早段每指令 1.0 次取指 + 0.34 次数据 **MMU 全表遍历**
+  （2e8 步 269M 次 walk、606M 描述符读），FP/NEON 双解码链每条整数指令都跑，
+  设备模型 128 线 GIC 扫描。gprof：step 46%、mmu_walk_cached 13–19%、
+  machine_step 9–14%、wave7a 解码 ~20%。工具 `tools/diag_w36_sample.c`，
+  日志 `build/w36/sample-j0-*.log`/`sample-pg*.log`。
+- **优化（实测收益）**：TLB（单组 8192×4，PT 页写/映射上下文失效，命中
+  95–98%）、EL0 取指预检与取指翻译合并、FP claim/sysreg 查找缓存、
+  machine_step 快路径+gic 幂等守卫、RAM 快路径（跳过 MMIO 扫描+按宽 memcpy）、
+  JIT 键屏蔽 ASID。2e8 内核段 8.5→15.6 M insn/s；3.5e9 长跑 466.7→285.0s
+  （7.50→12.28 M）；5e9 462.3s=10.82 M（用户态后段更慢）。
+- **JIT：维持默认关闭**。同构建 jit on/off 2e8=24.5/13.0s；jit=1 3.5e9 超
+  580s 未完成。根因是 PT 写触发的整体 flush 抖动+容量回退，不是覆盖 alone。
+- **zygote 稳定性（实测，仍未达 >60s）**：8.3e9 连续跑最优 wall=647.1s、
+  **12.83M insn/s**（首跑 693.8s/11.96M）；guest ~90s zygote 启动，但
+  netd 于 guest 117.5s 死亡经其 `onrestart restart zygote` 连带重启 zygote
+  （119.2s/143.3s），未达连续 ≥60s。本波加的 netd override 运行期未见效
+  （init override 未替换原动作，与 §32 未核验一致）；阻塞为服务崩溃链，非吞吐。
+  目标差距：9e9 约需 ~11.7min（目标 ≤10min/15M），相对基线 ~3M→50min 缩短 ~4×。
+- **回归**：make check RC=0（asm 53/53、fpvec 1435/1435、enc 53/53、
+  memguard=0、fb PASS）、boottest RC=0、android_check RC=0、stress 4/4 PASS；
+  Debian `--jit 0 --max 2e9` serial_sha256=`1a298914…d04f0` 与 w33 逐字节
+  一致；Android 2e8 串口 sha 与基线相同。日志 `build/w36/reg-*.log`、
+  `build/w36/debian-run.log`。
+- **环境规避**：新增 `tools/android/assets/armemu_force_w36.rc`（SF 继承 +
+  netd override）与 `build/w36/vendor-w36dec.img`；netd override 实测未见效，
+  保留作 init 语义取证，真实设备语义欠账。
+- **欠账**：SMC 页粒度失效（代码页/PT 页分别失效 + PT→TB 反演索引）；
+  TLB 全局 epoch 失效偏保守；JIT 代码缓冲/TB 容量；`g_fpdc/g_syscache` 单例。
+  未改 GSI system.img、未 git commit/push。

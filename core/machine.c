@@ -181,14 +181,21 @@ static void gic_signal(struct gicv2 *g) {
     (void)g->sgi_pend;
 }
 
+/* 波36：电平语义下同一线每步重复 set/clear 是常态，gic_signal 的 128 线
+ * 扫描应只在状态真正变化时执行——否则每条 guest 指令 3~5 次全表扫描
+ * （Android 长跑实测为第一大非 MMU 开销）。*/
 static void gic_set_pending(struct gicv2 *g, int id) {
     if (id < 0 || id >= 128) return;
-    g->pending[id >> 5] |= (1u << (id & 31));
+    uint32_t bit = 1u << (id & 31);
+    if (g->pending[id >> 5] & bit) return;      /* 已 pending：信号无变化 */
+    g->pending[id >> 5] |= bit;
     gic_signal(g);
 }
 static void gic_clear_pending(struct gicv2 *g, int id) {
     if (id < 0 || id >= 128) return;
-    g->pending[id >> 5] &= ~(1u << (id & 31));
+    uint32_t bit = 1u << (id & 31);
+    if (!(g->pending[id >> 5] & bit)) return;   /* 未 pending：信号无变化 */
+    g->pending[id >> 5] &= ~bit;
     gic_signal(g);
 }
 
@@ -411,6 +418,23 @@ static int tim_wr2(uint64_t off, int bytes, uint64_t val, void *user) {
 static void machine_step(void *user) {
     struct armemu_machine *m = (struct armemu_machine *)user;
     uint64_t now = m->e->cycles;
+
+    /* 波36：全部时钟源未启用且相应 GIC pending 线为空时，仅推进计时基准。
+     * 否则维持原有逐步语义（到期/电平/网络轮询）。条件与下方各分支等价：
+     * SP804 enable、arch timer ctl.enable、UART RX/TX 屏蔽、以及
+     * 27/30/33/36/37 号 pending 位；1M 步网络轮询点强制走完整路径。 */
+    if (!(m->t0.control & TCTRL_ENABLE) && !(m->t1.control & TCTRL_ENABLE) &&
+        !(m->e->cntp_ctl & 1) && !(m->e->cntv_ctl & 1) &&
+        (m->uart.rx_head == m->uart.rx_tail) && !(m->uart.imsc & 0x21) &&
+        !((m->gic.pending[0] | m->gic.pending[1]) &
+          ((1u << ARMEMU_IRQ_ARCH_TIMER_VIRT) | (1u << ARMEMU_IRQ_ARCH_TIMER_PHYS) |
+           (1u << ARMEMU_IRQ_UART0) | (1u << ARMEMU_IRQ_TIMER0) |
+           (1u << ARMEMU_IRQ_TIMER1))) &&
+        !(m->net && ((now & 0xFFFFFull) == 0))) {
+        m->t0.last_cycles = now;
+        m->t1.last_cycles = now;
+        return;
+    }
 
     timer_tick(&m->t0, now);
     timer_tick(&m->t1, now);

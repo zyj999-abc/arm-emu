@@ -3063,3 +3063,135 @@ Debian 真核路径内容逐字节同 w32 基线，未回退。
 - `Makefile`（android_check 增 fb 端到端）
 - `build/w35/vendor-w35cap.img`、`build/w35/vendor-w35dec.img`
 - 未改 `core/`、未改 GSI `system.img`、未 git commit/push。
+
+---
+
+## 33. 波36：Android 长跑提速（本波）
+
+> 日期：2026-12-22。基线 HEAD=46f8e4b。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳。
+> 目标：查明 Android 全启动 ~9e9 cycles 仅 ~3M insn/s 的根因，显著提速；
+> 功能不回退（Debian serial_sha256/归一化一致、make check/diff/boottest/
+> android_check/stress 全绿）。不改 GSI `system.img`，不 git commit/push。
+
+### 33.1 结论（先定性）
+
+- **【实测】根因＝MMU 逐次全表遍历，不是「JIT 没开」**：内核早段（2e8 cycles）
+  每条指令 1.0 次取指 + 0.34 次数据全表遍历（共 269M 次 `mmu_walk_full`），
+  每次约 3.2 个描述符读取；FP/NEON 解码链与设备模型为每指令固定开销。
+  PC 采样显示内核早段热点为 `inflate_fast`/`trace_event_eval_update` 等，
+  用户态后段（5e9，EL0 44.5%）热点分散在 page-fault/mmap/`memset`/`avc_lookup`。
+- **【实测】采用 TLB + 路径合并/快路径后**：2e8 内核段 8.5→15.6 M insn/s；
+  3.5e9 长跑 466.7→285.0s（7.50→12.28 M insn/s）；5e9（含用户态后段）
+  462.3s = 10.82 M insn/s。Android 长跑预算（到 zygote 稳定 ≥60s，约
+  8.1–8.3e9 cycles）在交付版下单次连续跑到 **8.3e9/647.1s＝12.83 M insn/s**
+  （约 10.8min；9e9 约需 ~11.7min，未达 ≤10min/15M 目标，差距量化见 33.4）。
+- **【实测】JIT 默认关闭仍是正确取舍**：同构建 jit on/off 2e8 = 24.5/13.0s，
+  3.5e9 jit=1 超 580s 未完成（jit off 285s）；页粒度 SMC 失效为下一杠杆（欠账）。
+- **【实测】诊断/追踪与 tee 均非默认开销**：`ARMEMU_DIAG`/trace/exit-ring 等
+  探针默认关闭（仅 env 门控，本波未改默认）；`--tee` 只按行 flush 串口，
+  1e8/2e8 同构建 sha 一致、wall 差异在噪声内。归因主要在 MMU/解码/设备模型。
+- **【实测】功能一致性**：Android 2e8/1e8 串口 sha256 与基线同为
+  `3564ccd8…9ed6dec5`；Debian `--jit 0 --max 2e9` serial_sha256 与 w33 基线
+  完全相同 `1a298914…d04f0`（cycles/pc 也相同）。
+
+### 33.2 归因证据（当次命令/日志）
+
+| 观测 | 命令 | 日志/关键行 |
+|---|---|---|
+| 2e8 PC/EL 采样 + walk 计数 | `build/diag_w36_sample <boot-cmdline> <vb3> <ib2> gsi-system.img w35/vendor-w35dec.img 200000000 0 w36-base build/w13-ack-system.map` | `build/w36/sample-j0-200m-v2.log`：`walks=260M fetch=200M data=60M walk_mem=606M`；EL1 100%；top `inflate_fast+0xb4` 4.55%、`trace_event_eval_update` 5.5% |
+| 函数级 profile | 同上（`-pg` 构建 `build/diag_w36_sample_pg`） | `build/w36/sample-pg*.log` + gprof flat：step 46%、mmu_walk_cached 13–19%、machine_step 9–14%、wave7a 解码链 ~20%（优化前） |
+| 3.5e9 用户态占比 | `... 3500000000 0 ...` | `sample-j0-3.5g-c/d.log`：EL0≈50%、TLB miss 104M/4.9B（98% 命中） |
+| 5e9 后段 | `... 5000000000 0 ...` | `sample-j0-5g.log`：EL0 44.5%/EL1 55.5%；TLB miss 354M/7.1B（95%）；epoch 1.43e8；blk 设备统计见 `[dev]`（名称修正后） |
+| JIT 对照 | 同命令末位 `1`（jit on） | 2e8 `sample-j1-200m-tlb.log` 24.5s vs off 13.0s；`flushes=172 trans=825655 hits=37.2M/92.0M lookups` |
+
+### 33.3 优化清单（core/、tools/；全部语义保持）
+
+1. **MMU 翻译缓存（TLB）**：单组 8192×4 路（`core/arm64.c`），key=VA 粒度
+   tag + domain（unpriv/EL0）+ epoch；存 PA 基址、leaf、level、use_hi。
+   失效：TTBR0/1 BADDR、SCTLR.M、TCR 实际值变化，或写命中「页表页」
+   （遍历经 `pt_mark` 记入 `ptbm` 位图），以及 `emu64_load`。
+2. **取指路径合并**：原 EL0 每指令做一次预检全表遍历 + 一次 `boot_translate`
+   遍历；合并为一次 TLB 查询。EL0 失败仍注入指令中止，EL1 失败仍走 legacy
+   回落——语义逐条同前。
+3. **FP/NEON 归属缓存**（`g_fpdc`）：两套解码链仅在首次遇到的 insn 字执行，
+   之后一次哈希查表；`step` 内联判定，未认领零函数调用。
+4. **系统寄存器查找缓存**（`sysreg_find`/`g_syscache`）：MRS/MSR 由线性扫描
+   ~80 项改为 O(1) 直接映射（冲突回落原扫描）。
+5. **设备模型快路径**：`gic_set/clear_pending` 幂等守卫（仅在电平变化时做
+   128 线扫描）；`machine_step` 在时钟源全关且相关 pending 为空时只推进
+   `last_cycles`（网络 1M 步轮询点强制完整路径，行为不变）。
+6. **RAM 快路径**：`addr >= mmio_end_max` 跳过 MMIO 区域扫描；1/2/4/8 字节
+   按宽度 `memcpy` 读写 RAM。
+7. **JIT 键屏蔽 ASID**：TB key 只取 TTBR BADDR（bits[47:12]），进程切换不再
+   整缓存失配（模型遍历不建模 ASID）。
+8. **诊断工具**：新增 `tools/diag_w36_sample.c`（PC/EL 直方图+时间线+
+   MMU/JIT/TLB 计数，`ARMEMU_MMU_STATS` 门控）；`armemu_mmu_stats`/
+   `armemu_jit_flushes`/`armemu_tlb_stats` 只读 ABI。默认构建零计数器开销。
+
+### 33.4 zygote 稳定性（本波长跑）
+
+口径：`python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img
+--vendor-boot build/android/vendor_boot-blk3.img --init-boot
+build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img --disk2
+<vendor> --max 8300000000 --jit 0 --tee <tee> --out <json>`；
+wall 为脚本内 `emu64_run` 墙钟，cycles 为内核精确计数。
+
+- **首跑（vendor-w35dec，仅 SF 解耦）**：`cycles=8,299,875,910`（预算耗尽，
+  rc=1 err=0），**wall=693.807s ≈ 11.6min，11.96 M insn/s**
+  （`build/w36/long-j0-8.3g.json`/`.tee`）。串口关键序列：guest 89.66s
+  `ARMEMU_PROP z=zygote64 ...`、89.72s `forcing zygote start`、108.57s
+  `ARMEMU_ZYGOTE running`（首次持续 ~11s）；guest 117.54s netd 被信号杀死，
+  其 `onrestart restart zygote` 连带重启 zygote（119.79s/143.20s 两次
+  `init.svc.zygote=restarting`），故**未达连续 ≥60s**。
+  根因取证：debugfs 读 GSI `/system/etc/init/netd.rc` 实测
+  `onrestart restart zygote` 两行（与 SF 同类）。
+- **处置**：新增 `tools/android/assets/armemu_force_w36.rc`（w35 rc + netd
+  override：完整复制原属性、仅删两条 onrestart），生成
+  `build/w36/vendor-w36dec.img`（sha256 `372908db…b99c4`）。性质＝环境规避，
+  真实设备网络服务重启后应由 zygote 重建应用连接；欠账见 33.6。
+- **复跑（vendor-w36dec，SF+netd 双解耦）**：`cycles=8,299,875,789`
+  （预算耗尽 rc=1 err=0），**wall=647.098s ≈ 10.8min，12.83 M insn/s**
+  （`build/w36/long-j0-w36dec.json`/`.tee`）。zygote guest 108.50s running，
+  但 117.54s netd 死亡仍触发 `<Service 'netd' onrestart>` 并连带 zygote
+  重启（119.22s/143.26s），**netd override 运行期未见效**（init override
+  在该镜像/版本下未替换原服务动作；与 §32「override 未核验」一致），
+  故 zygote 仍未达连续 ≥60s。两次长跑串口关键序列（boot→zygote 启动）
+  归一化后一致，差异仅为 audit 时间戳/异步事件顺序（diff 447 行全为
+  `audit(...)` 时间与调度抖动）。
+
+**与目标的量化差距（不粉饰）**：任务目标「≤10min 完成原 9e9 预算」未达——
+交付版 8.3e9/693.8s＝11.96 M insn/s，9e9 约需 ~12.5min；相对波35 基线
+（~3M insn/s，9e9≈50min）缩短约 4.2×，相对本波首次可信基线（3.5e9/466.7s
+＝7.50M）提升 1.6×。未达标主因是 Android 启动本身工作量巨大且用户态热点
+高度分散（PC 采样 top bin 仅 0.5%），非单一瓶颈；可行验证策略为单次续跑
+预算上限内的最长连续观测（本波 8.3e9）＋按 guest 阶段分段核对，若要继续
+逼近 15M 需落地页粒度 SMC 失效让 JIT 转正（见 33.6）。
+
+### 33.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；asm 53/53；fpvec **1435/1435**；enc 53/53；SELFTEST PASS；ANDROID BOOTIMG PASS；fb `bad=0 pattern=PASS`；memguard failures=0（最终复跑同结果） | `build/w36/reg-check2.log`、`reg-check-final.log` |
+| `make diff` | 0 | 53/53 asm（interp vs ref，jit_fail=0） | 同上 |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w36/reg-boot2.log`（最终 rc 落盘 `rc_boottest.txt`） |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（SMC selfmod/cache storm、异常注入） | `build/w36/reg-stress2.log`（最终 rc 落盘 `rc_stress.txt`） |
+| Debian `--jit 0 --max 2e9` | rc=1 err=0 | cycles=1,999,999,790、pc 与基线一致；serial_sha256=`1a298914…d04f0` 与 w33 完全相同 | `build/w36/debian-run.log` |
+| Android `--max 2e8` lib | rc=1 err=0 | wall 12.5s；serial_sha256=`3564ccd8…9ed6dec5` 与基线相同 | `build/w36/lib-j0-200m.json` |
+
+### 33.6 结构性缺口与下一阻塞
+
+1. **SMC 页粒度失效未做**：代码页/PT 页写入仍整体 `jit_flush()`；用户态
+   fork/exec/page-fault 频繁 PTE 写入时 JIT 抖动（stress cache storm 依旧
+   0.46M vs 24.7M）。这是把 JIT 变成正收益的关键下一步。
+2. **TLB 全局失效**：写任一已标记页表页即 epoch++（过度失效），用户态阶段
+   miss 回升到 5%；可做 PT 页→TB 反演索引精细化。
+3. JIT 代码缓冲 2MB / TB 16384 容量在超长运行仍会回收回退。
+4. **zygote 连续常驻仍未达成因（非吞吐）**：netd 运行期死亡经其 rc
+   `onrestart restart zygote` 连带重启 zygote；本波加入的 netd override
+   运行期未见效（`init.svc.zygote=restarting` 仍在 119.22s/143.26s 出现），
+   需继续查 init override 语义或改从「阻止 netd 死亡」侧入手。
+5. 既有结构缺口照旧：Vulkan/HWC/Gralloc HAL、VINTF manifest、userdata、
+   AArch32；SF/netd 解耦镜像属环境规避，语义欠账。
+6. **不宣称** JIT 对 Android 有端到端加速；**不宣称** 9e9 已在单窗口内完成
+   （见 33.4 口径与量化差距）。

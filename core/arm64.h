@@ -111,6 +111,13 @@ void  *armemu_jit_lookup(emu64 *e, uint64_t pc, uint32_t el,
                          uint32_t daif, uint32_t nzcv);
 void armemu_jit_stats(const emu64 *e, uint64_t *lookups,
                       uint64_t *hits, uint64_t *translations);
+/* 波36：MMU 遍历/访存计数（仅 -DARMEMU_MMU_STATS 构建累加，默认全 0）。 */
+void armemu_mmu_stats(const emu64 *e, uint64_t *walks, uint64_t *fetch_walks,
+                      uint64_t *data_walks, uint64_t *walk_mem,
+                      uint64_t *walk_faults, uint64_t *reads, uint64_t *writes);
+uint64_t armemu_jit_flushes(const emu64 *e);
+void armemu_tlb_stats(const emu64 *e, uint64_t *hits, uint64_t *misses,
+                      uint64_t *epoch, uint32_t *pt_pages);
 
 #if defined(__x86_64__)
 /* 最小 x86_64 模板片段（波5 仅用于自检，不接入 guest 执行）：

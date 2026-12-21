@@ -10,6 +10,9 @@
 
 #define ARMEMU_MAX_MMIO 16
 
+/* 波36：MMU 翻译缓存（TLB）。定义在 arm64.c，此处仅前置声明。 */
+struct armemu_tlb;
+
 /* 诊断开关：ARMEMU_DIAG 非空时恢复全部取证/限容探针的 stderr 输出。
  * 默认静默，避免污染正常 boot 的串口/日志；环境变量只读取一次并缓存。
  * 用法：ARMEMU_DIAG=1 ./build/armemu boot ... */
@@ -178,6 +181,7 @@ struct emu64 {
 
     struct armemu_mmio_region_impl regions[ARMEMU_MAX_MMIO];
     int nregions;
+    uint64_t mmio_end_max;   /* 波36：已注册 MMIO 的最大 end；addr>=它必为 RAM */
 
     armemu_output_fn out_cb;
     void *out_user;
@@ -203,6 +207,21 @@ struct emu64 {
     uint64_t excl_addr;
     uint32_t excl_size;
     uint8_t  excl_valid;
+
+    /* 波36：MMU 翻译缓存与页表页位图（惰性分配；见 arm64.c）。 */
+    struct armemu_tlb *tlb;
+    uint64_t *ptbm;          /* 页表页物理页位图（写命中 -> TLB 全失效） */
+    uint32_t ptbm_words;
+
+    /* 波36：翻译/访存统计。默认构建不累加（#ifdef ARMEMU_MMU_STATS），
+     * 仅诊断二进制（tools/diag_w36_sample.c）打开，用于 Android 长跑归因。 */
+    uint64_t n_walk;        /* mmu_walk_full 调用次数 */
+    uint64_t n_fetch_walk;  /* 其中取指路径 */
+    uint64_t n_data_walk;   /* 其中数据 load/store 路径 */
+    uint64_t n_walk_mem;    /* 页表遍历读取的描述符字节组数 */
+    uint64_t n_walk_fault;  /* 遍历失败次数 */
+    uint64_t n_read;        /* mem_read 调用次数 */
+    uint64_t n_write;       /* mem_write 调用次数 */
 };
 
 #endif

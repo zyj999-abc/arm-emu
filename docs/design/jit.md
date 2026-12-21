@@ -307,3 +307,65 @@ B.EQ/SUB/CBNZ，约 5.00e8 条。JIT 关/开各 3 轮（`--long --rounds 3`）�
 - 2MB 代码缓冲区容量有限：超长单次运行（内核启动+用户态）可能耗尽，需扩展/回收策略。
 - 全局解码缓存 `armemu_dc` 为单例，多 `emu64` 并发执行需改 per-context。
 - 首版 SMC 整体 flush 正确但代价高（ART 启动抖动）；后续可做页粒度失效。
+
+## 8. 波36：Android 长跑归因与提速（2026-12-22）
+
+### 8.1 结论（先定性）
+
+- **【实测】Android 长跑慢的主因不是 JIT 未开，而是每条指令的 MMU 全表遍历**：
+  新增 `tools/diag_w36_sample.c`（PC/EL 采样 + `-DARMEMU_MMU_STATS` 计数）在
+  2e8 cycles（内核早段，EL1 100%）实测 **269M 次 `mmu_walk_full` / 2e8 指令
+  （1.35 次/指令：取指 1.0 + 数据 0.34）**，每次遍历读 ~3.2 个描述符；
+  3.5e9/5e9 长跑中用户态占 44–50%，TLB 命中率 95–98% 后残余全表遍历降到
+  ~0.02 次/指令。日志 `build/w36/sample-j0-200m-v2.log`、`sample-j0-5g.log`。
+- **【实测】gprof(-pg) 2e8 函数级归因**（`build/w36/sample-pg*.log`）：
+  `step` 46%、`mmu_walk_cached` 13–19%、`machine_step` 9–14%、
+  FP/NEON 两套解码链 ~20%（每条整数指令都跑）、`mem_read/mem_write` 8%。
+- **【实测】JIT 在 Android 场景仍为负收益，维持默认关闭**：同构建 2e8
+  jit off/on = 13.0s / 24.5s（更早对照 20.0s / 24.5s）；jit=1 的 3.5e9 长跑
+  580s 未跑完（jit off 285s）。根因＝页表写入触发的**整体 flush 抖动** +
+  代码缓冲/回退开销，非覆盖不足单一因素。页粒度 SMC 失效仍欠账（见 8.4）。
+
+### 8.2 采用的优化（全部语义保持，回归见 L4B-STATUS §33.5）
+
+| 优化 | 位置 | 说明 |
+|---|---|---|
+| MMU 翻译缓存（TLB） | `core/arm64.c` 波36 块 | 单组 8192×4 路，key=VA 粒度 tag+domain+epoch，存 PA 基址/leaf/level；命中直接回填 `mmu_walk_info`，权限/FSC 语义不变 |
+| TLB 失效 | MSR 分支 + `mem_write` + `emu64_load` | TTBR0/1 BADDR[47:12]、SCTLR.M、TCR 实际值变化 → epoch++；写「页表页」（遍历经 `pt_mark` 入 `ptbm` 位图）→ epoch++；装载代码 → epoch++ |
+| 取指路径合并 | `step()` | 原 EL0 每指令先做一次全表遍历预检、再做一次 `boot_translate`；合并为一次 TLB 查询，失败时在 EL0 注入指令中止、EL1 走 legacy 回落（语义同前） |
+| FP/NEON 归属缓存 | `wave7a_claimed()` + `g_fpdc` | 两套解码链只在首次遇到的 insn 字上执行，之后一次哈希查表；`step` 内联判定，未认领不走函数调用 |
+| 系统寄存器查找缓存 | `sysreg_find()` + `g_syscache` | MRS/MSR 原每次线性扫描 ~80 条注册项；编码→索引全局直接映射缓存（冲突回落原扫描） |
+| 设备模型快路径 | `machine.c` | gic set/clear 仅在电平状态变化时重算（128 线扫描）；所有时钟源关闭且相关 pending 为空时 `machine_step` 仅推进 last_cycles（网络 1M 步轮询点强制完整路径） |
+| RAM 快路径 | `mem_read/mem_write` | `addr >= mmio_end_max` 时跳过逐区域扫描；1/2/4/8 字节按宽度 `memcpy` 落 RAM |
+| JIT 键屏蔽 ASID | `jit_translate/armemu_jit_lookup` | key 只取 TTBR BADDR（屏蔽 bits[63:48] ASID），避免进程切换整缓存失配（遍历不建模 ASID） |
+
+### 8.3 吞吐对照（当轮命令/日志）
+
+口径：`build/diag_w36_sample`（2e8，Android boot-cmdline+blk3+blk2+gsi-system+
+w35dec，jit=0，wall 只计 `emu64_run`）或 `boot_android_run.py`（lib）；
+每配置 3 轮取中位。完整命令与逐轮数据见 `build/w36/sample-*.log`。
+
+| 配置（累计） | 2e8 中位 wall | M insn/s | 3.5e9/5e9 长跑 |
+|---|---|---|---|
+| 波36 前基线（lib，同负载可信值；容器有抖动） | 23.60s | 8.5 | 466.7s @3.5e9 = 7.50M（`sample-j0-3.5g.log`） |
+| +TLB（分组） | 20.04s | 10.0 | — |
+| +RAM 快路径 | 18.15s | 11.0 | 同上 7.50M（含 fpdc 前） |
+| +FP claim 缓存 | 16.99s | 11.8 | 398.5s @3.5e9 = 8.78M（EL0 预检缓存后，`sample-j0-3.5g-b`） |
+| +取指合并 | 15.12s | 13.2 | 312.8s @3.5e9 = 11.19M（`sample-j0-3.5g-c`） |
+| +TLB 单组/内联门 | 13.05s | 15.3 | 285.0s @3.5e9 = 12.28M（`sample-j0-3.5g-d`） |
+| +machine_step/sysreg（交付版） | 12.81s | 15.6 | 462.3s @5e9 = 10.82M；**647.1s @8.3e9 = 12.83M**（交付长跑，`long-j0-w36dec.json`） |
+
+对照：`bench_int` 解释器 26.4M（本轮容器负载下），JIT bench_int 808M；
+Android 内核早段原实现 ~8.5M，交付版 ~15.6M。容器有负载抖动，一切以同会话
+多轮中位为准。
+
+### 8.4 剩余风险与欠账
+
+- **SMC 页粒度失效未做**：代码页写入仍触发整体 `jit_flush()`；PT 页写入触发
+  `pbits/ptbits` 整体失效。`stress smc_cache_storm` JIT 0.46M vs 解释器 24.7M
+  依旧（本波未恶化）。ART/用户态高频 PTE 写入场景仍会抖动。
+- TLB 失效仍是全局 epoch++（写任何已标记页表页即全失效）：5e9 实测 epoch
+  1.43e8，用户态 fork/exec/page-fault 阶段miss 回升到 5%。
+- JIT 代码缓冲 2MB 与 TB 容量上限在超长运行仍会回收/回退；未做动态扩展。
+- `g_fpdc`/`g_syscache`/`armemu_dc` 为单例，多 `emu64` 并发需改 per-context。
+- 本波只验证 Android 到 zygote 启动与 Debian 真核；未改 GSI system.img、未 commit。

@@ -993,8 +993,9 @@ static jit_tb *jit_translate(emu64 *e, uint64_t pc) {
     memset(tb, 0, sizeof(*tb));
     tb->pc = pc;
     /* 波7d：映射指纹（TTBR0、TTBR1^M）；映射切换后旧块不得命中 */
-    tb->key0 = e->ttbr0_el1;
-    tb->key1 = e->ttbr1_el1 ^ (e->sctlr_el1 & 1);
+    /* 波36：键只取页表物理基址（屏蔽 ASID 域），否则每次进程切换都失配。 */
+    tb->key0 = e->ttbr0_el1 & 0x0000FFFFFFFFF000ull;
+    tb->key1 = (e->ttbr1_el1 & 0x0000FFFFFFFFF000ull) ^ (e->sctlr_el1 & 1);
     tb->host = cb->base + cb->off;
     jraw8(cb, 0x48); jraw8(cb, 0x89); jraw8(cb, 0xFB);   /* mov rbx,rdi */
     uint64_t cur = pc;
@@ -1111,7 +1112,8 @@ void *armemu_jit_lookup(emu64 *e, uint64_t pc, uint32_t el,
     e->unpriv_access = 0;
     if (jit_ensure(e) != 0) return NULL;
     if (j->dirty) jit_flush(e);   /* 波7d：合并的映射/SMC 失效在此真正执行 */
-    uint64_t k0 = e->ttbr0_el1, k1 = e->ttbr1_el1 ^ (e->sctlr_el1 & 1);
+    uint64_t k0 = e->ttbr0_el1 & 0x0000FFFFFFFFF000ull;
+    uint64_t k1 = (e->ttbr1_el1 & 0x0000FFFFFFFFF000ull) ^ (e->sctlr_el1 & 1);
     jit_tb *tb = jit_cache_find(j, pc);
     if (tb && (tb->key0 != k0 || tb->key1 != k1)) tb = NULL;   /* 映射已切换 */
     if (!tb) {
@@ -1124,6 +1126,23 @@ void *armemu_jit_lookup(emu64 *e, uint64_t pc, uint32_t el,
     if (!tb || !tb->host) return NULL;
     j->hits++;
     return tb->host;
+}
+
+uint64_t armemu_jit_flushes(const emu64 *e) {
+    struct armemu_jit *j = jit_of(e);
+    return j ? j->flushes : 0;
+}
+
+void armemu_mmu_stats(const emu64 *e, uint64_t *walks, uint64_t *fetch_walks,
+                      uint64_t *data_walks, uint64_t *walk_mem,
+                      uint64_t *walk_faults, uint64_t *reads, uint64_t *writes) {
+    if (walks) *walks = e ? e->n_walk : 0;
+    if (fetch_walks) *fetch_walks = e ? e->n_fetch_walk : 0;
+    if (data_walks) *data_walks = e ? e->n_data_walk : 0;
+    if (walk_mem) *walk_mem = e ? e->n_walk_mem : 0;
+    if (walk_faults) *walk_faults = e ? e->n_walk_fault : 0;
+    if (reads) *reads = e ? e->n_read : 0;
+    if (writes) *writes = e ? e->n_write : 0;
 }
 
 void armemu_jit_stats(const emu64 *e, uint64_t *lookups,
@@ -1346,9 +1365,30 @@ emu64 *emu64_new(size_t mem_size) {
     return e;
 }
 
+static void tlb_flush(emu64 *e);   /* 波36：定义在 TLB 块 */
+
+/* 波36：系统寄存器查找缓存。MRS/MSR 在内核/用户态出现频率高，而原实现
+ * 每次线性扫描 ~80 条注册项（两次位比较）；编码到索引与上下文无关，
+ * 故用全局直接映射缓存（冲突时回落原线性扫描，语义不变）。 */
+#define SYSCACHE_SIZE 1024
+static struct { uint32_t pat; int32_t idx; } g_syscache[SYSCACHE_SIZE];
+static inline int sysreg_find(emu64 *e, uint32_t pat) {
+    uint32_t h = (uint32_t)((pat * 0x9E3779B1u) >> 22);
+    if (g_syscache[h].pat == pat) return g_syscache[h].idx;
+    int found = -1;
+    for (int i = 0; i < e->nsysregs; i++)
+        if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||
+            (e->sysregs[i].msr_pat & 0xFFFFFFE0u) == pat) { found = i; break; }
+    g_syscache[h].pat = pat;
+    g_syscache[h].idx = found;
+    return found;
+}
+
 void emu64_free(emu64 *e) {
     if (!e) return;
     jit_ctx_free(e->jit);
+    free(e->tlb);            /* 波36：TLB */
+    free(e->ptbm);           /* 波36：页表页位图 */
     free(e->bug_off);
     free(e->bug_flags);
     if (e->mem_mmap) munmap(e->mem, e->memsz);
@@ -1361,6 +1401,7 @@ int emu64_load(emu64 *e, const uint8_t *code, size_t len, uint64_t addr) {
     if (addr + len > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; return -1; }
     memcpy(e->mem + addr, code, len);
     jit_flush_if_on(e);      /* 波6：装载代码后旧翻译块不可信 */
+    tlb_flush(e);            /* 波36：外部装载可能覆盖页表/代码页 */
     return 0;
 }
 
@@ -1387,30 +1428,29 @@ void emu64_on_output(emu64 *e, armemu_output_fn cb, void *user) { e->out_cb = cb
  * 使所有内核 VA 访存偏高 128MB（曾致 head.S 的 RELA 重定位写入全部丢失）。 */
 static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr);
 static void take_sync_abort(emu64 *e, uint64_t va, int is_write, int ec, int fsc);
+static void tlb_flush(emu64 *e);   /* 波36：定义在 TLB 块，装载路径提前引用 */
 
 /* L3.2-B 客户机页表遍历（VMSA 简化模型）：SCTLR_EL1.M=1 后内核已启用自身页表，
  * 访问 vmemmap/线性映射等非恒等 VA 区间必须真实遍历 TTBR 指向的页表。
  * 4K granule、4 级（PGD→PUD→PMD→PTE），块描述符按所在级折算输出 PA。 */
+#ifdef ARMEMU_MMU_STATS
+#define WSTAT(e)  (++(e)->n_walk)
+#define WFSTAT(e) (++(e)->n_walk_fault)
+#define WMEM(e)   (++(e)->n_walk_mem)
+#else
+#define WSTAT(e)  ((void)0)
+#define WFSTAT(e) ((void)0)
+#define WMEM(e)   ((void)0)
+#endif
+
 static int pa_read64(emu64 *e, uint64_t pa, uint64_t *out) {
+    WMEM(e);
     if (pa + 8 > e->memsz || (pa & 7)) return -1;
     uint64_t v = 0;
     for (int i = 0; i < 8; i++) v |= (uint64_t)e->mem[pa + i] << (8 * i);
     *out = v;
     return 0;
 }
-
-/* ---------- TCR_EL1 字段与 DFSC 编码（ARMv8-A VMSA） ----------
- * EPD0/1：对应半区翻译禁用（置 1 时该半区任何访问都翻译错误）。
- * TBI0/1：低/高半区分别忽略顶字节 VA[63:56]（Top Byte Ignore，MTE 依赖），
- *          以 bit55 作符号位规范化后再参与翻译。
- * DFSC：翻译/访问标志/权限错误 = 基址 + 架构级号（自顶向下 L0 起）。 */
-#define ARMEMU_TCR_EPD0   (1ull << 7)
-#define ARMEMU_TCR_EPD1   (1ull << 23)
-#define ARMEMU_TCR_TBI0   (1ull << 37)
-#define ARMEMU_TCR_TBI1   (1ull << 38)
-#define ARMEMU_FSC_TRANSLATION(l) (0x04 + (l))
-#define ARMEMU_FSC_ACCESS_FLAG(l) (0x08 + (l))
-#define ARMEMU_FSC_PERMISSION(l)  (0x0C + (l))
 
 /* 一次翻译的结果。level 为叶子/故障的架构级号（root=L0）；
  * fault=1 翻译错误（含非规范地址/根表缺失/描述符无效），
@@ -1424,6 +1464,144 @@ struct mmu_walk_info {
     int      epd;      /* EPD 命中：无论半区都必须注入中止 */
     int      fault;
 };
+
+/* ================= 波36：MMU 翻译缓存（TLB） =================
+ * 归因实测（tools/diag_w36_sample，2e8 cycles Android boot）：每条 guest
+ * 指令 ~1 次取指遍历 + ~0.3 次数据遍历，每次遍历 ~3 个描述符读取——MMU
+ * 逐次全表遍历是长跑第一大开销。本缓存按 4K/2M/1G 页粒度保存 VA→PA 与
+ * leaf 属性；命中时跳过全表遍历。正确性依赖三件事：
+ *   ① TTBR0/TTBR1/SCTLR/TCR 实际值变化 -> epoch++（调用点见 step MSR）；
+ *   ② 任何对「页表页」的物理写 -> epoch++（ptbm 位图，遍历经过即标记）；
+ *   ③ 条目带 domain（unpriv/EL0 域）与 epoch，跨域/跨映射不会误命中。
+ * 页表页首次被遍历即入位图；其后改写必触发失效（含先标记后被释放复用为
+ * 数据页的过度失效，语义安全）。结构为单组 8192×4 路：一次哈希探针即可
+ * 覆盖所有粒度（块基址+块内偏移在命中时补回），避免按粒度分 4 组扫描。 */
+#define TLB_SETS 8192
+#define TLB_WAYS 4
+struct tlb_ent {
+    uint64_t tag;      /* VA 按粒度掩码后的标签 */
+    uint64_t pa_base;  /* 块/页物理基址 */
+    uint64_t leaf;     /* 叶描述符（AP/XN 等权限源） */
+    uint32_t epoch;
+    uint8_t  shift;    /* 12/21/30/39 */
+    uint8_t  lvl;      /* 架构级号（权限/FSC 用） */
+    uint8_t  dom;      /* 1=unpriv(EL0 域) */
+    uint8_t  use_hi;
+    uint8_t  used;
+};
+struct armemu_tlb {
+    uint64_t epoch, hits, misses;
+    uint32_t rr[TLB_SETS];
+    struct tlb_ent ent[TLB_SETS][TLB_WAYS];
+};
+static int tlb_shift_of_level(int lvl) {
+    return lvl == 3 ? 12 : lvl == 2 ? 21 : lvl == 1 ? 30 : 39;
+}
+static inline uint32_t tlb_index(uint64_t va) {
+    return (uint32_t)(((va >> 12) * 0x9E3779B97F4A7C15ull) >> 21) &
+           (TLB_SETS - 1);
+}
+static struct armemu_tlb *tlb_get(emu64 *e) {
+    if (!e->tlb) {
+        e->tlb = (struct armemu_tlb *)calloc(1, sizeof(struct armemu_tlb));
+        if (e->tlb) e->tlb->epoch = 1;
+    }
+    return e->tlb;
+}
+/* 全失效：仅递增 epoch，旧条目自然不再匹配；不清理内存。 */
+static void tlb_flush(emu64 *e) {
+    struct armemu_tlb *t = e ? e->tlb : NULL;
+    if (t) t->epoch++;
+}
+void armemu_tlb_stats(const emu64 *e, uint64_t *hits, uint64_t *misses,
+                      uint64_t *epoch, uint32_t *pt_pages) {
+    struct armemu_tlb *t = e ? e->tlb : NULL;
+    if (hits) *hits = t ? t->hits : 0;
+    if (misses) *misses = t ? t->misses : 0;
+    if (epoch) *epoch = t ? t->epoch : 0;
+    uint32_t n = 0;
+    if (e && e->ptbm)
+        for (uint32_t i = 0; i < e->ptbm_words; i++)
+            n += (uint32_t)__builtin_popcountll(e->ptbm[i]);
+    if (pt_pages) *pt_pages = n;
+}
+static void pt_mark(emu64 *e, uint64_t pa) {
+    if (pa >= e->memsz) return;
+    if (!e->ptbm) {
+        e->ptbm_words = (uint32_t)((e->memsz >> 18) + 1);
+        e->ptbm = (uint64_t *)calloc(e->ptbm_words, sizeof(uint64_t));
+        if (!e->ptbm) return;
+    }
+    uint64_t pg = pa >> 12;
+    if ((pg >> 6) < e->ptbm_words)
+        e->ptbm[pg >> 6] |= 1ull << (pg & 63);
+}
+static inline int pt_test(const emu64 *e, uint64_t pa) {
+    if (!e->ptbm || pa >= e->memsz) return 0;
+    uint64_t pg = pa >> 12;
+    return ((pg >> 6) < e->ptbm_words) &&
+           ((e->ptbm[pg >> 6] >> (pg & 63)) & 1);
+}
+static int tlb_lookup(emu64 *e, uint64_t va, struct mmu_walk_info *wi) {
+    struct armemu_tlb *t = e->tlb;
+    if (!t) return -1;
+    int dom = e->unpriv_access ? 1 : 0;
+    uint32_t idx = tlb_index(va);
+    struct tlb_ent *set = t->ent[idx];
+    for (int w = 0; w < TLB_WAYS; w++) {
+        struct tlb_ent *x = &set[w];
+        if (!x->used || x->epoch != t->epoch || x->dom != dom) continue;
+        uint64_t mask = (1ull << x->shift) - 1;
+        if ((va & ~mask) != x->tag) continue;
+        wi->pa = x->pa_base + (va & mask);   /* 块内偏移补回 */
+        wi->leaf = x->leaf;
+        wi->level = x->lvl;
+        wi->use_hi = x->use_hi;
+        wi->canonical = 1;
+        wi->epd = 0;
+        wi->fault = 0;
+        t->hits++;
+        return 0;
+    }
+    t->misses++;
+    return -1;
+}
+static void tlb_insert(emu64 *e, uint64_t va, const struct mmu_walk_info *wi) {
+    struct armemu_tlb *t = tlb_get(e);
+    if (!t) return;
+    int shift = tlb_shift_of_level(wi->level);
+    uint64_t mask = (1ull << shift) - 1;
+    uint32_t idx = tlb_index(va);
+    struct tlb_ent *set = t->ent[idx];
+    struct tlb_ent *slot = NULL;
+    for (int w = 0; w < TLB_WAYS; w++)
+        if (!set[w].used || set[w].epoch != t->epoch) { slot = &set[w]; break; }
+    if (!slot) {
+        uint32_t w = t->rr[idx]++ & (TLB_WAYS - 1);
+        slot = &set[w];
+    }
+    slot->tag = va & ~mask;
+    slot->pa_base = wi->pa & ~mask;
+    slot->leaf = wi->leaf;
+    slot->epoch = t->epoch;
+    slot->shift = (uint8_t)shift;
+    slot->lvl = (uint8_t)wi->level;
+    slot->dom = e->unpriv_access ? 1 : 0;
+    slot->use_hi = (uint8_t)wi->use_hi;
+    slot->used = 1;
+}
+/* ---------- TCR_EL1 字段与 DFSC 编码（ARMv8-A VMSA） ----------
+ * EPD0/1：对应半区翻译禁用（置 1 时该半区任何访问都翻译错误）。
+ * TBI0/1：低/高半区分别忽略顶字节 VA[63:56]（Top Byte Ignore，MTE 依赖），
+ *          以 bit55 作符号位规范化后再参与翻译。
+ * DFSC：翻译/访问标志/权限错误 = 基址 + 架构级号（自顶向下 L0 起）。 */
+#define ARMEMU_TCR_EPD0   (1ull << 7)
+#define ARMEMU_TCR_EPD1   (1ull << 23)
+#define ARMEMU_TCR_TBI0   (1ull << 37)
+#define ARMEMU_TCR_TBI1   (1ull << 38)
+#define ARMEMU_FSC_TRANSLATION(l) (0x04 + (l))
+#define ARMEMU_FSC_ACCESS_FLAG(l) (0x08 + (l))
+#define ARMEMU_FSC_PERMISSION(l)  (0x0C + (l))
 
 /* TBI 选择：TBI0 管 TTBR0（低区），TBI1 管 TTBR1（高区）；启用时忽略顶字节
  * VA[63:56]，以 bit55 作符号位规范化地址。unpriv（LDTR/STTR）按 EL0 域用 TBI0。 */
@@ -1448,6 +1626,7 @@ static int mmu_top_level(uint64_t tcr, int use_hi) {
  * 返回 0=成功（wi.pa/leaf/level 有效）；-1=fault（wi.fault/level 说明现场）。 */
 static int mmu_walk_full(emu64 *e, uint64_t va, struct mmu_walk_info *wi,
                          uint64_t *tbl, int *ntbl, int maxtbl) {
+    WSTAT(e);
     memset(wi, 0, sizeof *wi);
     wi->canonical = 1;
     uint64_t v = va;
@@ -1474,6 +1653,7 @@ static int mmu_walk_full(emu64 *e, uint64_t va, struct mmu_walk_info *wi,
             wi->canonical = 0;
             wi->fault = 1;
             wi->level = 0;
+            WFSTAT(e);
             return -1;
         }
     } else {
@@ -1486,12 +1666,13 @@ static int mmu_walk_full(emu64 *e, uint64_t va, struct mmu_walk_info *wi,
         wi->fault = 1;
         wi->epd = 1;
         wi->level = 0;
+        WFSTAT(e);
         return -1;
     }
 
     uint64_t root = use_hi ? e->ttbr1_el1 : e->ttbr0_el1;
     root &= 0xFFFFFFFFF000ull;         /* BADDR：bits[47:12]，4K 粒度 */
-    if (!root) { wi->fault = 1; wi->level = 0; return -1; }
+    if (!root) { wi->fault = 1; wi->level = 0; WFSTAT(e); return -1; }
     static const int shifts[4] = {39, 30, 21, 12};  /* 自顶向下各级索引移位 */
     int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, use_hi) : 0;
     uint64_t table = root;
@@ -1500,10 +1681,11 @@ static int mmu_walk_full(emu64 *e, uint64_t va, struct mmu_walk_info *wi,
         /* 波7d：记录访问过的表页 PA（供 JIT 标记 PTE 写入失效范围） */
         if (tbl && ntbl && *ntbl < maxtbl)
             tbl[(*ntbl)++] = table & ~4095ull;
+        pt_mark(e, table);          /* 波36：页表页入位图，写命中即失效 TLB */
         uint64_t desc;
         uint64_t idx = (v >> shifts[lvl]) & 0x1FF;
-        if (pa_read64(e, table + idx * 8, &desc)) { wi->fault = 1; wi->level = lvl; return -1; }
-        if (!(desc & 1)) { wi->fault = 1; wi->level = lvl; return -1; }   /* 无效项 */
+        if (pa_read64(e, table + idx * 8, &desc)) { wi->fault = 1; wi->level = lvl; WFSTAT(e); return -1; }
+        if (!(desc & 1)) { wi->fault = 1; wi->level = lvl; WFSTAT(e); return -1; }   /* 无效项 */
         if (lvl == 3 || !(desc & 2)) {     /* 叶子：页描述符或块描述符 */
             /* 块/页输出地址位宽 = 本级 shifts（顶层 39=512GB，…，3 级 12=4K） */
             int block_bits = shifts[lvl];
@@ -1539,12 +1721,18 @@ static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
     return mmu_walk_leaf(e, va, pa_out, NULL);
 }
 
-static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
-    if (e->sctlr_el1 & 1) {                /* MMU 已开：优先走客户机页表 */
-        uint64_t pa;
-        if (mmu_walk(e, addr, &pa) == 0) return pa;
-        /* 遍历失败：回落旧恒等规则（便于渐进排错），仍失败则按访存越界上报 */
-    }
+/* 波36：带 TLB 的遍历。仅 M=1 时适用；命中直接回填 wi（含 leaf/level，
+ * 权限检查与 FSC 语义与全表遍历一致），未命中回落全表遍历并插入缓存。 */
+static int mmu_walk_cached(emu64 *e, uint64_t va, struct mmu_walk_info *wi) {
+    if (!(e->sctlr_el1 & 1)) return -1;
+    if (tlb_lookup(e, va, wi) == 0) return 0;
+    int rc = mmu_walk_full(e, va, wi, NULL, NULL, 0);
+    if (rc == 0) tlb_insert(e, va, wi);
+    return rc;
+}
+
+/* 遍历失败后的旧恒等/线性回落规则（原 mmu_boot_translate 下半段）。 */
+static uint64_t mmu_legacy_translate(emu64 *e, uint64_t addr) {
     /* 内核链接 VA 基址 0xFFFF8000_0800_0000 对应 DRAM 基址 0x4000_0000（见 boot.c）。
      * 波11 L4b：ACK/GKI android14-6.1 内核的 TTBR1 线性映射基址是
      * 0xFFFFFFC0_0800_0000（ARM64 默认 48-bit VA 高位段，实测 literal
@@ -1556,6 +1744,14 @@ static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
     if (addr >= 0xFFFF800000000000ull || addr >= 0xFFFFFFC000000000ull)
         addr &= 0x7FFFFFFFull;
     return addr;
+}
+static uint64_t mmu_boot_translate(emu64 *e, uint64_t addr) {
+    if (e->sctlr_el1 & 1) {                /* MMU 已开：优先走客户机页表 */
+        struct mmu_walk_info wi;
+        if (mmu_walk_cached(e, addr, &wi) == 0) return wi.pa;
+        /* 遍历失败：回落旧恒等规则（便于渐进排错），仍失败则按访存越界上报 */
+    }
+    return mmu_legacy_translate(e, addr);
 }
 /* 波32：独占监视器地址解析/设置（物理地址语义；遍历失败退回 VA）。 */
 static int g_excl_en = -1;               /* ARMEMU_EXCL_MON 门控（默认开） */
@@ -1569,7 +1765,7 @@ static inline int excl_en(void) {
 static inline uint64_t excl_pa(emu64 *e, uint64_t va) {
     if (e->sctlr_el1 & 1) {
         struct mmu_walk_info wi;
-        if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) == 0)
+        if (mmu_walk_cached(e, va, &wi) == 0)   /* 波36：原子监视器走 TLB */
             return wi.pa;
     }
     return va;
@@ -2010,9 +2206,15 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     }
     uint64_t va = addr;
     int walked = 0;
+#ifdef ARMEMU_MMU_STATS
+    e->n_read++;
+#endif
     if (e->sctlr_el1 & 1) {
         struct mmu_walk_info wi;
-        if (mmu_walk_full(e, addr, &wi, NULL, NULL, 0) == 0) {
+#ifdef ARMEMU_MMU_STATS
+        e->n_data_walk++;
+#endif
+        if (mmu_walk_cached(e, addr, &wi) == 0) {
             walked = 1;
             addr = wi.pa;
             int fsc;
@@ -2035,6 +2237,8 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
     }
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, 0, 0, walked);
+    /* 波36：地址越过所有已注册 MMIO 时跳过逐区域扫描，直接走 RAM 快路径。 */
+    if (addr >= e->mmio_end_max) goto ram_rd;
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -2042,7 +2246,12 @@ static int mem_read(emu64 *e, uint64_t addr, int bytes, uint64_t *out) {
             return r->rd(addr - r->start, bytes, out, r->user) ? -1 : 0;
         }
     }
+ram_rd:
     if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
+    if (bytes == 8) { uint64_t v; __builtin_memcpy(&v, e->mem + addr, 8); *out = v; return 0; }
+    if (bytes == 4) { uint32_t v; __builtin_memcpy(&v, e->mem + addr, 4); *out = v; return 0; }
+    if (bytes == 2) { uint16_t v; __builtin_memcpy(&v, e->mem + addr, 2); *out = v; return 0; }
+    if (bytes == 1) { *out = e->mem[addr]; return 0; }
     uint64_t v = 0;
     for (int i = 0; i < bytes; i++) v |= (uint64_t)e->mem[addr + i] << (8 * i);
     *out = v;
@@ -2108,9 +2317,15 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
 
     uint64_t va = addr;
     int walked = 0;
+#ifdef ARMEMU_MMU_STATS
+    e->n_write++;
+#endif
     if (e->sctlr_el1 & 1) {
         struct mmu_walk_info wi;
-        if (mmu_walk_full(e, addr, &wi, NULL, NULL, 0) == 0) {
+#ifdef ARMEMU_MMU_STATS
+        e->n_data_walk++;
+#endif
+        if (mmu_walk_cached(e, addr, &wi) == 0) {
             walked = 1;
             addr = wi.pa;
             int fsc;
@@ -2128,6 +2343,8 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     } else {
         addr = mmu_boot_translate(e, addr);
     }
+    /* 波36：写命中页表页（PTE 变更）-> TLB 整体失效；与 JIT pbits 各自独立。 */
+    if (pt_test(e, addr)) tlb_flush(e);
     if (e->mem_hook)
         e->mem_hook(e->mem_hook_user, va, addr, bytes, val, 1, walked);
     /* r42 限容探针：描述符污染形态捕捉——8 字节 store 写出 bit0=1 且
@@ -2160,6 +2377,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
                     (unsigned long long)addr, bytes, (unsigned long long)val);
         n_ptw++;
     }
+    if (addr >= e->mmio_end_max) goto ram_wr;
     for (int i = 0; i < e->nregions; i++) {
         const struct armemu_mmio_region_impl *r = &e->regions[i];
         if (addr >= r->start && addr + bytes <= r->end) {
@@ -2167,6 +2385,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
             return r->wr(addr - r->start, bytes, val, r->user) ? -1 : 0;
         }
     }
+ram_wr:
     /* 波25 写点探针：只打印命中 ARMEMU_WATCH_VA 且值可疑（非内核高半
      * 指针形态）的 guest 写，定位元数据污染者；正常 0xffff________ 指针
      * 静默。 */
@@ -2189,7 +2408,12 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
         e->excl_addr < addr + (uint64_t)bytes)
         e->excl_valid = 0;
     if (addr + bytes > e->memsz) { e->last_err = ARMEMU_ERR_MEM_FAULT; e->fault_addr = addr; return -1; }
+    if (bytes == 8) { __builtin_memcpy(e->mem + addr, &val, 8); goto wr_done; }
+    if (bytes == 4) { uint32_t v = (uint32_t)val; __builtin_memcpy(e->mem + addr, &v, 4); goto wr_done; }
+    if (bytes == 2) { uint16_t v = (uint16_t)val; __builtin_memcpy(e->mem + addr, &v, 2); goto wr_done; }
+    if (bytes == 1) { e->mem[addr] = (uint8_t)val; goto wr_done; }
     for (int i = 0; i < bytes; i++) e->mem[addr + i] = (uint8_t)(val >> (8 * i));
+wr_done:
     /* 波6 SMC：写命中已翻译物理页 -> 整体失效（含跳板/槽位复位）
      * 波7d：写命中页表页（翻译时收集）同样整体失效——PTE 变更必须
      * 使所有依赖该映射的翻译块作废，否则会执行旧字节/旧目标。 */
@@ -4464,7 +4688,24 @@ static int neon_exec(emu64 *e, uint32_t w, uint64_t next) {
 }
 
 /* 统一入口：标量 FP → NEON/CSEL；均未认领返回 -2。 */
+static int wave7a_claim(uint32_t insn);
+/* 波36：FP/NEON 归属判定每条指令都跑两套完整解码链（gprof 实测占 ~20%），
+ * 而实际命中只发生在少量指令上。按 insn 字缓存判定结果（纯函数，单例安全），
+ * 未命中者一次哈希查表即回原整数分派，语义不变。 */
+#define FPDC_SIZE 65536
+static struct { uint32_t key; int8_t claim; } g_fpdc[FPDC_SIZE];
+static int wave7a_claimed(uint32_t insn) {
+    unsigned hi = (unsigned)((insn * 0x9E3779B1u) >> 16);
+    int cl = (g_fpdc[hi].key == insn) ? g_fpdc[hi].claim : -1;
+    if (cl < 0) {
+        cl = wave7a_claim(insn) ? 1 : 0;
+        g_fpdc[hi].key = insn;
+        g_fpdc[hi].claim = (int8_t)cl;
+    }
+    return cl;
+}
 static int wave7a_exec(emu64 *e, uint32_t insn, uint64_t next) {
+    if (!wave7a_claimed(insn)) return -2;
     int rc = fp_scalar_exec(e, insn, next);
     if (rc == -2) rc = neon_exec(e, insn, next);
     /* JIT helper 契约：失败必须置故障位，否则宿主会把未写 pc 的
@@ -5562,15 +5803,6 @@ static int step(emu64 *e) {
                     (unsigned long long)e->x[25]);
         n_bprmp++;
     }
-    /* r26：EL0 用户 VA 翻译失败 → 注入同步异常（内核按需分页后 ERET 回来），
-     * 不得走 legacy 恒等回落（那会读到全 0 当指令执行）。 */
-    if ((e->sctlr_el1 & 1) && (e->el & 3) == 0) {
-        uint64_t fpa;
-        if (mmu_walk(e, e->pc, &fpa) != 0) {
-            take_sync_abort(e, e->pc, 0, 0x20, 0x5);   /* 指令中止 */
-            return -1;   /* emu64_run 见 exc_injected 从异常向量续跑 */
-        }
-    }
     /* 波5 JIT-01：MMU 关闭（绝大多数基准/boot 早段）时内联恒等翻译，
      * 省掉 mmu_boot_translate 调用与逐字节取指循环。语义与
      * mmu_boot_translate 的非 MMU 分支逐条一致（内核线性映射回落规则）。 */
@@ -5584,7 +5816,19 @@ static int step(emu64 *e) {
                 pa &= 0x7FFFFFFFull;
         }
     } else {
-        pa = mmu_boot_translate(e, e->pc);
+        struct mmu_walk_info fwi;
+#ifdef ARMEMU_MMU_STATS
+        e->n_fetch_walk++;
+#endif
+        if (mmu_walk_cached(e, e->pc, &fwi) == 0) {
+            pa = fwi.pa;
+        } else if ((e->el & 3) == 0) {
+            /* r26：EL0 用户 VA 翻译失败 → 注入同步异常（不得 legacy 回落） */
+            take_sync_abort(e, e->pc, 0, 0x20, 0x5);   /* 指令中止 */
+            return -1;   /* emu64_run 见 exc_injected 从异常向量续跑 */
+        } else {
+            pa = mmu_legacy_translate(e, e->pc);
+        }
     }
     if (pa + 4 > e->memsz) {
         e->last_err = ARMEMU_ERR_FETCH_FAULT;
@@ -5601,7 +5845,7 @@ static int step(emu64 *e) {
     /* 波7a：标量 FP / 关键 NEON / CSEL 由共享语义层接管；返回 -2 才走原分派。
      * helper 成功写 e->pc=next；失败保持现场（last_err 已置），与既有
      * 解释器「返回 -1」约定一致。 */
-    {
+    if (wave7a_claimed(insn)) {
         int wr = wave7a_exec(e, insn, next);
         if (wr != -2)
             return (wr == 0 || wr == 2) ? 0 : -1;
@@ -5901,10 +6145,7 @@ static int step(emu64 *e) {
             e->nzcv = (rd_r(e, rt) >> 28) & 0xF;
             e->pc = next; return 0;
         }
-        int found = -1;
-        for (int i = 0; i < e->nsysregs; i++)
-            if ((e->sysregs[i].mrs_pat & 0xFFFFFFE0u) == pat ||
-                (e->sysregs[i].msr_pat & 0xFFFFFFE0u) == pat) { found = i; break; }
+        int found = sysreg_find(e, pat);
         if (found < 0) {
             /* r24 兜底：未注册系统寄存器不再停机——MRS 读 0（特性不存在），
              * MSR 写忽略。内核启动路径会探测大量 PMU/debug/勘误寄存器，
@@ -5965,10 +6206,21 @@ static int step(emu64 *e) {
             /* 波7d：MMU/页表上下文变更 -> 翻译缓存整体失效（正确优先）。
              * TTBR/SCTLR/TCR 的写入若值未变则映射语义不变，无需失效；
              * CONTEXTIDR 只影响 ASID 匹配，本模型页表遍历不使用 ASID。 */
-            if (oldv != *slot &&
+            /* 波36：只比较「真正影响翻译」的位。ARM64 Linux 把 ASID 放在
+             * TTBR0/TTBR1 的 bits[63:48]，每次上下文切换都会写不同值；本模型
+             * 遍历不使用 ASID，若不屏蔽会导致 TLB/JIT 每切换就全失效
+             * （3.5e9 步实测 epoch 4000 万）。BADDR=bits[47:12]。 */
+            int map_chg;
+            if (slot == &e->ttbr0_el1 || slot == &e->ttbr1_el1)
+                map_chg = ((oldv ^ *slot) & 0x0000FFFFFFFFF000ull) != 0;
+            else
+                map_chg = (oldv != *slot);
+            if (map_chg &&
                 (slot == &e->ttbr0_el1 || slot == &e->ttbr1_el1 ||
-                 slot == &e->sctlr_el1 || slot == &e->tcr_el1))
+                 slot == &e->sctlr_el1 || slot == &e->tcr_el1)) {
                 jit_flush_if_on(e);
+                tlb_flush(e);      /* 波36：映射上下文切换，翻译缓存失效 */
+            }
             /* r41 限容探针：盯全部 msr sp_el0 写入者与值（内核约定 EL1 期
              * SP_EL0=current 暂存、ERET 前 msr sp_el0,regs->sp 恢复）。
              * 环形留最近 4 次写入（pc,val），ERET 回 EL0 时回放。 */
@@ -8454,6 +8706,7 @@ int emu64_add_mmio(emu64 *e, uint64_t start, uint64_t end,
     if (!e || e->nregions >= ARMEMU_MAX_MMIO) return -1;
     struct armemu_mmio_region_impl *r = &e->regions[e->nregions++];
     r->start = start; r->end = end; r->rd = rd; r->wr = wr; r->user = user;
+    if (end > e->mmio_end_max) e->mmio_end_max = end;   /* 波36：RAM 快路径上界 */
     return 0;
 }
 
