@@ -3443,3 +3443,96 @@ wall 为脚本内 `emu64_run` 墙钟，cycles 为内核精确计数。
 **目标达成度**：**未越过 175s 到达 system_server/PackageManager**；已把「~175s
 zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出下一波可直接执行的
 隔离方案。**不宣称**已进入 system_server。
+
+## 39. 波39：隔离并修复 zygote `parseInt("1")` NumberFormatException（SDIV W 符号扩展）
+
+> 日期：2026-12-22。基线 HEAD=09a8589（工作区改动，未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳。不改 GSI `system.img`。
+
+### 39.1 结论（先定性）
+
+- **【实测】确定性 ISA 缺陷，已定位并修复**：`SDIV Wd,Wn,Wm` 实现把两个 32 位操作数
+  **零扩展**为 64 位后做有符号除法；ARM 语义要求对 W 形**符号扩展**。第一现场在
+  AOT `java.lang.Integer.parseInt(String,int)` 的 `sdiv w24,w3,w2`
+  （`w3=limit=-2147483647=0x80000001`，`w2=radix=10`）：模拟器得
+  **`w24=+214748364`（0x0CCCCCCC）**，正确为 **`-214748364`（0xF3333334）**。
+  下一句 `cmp w25,w24; b.lt`（`result < multmin` 溢出预检）首迭代即成立，跳入
+  `NumberFormatException.forInputString(s,10)` → 抛出
+  `For input string: "1"`。**与 ART/BouncyCastle 上下文无关**：裸机执行从
+  `boot.oat` 抽取的原始 AOT 字节即可复现（`build/w39/parseint_aot.py`）。
+- **【实测】修复后同一字节序列返回正确值**：`"1"→1`、`"123"→123`、`"-5"→-5`、
+  `"2147483647"→INT_MAX`，且 UTF-16 / Latin-1 两种内联 String 表示均如此；
+  与 Unicorn 逐指令一致（`build/w39/parseint-aot.log`）。修复前同样矩阵全部
+  在 throw 分支 fault（`build/w39/sdiv-prefix-vs-fixed.log`）。回归 `make check`/
+  `boottest`/`android_check`/`stress` 全 RC=0，Debian 基线 sha 不变（见 39.4）。
+- **【实测】修复前证据**：`build/w39/libarmemu-prefix.so`（`git archive HEAD` 重建）
+  执行同一 AOT 序列 → `x24=214748364`、PC 进入 throw 分支；修复版
+  → `x24=0xF3333334`、返回 1（`build/w39/sdiv-prefix-vs-fixed.log`）。
+
+### 39.2 逐层定位（排除项与第一现场）
+
+| 层 | 结论 | 证据 |
+|---|---|---|
+| ①字符串/常量数据被读错 | **排除** | 异常消息正确打印 `"1"`；DEX/AOT 反汇编确认 `Integer.parseInt` 读 `count@(s+8)`、数据 `@(s+0x10)`，逻辑正确（`build/w39/dexread.py` 对 core-oj/core-libart/bouncycastle classes.dex 解析） |
+| ②某条指令语义错 | **命中：SDIV W** | 单步 AOT parseInt：`sdiv w24,w3,w2` 后 `w24=0x0CCCCCCC`；Unicorn 同码 `0xF3333334`（`build/w39/sdiv-first-site.log`，修复后；修复前值见 39.1） |
+| ③解释器分派/寄存器状态错 | **排除** | 裸机不经 ART 分派也复现；修复后在模拟器和 Unicorn 均返回 1 |
+| ④ART/Dex 加载数据损坏 | **排除** | 同一 `boot.oat` 字节在 Unicorn 下行为正确；仅模拟器结果不同 |
+
+第一现场指令与操作数（修复前，模拟器；`build/w39/sdiv-prefix-vs-fixed.log`）：
+`1fc25c: sdiv w24,w3,w2`，`w3=0x80000001(-2147483647)`，`w2=0xa`，
+模拟器 `w24=0x0ccccccc`；随后 `1fc2b0 cmp w25,w24; 1fc2b4 b.lt throw` 命中。
+
+### 39.3 修复与单测
+
+- `core/arm64.c` UDIV/SDIV 块（DISP_61）：SDIV 分支按 `is64` 区分——W 形用
+  `(int32_t)a / (int32_t)b`，X 形用 `(int64_t)a / (int64_t)b`；并显式收口
+  `INT_MIN / -1 == INT_MIN`（C 有符号除法上溢是 UB）。热路径只增加常数次判断，
+  非 SDIV 指令逐字节不变。
+- **双向单测**：
+  - `tests/test_core.c::test_sdiv_w_sign`：W 形四方向（负/正/双负/INT_MIN÷-1）
+    + X 形对照，期望值即架构语义；随 `make check` 执行。
+  - `tools/sdiv_w_unicorn_diff.py`：模拟器 vs Unicorn 矩阵 5/5 PASS
+    （`build/w39/sdiv-unicorn.log`），含 `INT_MIN/-1`。
+  - `build/w39/parseint_aot.py`：抽取 `boot.oat` 中
+    `java.lang.Integer.parseInt(String,int)`（VA 0x1fc160，长 0x350）与
+    `Character.digit(int,int)`（VA 0x158740，长 0xC0）原始机器码，重定位
+    digit 间接调用为字面量直载，伪造内联 String/TLS，裸机执行：修复前
+   全部用例进 throw、修复后 `"1"→1 / "123"→123 / "-5"→-5 /
+   "2147483647"→INT_MAX`（两种 String 表示），且与 Unicorn 一致
+   （`build/w39/parseint-aot.log`）。
+
+### 39.4 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含新增 `test_sdiv_w_sign`）；asm **53/53**；fpvec **1435/1435**；SELFTEST/ANDROID BOOTIMG PASS；memguard failures=0 | `build/w39/reg-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w39/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w39/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | PASS | `build/w39/reg-stress.log` |
+| Debian `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914…d04f0`，与 w33/w36/w37/w38 基线**完全相同** | `build/w39/reg-debian.log` |
+
+### 39.5 推进（zygote 越过该异常）——本轮**受负载阻塞，未取到**
+
+- 【实测】尝试长跑复验：`build/w39/run_w39a.sh`（复用 w38d vendor 镜像与
+  console 通道，`--jit 0 --max 9.9e9`，`--tee build/w39/long-j0-w39a.tee`）。
+  共享容器负载从 load≈24 升至 37，模拟器仅得 ~15–20% CPU：guest 从 0 推进到
+  **91.7s 用了约 33min wall**（~4.5s guest / 2min），而 preloadClasses 失败点
+  在 ~157s（§38）。按此速率还需 ~30min，且会继续拖累共享容器，故主动中止
+  （保留 `long-j0-w39a.partial.tee`，末行 `[91.730780]`）。**不宣称已越过。**
+- 【推断】修复的确定性已由裸机 AOT 字节序列对拍闭环（39.1/39.3）：失败指令
+  `sdiv w24,w3,w2` 修复后语义正确，`Integer.parseInt` 成功路径返回正确值；
+  zygote 在该点没有其它已知阻塞（同链下游异常未出现）。但**运行期端到端仍是
+  【未核验】**。
+- 下一实验设计：在低负载窗口（load<10）重跑同一脚本；或把 `--max` 提到
+  刚好越过 157s 后即停（tee 监控 `Preload done`/`system_server`）；若仍超时，
+  用 guest 侧 `/proc/self/maps`+boot.oat 哈希排除加载期数据损坏（本波已排除
+  指令/数据层，优先级低）。
+
+### 39.6 风险与欠账
+
+- **风险**：本次修复只覆盖 SDIV 的 W 形符号语义；`UDIV`/其它 W 形有符号运算
+  （如 SMULH 仅 X 形存在）未发现同类问题，但建议后续对 W 形有符号指令做一轮
+  矩阵扫描（本次未做全量审计）。
+- **二次非必现 ABORT**（console.encoding NoSuchMethodError，§38）与
+  Jit thread pool SIGSEGV（VM 关停并发）不在本波范围，修复后仍需低负载复跑统计。
+- **欠账**：停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。

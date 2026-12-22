@@ -8443,7 +8443,24 @@ static int step(emu64 *e) {
         uint64_t res = 0;
         if (b != 0) {
             if (sub_op == 2)      res = a / b;                          /* UDIV */
-            else if (sub_op == 3) res = (uint64_t)((int64_t)a / (int64_t)b); /* SDIV */
+            /* SDIV：W 形必须把两个 32 位操作数**符号扩展**后再相除。
+             * 波39 L4b 实测：`mov w3,#-0x7fffffff` 得 0x80000001，旧实现
+             * 零扩展为 +2147483649，`sdiv w24,w3,w2` 得 +214748364（应为
+             * -214748364），使 Integer.parseInt 的溢出预检 `result < multmin`
+             * 首迭代即成立 → 对 "1" 抛 NumberFormatException（zygote preload
+             * BouncyCastle 死因为此）。商向零截断；INT_MIN/-1 按 ARM 语义
+             * 得 INT_MIN（C 中有符号除法上溢是 UB，须显式收口）。 */
+            else if (sub_op == 3) {
+                if (is64) {
+                    int64_t ia = (int64_t)a, ib = (int64_t)b;
+                    res = (ia == INT64_MIN && ib == -1)
+                              ? (uint64_t)INT64_MIN : (uint64_t)(ia / ib);
+                } else {
+                    int32_t ia = (int32_t)a, ib = (int32_t)b;
+                    int32_t q = (ia == INT32_MIN && ib == -1) ? INT32_MIN : ia / ib;
+                    res = (uint64_t)(int64_t)q;
+                }
+            }
             else { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
         }
         rd_w(e, rd, is64 ? res : (res & 0xFFFFFFFFu));

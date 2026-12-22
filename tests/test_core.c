@@ -52,6 +52,13 @@ static uint32_t subs_reg(int sf, int rd, int rn, int rm) {
 }
 static uint32_t mul_x(int rd, int rn, int rm) { return 0x9B007C00u | (rm << 16) | (rn << 5) | rd; }
 static uint32_t udiv_x(int rd, int rn, int rm) { return 0x9AC00800u | (rm << 16) | (rn << 5) | rd; }
+/* SDIV：sf=0 W 形、sf=1 X 形；波39 修复 W 形 32 位操作数符号扩展 */
+static uint32_t sdiv(int sf, int rd, int rn, int rm) {
+    return (sf ? 0x9AC00C00u : 0x1AC00C00u) | (rm << 16) | (rn << 5) | rd;
+}
+static uint32_t movn(int sf, int rd, uint32_t imm16, int hw) {
+    return (sf ? 0x92800000u : 0x12800000u) | (hw << 21) | (imm16 << 5) | rd;
+}
 static uint32_t bl_off(int off_insns) { return 0x94000000u | (uint32_t)(off_insns & 0x3FFFFFF); }
 static uint32_t b_cond(int cond, int off_insns) {
     return 0x54000000u | ((uint32_t)(off_insns & 0x7FFFF) << 5) | cond;
@@ -707,6 +714,41 @@ static void test_ldp_adrp(void) {
     CHECK(emu64_reg(e, 10) == 0x10008u, "ldp post-index 更新基址");
     CHECK(emu64_reg(e, 8) == 0x2000u, "adrp 页计算");
     CHECK(emu64_reg(e, 9) == (uint64_t)(ENTRY + 0x10), "adr PC 相对");
+    emu64_free(e);
+}
+
+/* ---------- 波39：SDIV W 形符号扩展（parseInt("1") NumberFormatException 根因） ----------
+ * zygote preloadClasses 期 Integer.parseInt 的 AOT 代码用
+ * `limit = -2147483647; multmin = limit / radix`；旧实现把 W 操作数零扩展，
+ * multmin 变正，溢出预检首迭代成立 → 对 "1" 抛 NumberFormatException。
+ * 本测试以 ARM 语义（商向零截断、INT_MIN/-1=INT_MIN）锁定四个方向。 */
+static void test_sdiv_w_sign(void) {
+    printf("== test_sdiv_w_sign\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(0, 1, 1, 0));            /* w1 = 1 */
+    emit(&p, movk(0, 1, 0x8000, 1));       /* w1 = 0x80000001 (-2147483647) */
+    emit(&p, movz(0, 2, 10, 0));           /* w2 = 10 */
+    emit(&p, sdiv(0, 20, 1, 2));           /* w20 = -214748364 */
+    emit(&p, movz(0, 3, 7, 0));
+    emit(&p, movn(0, 4, 1, 0));            /* w4 = -2 */
+    emit(&p, sdiv(0, 21, 3, 4));           /* w21 = -3 */
+    emit(&p, movn(0, 6, 6, 0));            /* w6 = -7 */
+    emit(&p, sdiv(0, 22, 6, 4));           /* w22 = 3 */
+    emit(&p, movz(0, 1, 0, 0));            /* w1 = 0 */
+    emit(&p, movk(0, 1, 0x8000, 1));       /* w1 = 0x80000000 (INT_MIN) */
+    emit(&p, movn(0, 8, 0, 0));            /* w8 = -1 */
+    emit(&p, sdiv(0, 23, 1, 8));           /* w23 = INT_MIN（上溢收口） */
+    emit(&p, movn(1, 10, 9, 0));           /* x10 = -10 */
+    emit(&p, movz(1, 11, 3, 0));           /* x11 = 3 */
+    emit(&p, sdiv(1, 24, 10, 11));         /* x24 = -3 */
+    emit_exit(&p);
+    run_prog(e, &p, 0);
+    CHECK(emu64_reg(e, 20) == 0xF3333334ull, "sdiv w: -2147483647/10 = -214748364（W 符号扩展）");
+    CHECK(emu64_reg(e, 21) == 0xFFFFFFFDull, "sdiv w: 7/(-2) = -3");
+    CHECK(emu64_reg(e, 22) == 3ull, "sdiv w: (-7)/(-2) = 3");
+    CHECK(emu64_reg(e, 23) == 0x80000000ull, "sdiv w: INT_MIN/(-1) = INT_MIN");
+    CHECK(emu64_reg(e, 24) == (uint64_t)-3, "sdiv x: (-10)/3 = -3");
     emu64_free(e);
 }
 
@@ -7495,6 +7537,7 @@ int main(void) {
     test_logic();
     test_memory();
     test_ldp_adrp();
+    test_sdiv_w_sign();
     test_call_branch();
     test_semihost();
     test_sysreg();

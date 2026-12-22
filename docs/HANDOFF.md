@@ -1265,3 +1265,31 @@
   缺口。**未越过 175s，未宣称进入 system_server。**
 - **欠账**：隔离实验本轮因共享容器负载（load avg 20–29，模拟器仅 ~15–20% CPU）
   未跑完；停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。
+
+## 29. 波39：修复 zygote parseInt("1") NumberFormatException——SDIV W 符号扩展（2026-12-22）
+
+- **根因（实测，确定性 ISA 缺陷）**：`core/arm64.c` 的 `SDIV Wd,Wn,Wm` 把两个
+  32 位操作数零扩展为 64 位再做有符号除法；ARM 语义要求符号扩展。第一现场＝AOT
+  `java.lang.Integer.parseInt(String,int)` 的 `sdiv w24,w3,w2`
+  （`-2147483647 / 10`）：模拟器得 `+214748364`，正确 `-214748364`；后续溢出预检
+  `result < multmin` 首迭代成立 → 对 `"1"` 抛 `NumberFormatException`，导致
+  zygote preloadClasses 期 BouncyCastle `<clinit>` 致命异常、VM 关停（§38 死因）。
+- **定位方式（实测）**：从 GSI `system.img` 经 `/system/system_ext/apex/com.android.art`
+  取 `boot.oat`，用 `.gnu_debugdata`（xz）解出符号表，capstone 反汇编实际执行的
+  AOT 代码；抽取 parseInt+digit 原始机器码裸机运行（伪造内联 String/TLS），
+  模拟器 vs Unicorn 逐指令对拍，锁定 `sdiv` 后 `b.lt` 分歧。与 ART/Dex 数据无关
+  （Unicorn 同字节正确、消息正常打印 "1"）。
+- **修复（已改 `core/arm64.c`）**：SDIV 按 `is64` 区分 W/X 符号扩展，并收口
+  `INT_MIN/-1==INT_MIN`。修复前 `git archive HEAD` 重建库 → 同一 AOT 序列
+  `x24=214748364` 进 throw；修复版 `x24=0xF3333334` 返回 1（`sdiv-prefix-vs-fixed.log`）。
+- **测试**：`tests/test_core.c::test_sdiv_w_sign`（W 四方向+X）；
+  `tools/sdiv_w_unicorn_diff.py`（模拟器 vs Unicorn 5/5）；AOT 序列对拍
+  （`build/w39/parseint-aot.log`）。回归：make check/boottest/android_check/stress
+  全 RC=0（asm 53/53、fpvec 1435/1435），Debian sha `1a298914…d04f0` 同基线。
+  日志 `build/w39/reg-*`、`rc.txt`。
+- **下一阻塞（实测）**：zygote 长跑复验受共享容器负载阻塞——`build/w39/run_w39a.sh`
+  在 load 24→37 下 guest 仅推进到 **91.7s/≈33min wall**，而失败点在 ~157s；
+  主动中止（`long-j0-w39a.partial.tee`），**未取到 preload 越过的端到端证据，不宣称**
+  （指令级/AOT 字节级已闭环，见上）。下一实验＝低负载窗口（load<10）重跑同脚本。
+  次要非必现 ABORT/Jit-thread-pool SIGSEGV 仍待低负载统计。
+- **欠账**：未改 GSI `system.img`、未 git commit/push；W 形有符号指令未做全量审计。
