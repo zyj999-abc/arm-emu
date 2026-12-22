@@ -3536,3 +3536,114 @@ zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出�
 - **二次非必现 ABORT**（console.encoding NoSuchMethodError，§38）与
   Jit thread pool SIGSEGV（VM 关停并发）不在本波范围，修复后仍需低负载复跑统计。
 - **欠账**：停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。
+
+## 40. 波40：W 形有符号指令全量审计（Unicorn 金标）与两处确定性缺陷
+
+> 日期：2026-12-22。基线 HEAD=40a54a7（工作区改动，未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成运行期实证。不改 GSI `system.img`。
+
+### 40.1 结论（先定性）
+
+- **【实测】以 Unicorn 2.1.4 为唯一金标（本机无 QEMU），对 86 个 W/X 指令族做随机差分扫描**：
+  每族 directed 边界 + 200 随机操作数（种子 4040），共 **17246 例**，比较 X0–X30、
+  NZCV（经架构级 `MSR NZCV`/`MRS NZCV` 注入与读回）、PC。首轮命中 **2 处确定性
+  ISA 缺陷**，修复后 **17246/17246 全部一致**（`build/w40/audit_w_signed_r200.log`）。
+- **缺陷①：`SMSUBL/UMSUBL` 缺减法**——`core/arm64.c` DISP_57（SMADDL/UMADDL 块）
+  只实现加，忽略 bit15 的 SUB 变体，把 `smsubl xd,wn,wm,xa` 当 `smaddl` 执行。
+  修复前审计：`smsubl_w 17/20`、`umsubl_w 20/20` 与 Unicorn 分歧（`build/w40/smoke.log`）。
+- **缺陷②：`ADDS/SUBS W` 扩展寄存器形式的 C/V 标志**——UXTX/SXTX 扩展源是 64 位值，
+  旧实现用未截断的操作数求 bit32；ARM 语义下 W 形标志由 32 位加法产生。
+  典型：`adds w20,w3,w2,sxtx#1`（w3=0xB6B250AB、w2=0xB2EA14AE）模拟器 NZCV=0，
+  Unicorn NZCV=0x2（C=1）。修复前审计：`adds_ext_w 13/30`、`subs_ext_w 6/31` 分歧。
+- **【实测】排除误判**：可变移位 `LSLV/LSRV/ASRV/RORV` 因编码空间与 SDIV/UDIV 相邻
+  曾被怀疑未实现，实测由 DISP_55 正确处理，0 分歧；`MOVZ/MOVK/MOVN W`、`CMP/CMN/TST`、
+  `SBFM/UBFM/BFM`、`EXTR`、`MUL/MNEG`、`ADC/SBC/ADCS/SBCS` 全族 0 分歧。
+- **【实测】两个早期异常定性**：
+  - `console.encoding` ABORT 仅 w38c 出现 1 次（NoSuchMethodError 计数 1/12 个 tee；
+    后续 w38d/e/f 未复现，但 vendor 镜像不同，非严格同配置）；ART 自身类转储
+    证明 `java.io.Console.encoding()` 存在于 direct methods，失败点在 JNI
+    RegisterNatives/GetMethodID 内部查找，**判定为非必现启动期时序/状态相关，现有证据
+    不足以归因到某个确定性 ISA 缺陷**（详见 40.5）。
+  - `Jit thread pool` SIGSEGV 在 w38d/e/f 均于 primary fatal 后 2–3s、进程主线程已改名
+    `Shutdown thread` 的关停期复现（fault addr 分别 0x726da690/0x6b16005f/0x6b1d007f，
+    SEGV_ACCERR/MAPERR），栈为 `ZygoteVerificationTask::Run→VerifyClass→DefineClass→
+    LinkMethods`；**判定为关停并发竞态（secondary）**，随 SDIV 修复使 primary 消失后
+    应不再发生，待低负载复跑确认。
+- **【未核验】preload 越过**：共享容器 load 持续 26–56（4 核，最高 14x），本轮**未跑
+  zygote 长跑**；已布防 watcher（load<12 且无其它长跑时自动执行 `run_w40_zygote.sh`）。
+  沿用 w39 的 partial 证据仅到 guest 91.7s（失败点 ~157s），**不宣称越过**。
+
+### 40.2 审计方法与保真度
+
+- 工具：`tools/w_signed_diff.py`（新增）。运行：
+  `python3 tools/w_signed_diff.py --rounds 200 --seed 4040`
+  → `build/w40/audit_w_signed_r200.log`。
+- 覆盖族（86 = 43 族 × W/X）：SDIV/UDIV；ADD/SUB 三式（寄存器移位/立即数/扩展寄存器）
+  ×{无 flags, ADDS/SUBS}；ADC/SBC/ADCS/SBCS；MUL/MNEG；SMULL/UMULL/SMADDL/UMADDL/
+  SMSUBL/UMSUBL；LSLV/LSRV/ASRV/RORV；SBFM/UBFM/BFM（含 ASR/LSR 别名）；EXTR；
+  CMP/CMN（寄存器/立即数）；TST（寄存器/立即数）；MOVZ/MOVK/MOVN。
+- 编码保真度：**64/64 编码器自检**与 `clang --target=aarch64-linux-gnu` 汇编产物
+  逐字一致（`build/w40_enc.S/o`）； Unicorn 侧仅用官方 2.x 解释器。
+- 合法域约束（避免把 ARM UNDEFINED 当缺陷）：W 形移位 imm6<32、扩展 imm3≤4、
+  MOVZ/MOVN hw∈{0,1}、位域 imr/imms<宽度、TST 立即数经 DecodeBitMasks 合法域生成；
+  越界编码 Unicorn 抛 `UC_ERR_EXCEPTION`，不作为差分用例。
+- 差分比较：X0–X30 全等 + NZCV nibble 相等 + PC 相等；操作数注入走
+  `emu64_set_reg`/Unicorn `reg_write`，标志注入走 MSR/MRS（规避两侧标志寄存器表示差异）。
+- 第二种子复核：`--seed 12345 --rounds 100` → **8646/8646 一致**
+  （`build/w40/audit_w_signed_seed12345.log`）。
+
+### 40.3 差异清单与修复
+
+| # | 缺陷 | 证据（修复前） | 修复 | 修复后 |
+|---|---|---|---|---|
+| ① | DISP_57 忽略 bit15，`SMSUBL/UMSUBL` 当加执行 | `smsubl_w 17/20`、`umsubl_w 20/20` 分歧（word 如 `0x9B239034`） | `prod` 按 bit23 选符号，bit15 决定 ±，`res=ra±prod` | 全族 0 分歧 |
+| ② | W 形 ADD/SUB 扩展寄存器形式用未截断 64 位 b 算 C/V | `adds_ext_w 13/30`、`subs_ext_w 6/31`；`adds w,sxtx#1` emu NZCV=0 vs uc 0x2 | `if(!is64) b &= 0xFFFFFFFF`（扩展+移位后截断） | 全族 0 分歧 |
+
+### 40.4 双向单测（tests/test_core.c，随 make check）
+
+- `test_maddl_sub_variants`：同一组 w1=-1、w2=2、x3=1 下对照
+  `smsubl=3`、`smaddl=-1`、`umsubl=0xFFFFFFFE00000003`、`umaddl=0x1FFFFFFFF`
+  （ADD/SUB 两向，防止再退化成单边）。
+- `test_adds_ext_w_flags`：`adds w20,w3,w2,sxtx#1` → res=0x1C867A07、NZCV=C(0x2)；
+  `subs w21,w3,w2,sxtx#1` → res=0x50DE274F、NZCV=C|V(0x3)（结果与标志双查）。
+
+### 40.5 两个早期异常定性（证据）
+
+- **console.encoding ABORT**（w38c.tee L1985–2083）：JNI_OnLoad→jniRegisterNativeMethods
+  注册 `java.io.Console.encoding()` 抛 `NoSuchMethodError` → `AssertNoPendingException`
+  → `Runtime::Abort`。**反证**：紧邻的 ART 类转储列出
+  `8: java.lang.String java.io.Console.encoding()`（方法存在）；w38d/e/f 同二进制
+  同配置未复现（grep 计数 1/12 个 tee）。→ **非必现、启动期时序/状态相关**；
+  若低负载复跑复现，用 `ARMEMU_TRACE_PROC=app_process` + FindClass 现场定位。
+- **Jit thread pool SIGSEGV**（w38d L2573/L2790–2810、e L2586、f L2765）：均在
+  `System zygote died with fatal exception` 后 2–3s，`pid 196 (Shutdown thread)` 状态；
+  tombstone 栈 `LinkMethods←LinkClass←DefineClass←FindClass←ComputeClassStatus←
+  VerifyClass←ZygoteVerificationTask::Run`，SEGV_ACCERR/MAPERR。→ **primary fatal 的
+  关停并发 secondary**，非独立确定性缺陷；SDIV 修复后 primary 消失，预期不再触发。
+
+### 40.6 低负载复验状态
+
+- 【实测】本轮 load 1min 在 26–56 间波动，全程未低于阈值 12；未执行 `run_w40_zygote.sh`。
+- 【实测】布防：`build/w40/watch_low_load.sh`（每 60s 轮询 `/proc/loadavg`，
+  load1<12 且无 `boot_run.py`/`boot_android_run.py` 在跑时自动启动，
+  日志 `build/w40/watch_low_load.log`、`run_w40_zygote.stdout`）。
+- 【未核验】guest 是否越过 ~157s preload 失败点、cycles/guest 时间、system_server/
+  PackageManager 方向进展——**本轮均未取得，不宣称**。
+
+### 40.7 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含两个新测）；asm 53/53；fpvec 1435/1435；enc 53/53；SELFTEST/ANDROID BOOTIMG PASS；memguard/virtio failures=0 | `build/w40/reg-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w40/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS | `build/w40/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | PASS | `build/w40/reg-stress.log` |
+| Debian `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`（cycles=1,999,999,790，wall 658.3s），与 w33/w36/w37/w38/w39 基线**完全相同** | `build/w40/reg-debian.log` |
+| W 形审计 | 0 | 17246/17246 一致；enc-selftest 64/64 | `build/w40/audit_w_signed_r200.log` |
+
+### 40.8 风险与欠账
+
+- **风险**：Unicorn 为本机唯一金标（无 QEMU），且只覆盖整数 ALU 合法域；异常两个
+  runtime 问题与 W 形缺陷的因果关系未证（可能同为更底层数据破坏的症状，也可能无关）。
+- **欠账**：preload 端到端复验受负载阻塞；`watch_low_load.sh` 触发后需补 cycles/
+  guest 时间与 system_server 方向证据；未改 GSI `system.img`、未 git commit/push。

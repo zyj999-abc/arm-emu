@@ -752,6 +752,71 @@ static void test_sdiv_w_sign(void) {
     emu64_free(e);
 }
 
+/* ---------- 波40：SMSUBL/UMSUBL 减法语义（DISP_57 曾忽略 bit15） ----------
+ * SMADDL/UMADDL 块旧实现只做加法，把 bit15=1 的 SUB 变体也当加执行；
+ * tools/w_signed_diff.py 与 Unicorn 差分命中。此处 ADD/SUB 两向对照。 */
+static void test_maddl_sub_variants(void) {
+    printf("== test_maddl_sub_variants\n");
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(0, 1, 0xFFFF, 0));
+    emit(&p, movk(0, 1, 0xFFFF, 1));       /* w1 = -1 */
+    emit(&p, movz(0, 2, 2, 0));            /* w2 = 2 */
+    emit(&p, movz(1, 3, 1, 0));            /* x3 = 1 */
+    /* smsubl x20,w1,w2,x3 = 1 - (-1*2) = 3 */
+    emit(&p, 0x9B208000u | (3u << 10) | (2u << 16) | (1u << 5) | 20);
+    /* smaddl x21,w1,w2,x3 = 1 + (-1*2) = -1 */
+    emit(&p, 0x9B200000u | (3u << 10) | (2u << 16) | (1u << 5) | 21);
+    /* umsubl x22,w1,w2,x3 = 1 - (0xFFFFFFFF*2) = 0xFFFFFFFE00000003 */
+    emit(&p, 0x9BA08000u | (3u << 10) | (2u << 16) | (1u << 5) | 22);
+    /* umaddl x23,w1,w2,x3 = 1 + 0x1FFFFFFFE = 0x1FFFFFFFF */
+    emit(&p, 0x9BA00000u | (3u << 10) | (2u << 16) | (1u << 5) | 23);
+    emit_exit(&p);
+    run_prog(e, &p, 0);
+    CHECK(emu64_reg(e, 20) == 3ull, "smsubl: 1 - (-1*2) = 3");
+    CHECK(emu64_reg(e, 21) == (uint64_t)-1, "smaddl: 1 + (-1*2) = -1");
+    CHECK(emu64_reg(e, 22) == 0xFFFFFFFE00000003ull,
+          "umsubl: 1 - (0xFFFFFFFF*2) 无符号乘积取减");
+    CHECK(emu64_reg(e, 23) == 0x1FFFFFFFFull, "umaddl: 1 + (0xFFFFFFFF*2)");
+    emu64_free(e);
+}
+
+/* ---------- 波40：W 形扩展寄存器 ADD/SUB 的 C/V 标志 ----------
+ * 扩展源（UXTX/SXTX）为 64 位值，但 ADDS/SUBS W 的标志由 32 位加法产生；
+ * 旧实现用未截断的 64 位操作数求 bit32，`adds w20,w3,w2,sxtx#1`
+ * （w3=0xB6B250AB, w2=0xB2EA14AE）C/V 与 Unicorn 分歧。 */
+static void test_adds_ext_w_flags(void) {
+    printf("== test_adds_ext_w_flags\n");
+    emu64 *e = mk();
+    /* ADDS W：期望 res=0x1C867A07，NZCV=C(0x2) */
+    prog p = {0};
+    emit(&p, movz(0, 3, 0x50AB, 0));
+    emit(&p, movk(0, 3, 0xB6B2, 1));       /* w3 = 0xB6B250AB */
+    emit(&p, movz(0, 2, 0x14AE, 0));
+    emit(&p, movk(0, 2, 0xB2EA, 1));       /* w2 = 0xB2EA14AE */
+    emit(&p, 0x2B200000u | (7u << 13) | (1u << 10) | (2u << 16) |
+              (3u << 5) | 20);            /* adds w20,w3,w2,sxtx #1 */
+    emit(&p, 0xD53B421Eu);                /* mrs x30,nzcv */
+    emit_exit(&p);
+    run_prog(e, &p, 0);
+    CHECK(emu64_reg(e, 20) == 0x1C867A07ull, "adds w,sxtx#1 结果低 32 位");
+    CHECK(emu64_reg(e, 30) == 0x20000000ull, "adds w,sxtx#1 NZCV=C");
+    /* SUBS W：期望 res=0x50DE274F，NZCV=C|V(0x3) */
+    prog q = {0};
+    emit(&q, movz(0, 3, 0x50AB, 0));
+    emit(&q, movk(0, 3, 0xB6B2, 1));
+    emit(&q, movz(0, 2, 0x14AE, 0));
+    emit(&q, movk(0, 2, 0xB2EA, 1));
+    emit(&q, 0x6B200000u | (7u << 13) | (1u << 10) | (2u << 16) |
+              (3u << 5) | 21);            /* subs w21,w3,w2,sxtx #1 */
+    emit(&q, 0xD53B421Eu);
+    emit_exit(&q);
+    run_prog(e, &q, 0);
+    CHECK(emu64_reg(e, 21) == 0x50DE274Full, "subs w,sxtx#1 结果低 32 位");
+    CHECK(emu64_reg(e, 30) == 0x30000000ull, "subs w,sxtx#1 NZCV=C|V");
+    emu64_free(e);
+}
+
 /* ---------- 只读标识寄存器（L3.2） ---------- */
 static void test_ro_sysregs(void) {
     printf("== test_ro_sysregs\n");
@@ -7538,6 +7603,8 @@ int main(void) {
     test_memory();
     test_ldp_adrp();
     test_sdiv_w_sign();
+    test_maddl_sub_variants();
+    test_adds_ext_w_flags();
     test_call_branch();
     test_semihost();
     test_sysreg();

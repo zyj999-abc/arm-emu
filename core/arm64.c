@@ -6614,6 +6614,11 @@ static int step(emu64 *e) {
                 default: break;
             }
             b <<= imm3;
+            /* W 形的扩展源（尤其 UXTX/SXTX）虽为 64 位扩展值，但 ADDS/SUBS W
+             * 的 C/V 由 32 位加法产生：操作数须截到低 32 位再算标志。旧实现
+             * 用未截断的 64 位 b 求 bit32，`adds w20,w3,w2,sxtx#1` 等 Imm3>0
+             * 场景 C/V 与 Unicorn 分歧（波40 tools/w_signed_diff.py 实测）。 */
+            if (!is64) b &= 0xFFFFFFFFull;
         } else {
             b = do_shift(rd_r(e, rm), (insn >> 22) & 3, fld(insn, 15, 10), is64);
         }
@@ -8373,9 +8378,11 @@ static int step(emu64 *e) {
         e->pc = next; return 0;
     }
 
-    /* --- SMADDL / UMADDL（32×32→64 乘加，64 位结果；clang 实测
+    /* --- SMADDL / UMADDL / SMSUBL / UMSUBL（32×32→64 乘加，64 位结果；clang 实测
      *     smaddl x6,w20,w25,x3=0x9B390E86、umaddl x7,w20,w25,x3=0x9BB90E87；
-     *     bit23=U（无符号），内核 memblock 区间计算走 smaddl） --- */
+     *     bit23=U（无符号），bit15=1 为 SUB 变体 smsubl x20,w1,w2,x3=0x9B228C34。
+     *     旧实现只加不减，把 SMSUBL/UMSUBL 当 SMADDL/UMADDL 执行——波40 W 形审计
+     *     Unicorn 差分命中（tools/w_signed_diff.py）。 --- */
     /* SMADDL bits23-21=001、UMADDL=101：公共部分 bits22-21=01，U=bit23
      * （旧门 (insn>>21)&7==1 只匹配 SMADDL，UMADDL 漏匹配落入 MADD 块外报非法） */
     DISP_57: dc_put(insn, 57);
@@ -8383,11 +8390,11 @@ static int step(emu64 *e) {
         uint32_t rm = fld(insn, 20, 16), rn = fld(insn, 9, 5), rd = insn & 31;
         uint32_t ra = fld(insn, 14, 10);
         uint64_t a = rd_r(e, rn) & 0xFFFFFFFFu, b = rd_r(e, rm) & 0xFFFFFFFFu;
-        uint64_t res;
-        if ((insn >> 23) & 1) /* UMADDL：无符号 */
-            res = rd_r(e, ra) + a * b;
-        else                  /* SMADDL：有符号 */
-            res = rd_r(e, ra) + (uint64_t)((int64_t)(int32_t)a * (int64_t)(int32_t)b);
+        uint64_t prod = ((insn >> 23) & 1)
+            ? (a * b)                                    /* UMADDL/UMSUBL */
+            : (uint64_t)((int64_t)(int32_t)a * (int64_t)(int32_t)b); /* SMADDL/SMSUBL */
+        uint64_t res = ((insn >> 15) & 1) ? (rd_r(e, ra) - prod)
+                                          : (rd_r(e, ra) + prod);
         rd_w(e, rd, res);
         e->pc = next; return 0;
     }

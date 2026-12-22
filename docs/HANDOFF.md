@@ -1293,3 +1293,28 @@
   （指令级/AOT 字节级已闭环，见上）。下一实验＝低负载窗口（load<10）重跑同脚本。
   次要非必现 ABORT/Jit-thread-pool SIGSEGV 仍待低负载统计。
 - **欠账**：未改 GSI `system.img`、未 git commit/push；W 形有符号指令未做全量审计。
+
+## 30. 波40：W 形有符号指令全量审计（Unicorn 金标）与两处确定性缺陷（2026-12-22）
+
+- **审计（实测）**：`tools/w_signed_diff.py` 以 Unicorn 2.1.4 为金标，86 族（W/X）
+  ×（directed+200 随机）=17246 例，比较 X0–X30/NZCV/PC；编码器自检 64/64 与 clang
+  汇编一致。命令 `python3 tools/w_signed_diff.py --rounds 200 --seed 4040`
+  → `build/w40/audit_w_signed_r200.log`。修复前命中 2 处，修复后 **17246/17246 一致**。
+- **缺陷①（已修）**：`SMSUBL/UMSUBL` 缺减法——DISP_57 忽略 bit15，把 SUB 变体当
+  SMADDL/UMADDL 加执行；修复前 `smsubl_w 17/20`、`umsubl_w 20/20` 分歧。
+- **缺陷②（已修）**：`ADDS/SUBS W` 扩展寄存器形式用未截断 64 位源算 C/V；
+  `adds w20,w3,w2,sxtx#1` emu NZCV=0 vs Unicorn 0x2。修复前 `adds_ext_w 13/30`、
+  `subs_ext_w 6/31` 分歧。修复=扩展+移位后 `if(!is64) b&=0xFFFFFFFF`。
+- **单测（实测）**：`test_maddl_sub_variants`（ADD/SUB 两向）、
+  `test_adds_ext_w_flags`（ADDS/SUBS 结果+标志），随 `make check` failures=0。
+- **两异常定性（实测）**：console.encoding ABORT＝非必现启动期 JNI 注册失败
+  （w38c 1 次；ART 类转储反证方法存在）；Jit thread pool SIGSEGV＝primary fatal 后
+  2–3s 关停并发 secondary（d/e/f 均 `Shutdown thread` 状态）。SDIV 修复后 primary
+  应消失，secondary 预期随之消失，待低负载复跑确认。
+- **回归（实测）**：make check/boottest/android_check/stress 全 RC=0（asm 53/53、
+  fpvec 1435/1435、failures=0）；Debian `--jit 0 --max 2e9` 见 `build/w40/rc.txt`。
+- **下一阻塞**：zygote preload 端到端复验仍受负载阻塞（本轮 load 1min 在 26–68 波动，
+  未跑长跑）；已布防 `build/w40/watch_low_load.sh`（load<12 自动跑 `run_w40_zygote.sh`），
+  触发后补 guest 越过 ~157s 的证据与 system_server/PackageManager 方向。
+  **不宣称 preload 已越过。**
+- **欠账**：无 QEMU，Unicorn 唯一金标；未改 GSI `system.img`、未 git commit/push。
