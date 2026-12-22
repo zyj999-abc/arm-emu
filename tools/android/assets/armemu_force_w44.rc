@@ -1,0 +1,64 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波44 userdata 真实分区
+#
+# 目标：把 /data 从 tmpfs 借用切换为第三块 virtio-blk（槽4，guest /dev/vdc）
+# 上的离线制备 ext4 userdata 镜像（tools/android/make_userdata_img.py）。
+# 本波只离线制备+静态校验，不做 Android 全启动长跑；此 rc 供后续低负载窗口
+# 引导验证使用。
+#
+# 与 w38 系 rc 的差异：
+#   * 删除 `mount tmpfs tmpfs /data`——改由 ramdisk fstab.armemu 的
+#     `/dev/block/vdc /data ext4 ... wait,check` 行由 init 第二阶段挂载；
+#   * post-fs 打印 /data 挂载诊断，便于确认是否落到 vdc（而非 tmpfs）；
+#   * 保留 w38d 的 logcat→/dev/console 取证与强拉 zygote/SF headless 旁路。
+#
+# 注意（环境旁路，非真实设备语义）：SELinux 仍 enforcing；vold/FBE 未启用
+# （fstab 暂不加 fileencryption/encryptable，先保证可挂载可读）。若后续要
+# FBE，可在 fstab 该行追加 fileencryption=aes-256-xts:aes-256-cts 并补
+# /metadata 分区与 vold 加密属性（见 L5-PLAN 依赖链 #2 备注）。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: /data expected on /dev/block/vdc (no tmpfs)\n"
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -d -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

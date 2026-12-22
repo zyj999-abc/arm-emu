@@ -178,12 +178,11 @@ def cpio_pack(entries) -> bytes:
     return bytes(buf)
 
 
-def cpio_flatten(dec: bytes, extra_entries=()) -> bytes:
+def cpio_flatten(dec: bytes, extra_entries=(), drop=()) -> bytes:
     """把可能含多段/夹带原始填充的 initramfs 规范化为单一 cpio 归档。
 
     原样拷贝已解析条目的字节切片（保留设备节点等 rdev 语义与顺序），
-    再追加 extra_entries，最后写一个 TRAILER。用于向既有 ramdisk 注入文件
-    而不经「解包→目录重建」（后者会把字符设备写成普通文件）。"""
+    跳过 drop 列出的名字，再追加 extra_entries，最后写一个 TRAILER。"""
     slices = []
     off = 0
     n = len(dec)
@@ -199,7 +198,7 @@ def cpio_flatten(dec: bytes, extra_entries=()) -> bytes:
         hdr = (110 + ns + 3) & ~3
         end = off + hdr + ((fs + 3) & ~3)
         name = dec[off + 110:off + 110 + max(ns - 1, 0)].decode("latin1")
-        if name != "TRAILER!!!":
+        if name != "TRAILER!!!" and name not in drop:
             slices.append(dec[off:end])
         off = end
     buf = bytearray(b"".join(slices))

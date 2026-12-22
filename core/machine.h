@@ -16,8 +16,10 @@
  *   TIMER1  = 37 (SPI 5)
  *   VIRTIO_NET     = 48 (SPI 16，slot0 @0x0A00_0000)
  *   VIRTIO_BLK     = 49 (SPI 17，slot1 @0x0A00_0200)
- *   VIRTIO_CONSOLE = 50 (SPI 18，slot2 @0x0A00_0400)
- *   FB              = 52 (SPI 20，预留未接线)
+ *   VIRTIO_CONSOLE = 50 (SPI 18，slot2 @0x0A00_0400，占位未注册)
+ *   VIRTIO_BLK2    = 51 (SPI 19，slot3 @0x0A00_0600，vendor/vdb)
+ *   VIRTIO_BLK3    = 52 (SPI 20，slot4 @0x0A00_0800，userdata/vdc；波44，懒创建)
+ *   FB              = 52 (SPI 20，预留未接线；与 blk3 不同时用)
  */
 #ifndef ARM_EMU_MACHINE_H
 #define ARM_EMU_MACHINE_H
@@ -47,6 +49,12 @@ typedef struct {
      * virtio_blk2_off 非 0 显式禁用（测试隔离用）。 */
     uint64_t virtio_blk2_base;
     int      virtio_blk2_off;
+    /* 波44 第三 virtio-blk（userdata 分区，/dev/vdc）：槽4 transport
+     * @默认 0x0A00_0800（0x200），IRQ SPI20=52。**懒创建**：machine_new
+     * 不注册该槽，仅 armemu_machine_blk3_attach() 首次绑定镜像时创建，
+     * 因此既有两盘配置（vda system + vdb vendor）的设备集与行为逐字节不变。 */
+    uint64_t virtio_blk3_base;
+    int      virtio_blk3_off;
 } armemu_machine_cfg;
 
 typedef struct armemu_machine armemu_machine;
@@ -63,7 +71,8 @@ enum {
     ARMEMU_IRQ_VIRTIO_BLK    = 49,   /* SPI17 */
     ARMEMU_IRQ_VIRTIO_CONSOLE= 50,   /* SPI18 */
     ARMEMU_IRQ_VIRTIO_BLK2   = 51,   /* SPI19，波22 vendor 盘 */
-    ARMEMU_IRQ_FB            = 52,   /* SPI20，预留 */
+    ARMEMU_IRQ_VIRTIO_BLK3   = 52,   /* SPI20，波44 userdata 盘（懒创建） */
+    ARMEMU_IRQ_FB            = 52,   /* SPI20，预留（未接线；不与 blk3 同时启用） */
 };
 
 armemu_machine *armemu_machine_new(emu64 *e, const armemu_machine_cfg *cfg);
@@ -95,5 +104,10 @@ int  armemu_machine_blk_attach(armemu_machine *m, const char *path);
 
 /* 波22：为第二 virtio-blk（vdb）绑定宿主 raw image 后端；成功 0，失败 -1。 */
 int  armemu_machine_blk2_attach(armemu_machine *m, const char *path);
+
+/* 波44：为第三 virtio-blk（userdata/vdc，槽4 @0x0A00_0800）绑定宿主 raw
+ * image 后端；首次调用时懒创建 transport（默认两盘配置下该设备不存在）。
+ * 成功 0，失败 -1。 */
+int  armemu_machine_blk3_attach(armemu_machine *m, const char *path);
 
 #endif

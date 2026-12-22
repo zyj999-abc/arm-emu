@@ -36,10 +36,16 @@ def main() -> int:
     ap.add_argument("--fs-mgr-flags", default="first_stage_mount")
     ap.add_argument("--entry", action="append", default=[],
                     metavar="DEV,MNT,TYPE,MNTFLAGS,FSFLAGS",
-                    help="追加其它分区行（如 /dev/block/vdb,/vendor,ext4,ro,first_stage_mount）")
+                    help="追加其它分区行。分隔符可用逗号或竖线；挂载选项内含逗号时"
+                         "必须用竖线，如 /dev/block/vdc|/data|ext4|noatime,nosuid,nodev|wait,check")
     ap.add_argument("--busybox", default="",
                     help="可选：静态 busybox 拷入 /bin/busybox，并生成诊断脚本 "
                          "/first_stage.sh（init 会执行，打印 DT fstab/设备节点/手动挂载结果）")
+    # 波44：丢弃既有 ramdisk 中的指定条目（如 GSI 自带 first_stage_ramdisk/
+    # fstab.ranchu——它含 fileencryption/quota/latemount，会让 /data 挂载依赖
+    # vold/metadata；本波用 fstab.armemu 的纯 ext4 行取代）。
+    ap.add_argument("--drop", action="append", default=[], metavar="NAME",
+                    help="从既有归档中删除指定路径条目（如 first_stage_ramdisk/fstab.ranchu）")
     a = ap.parse_args()
 
     dec = gzip.decompress(open(a.inp, "rb").read())
@@ -50,7 +56,8 @@ def main() -> int:
     lines = ["%s\t%s\t%s\t%s\t%s" %
              (a.dev, a.mnt, a.type, a.mnt_flags, a.fs_mgr_flags)]
     for ent in a.entry:
-        parts = [p.strip() for p in ent.split(",")]
+        parts = [p.strip() for p in ent.split("|")] if "|" in ent \
+            else [p.strip() for p in ent.split(",")]
         if len(parts) != 5:
             print("--entry 需为 DEV,MNT,TYPE,MNTFLAGS,FSFLAGS", file=sys.stderr)
             return 2
@@ -90,7 +97,7 @@ echo W17-FS-END
         entries.append(("first_stage.sh", 0o100755, script.encode()))
 
     # 规范成单一归档：既有段原样保留（含设备节点/顺序），追加新条目
-    blob = ramdisk.cpio_flatten(dec, entries)
+    blob = ramdisk.cpio_flatten(dec, entries, drop=tuple(a.drop))
     open(a.out, "wb").write(gzip.compress(blob, mtime=0))
     print("wrote %s (%d bytes): %s" % (a.out, os.path.getsize(a.out),
                                        ", ".join(n for n, _, _ in entries

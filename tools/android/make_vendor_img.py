@@ -122,9 +122,15 @@ VENDOR_FILE_CONTEXTS = b"""# armemu wave26 minimal vendor file contexts
 /etc/selinux(/.*)?        u:object_r:sepolicy_file:s0
 /etc(/.*)?                u:object_r:vendor_configs_file:s0
 /dev/vdb[0-9]*            u:object_r:block_device:s0
+/dev/vdc[0-9]*            u:object_r:block_device:s0
 /dev/block(/.*)?          u:object_r:block_device:s0
 /dev(/.*)?                u:object_r:device:s0
 /                         u:object_r:vendor_file:s0
+# wave44: /dev/vdc = userdata partition. /data internal labels are NOT here
+# (vendor_file_contexts only applies to /vendor): they come from GSI
+# /system/etc/selinux/plat_file_contexts (/data -> system_data_file,
+# /data/media/.* -> media_rw_data_file); the empty-image root inode is
+# pre-baked as system_data_file:s0 by make_userdata_img.py.
 """
 
 

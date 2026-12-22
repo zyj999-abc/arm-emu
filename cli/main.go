@@ -65,7 +65,8 @@ func usage() {
     --initrd initramfs cpio（放 DTB 后 2MB 对齐处，回填 /chosen linux,initrd-start/end）
     --disk  raw image 作为 virtio-blk 磁盘（/dev/vda，槽1 IRQ49；默认无后端 capacity=0）
   armemu androidboot <boot.img> [--vendor-boot vendor_boot.img] [--init-boot init_boot.img]
-      [--dtb build/board.dtb] [--disk raw.img] [--max N] [--trace N]
+      [--dtb build/board.dtb] [--disk raw.img] [--disk2 raw2.img] [--disk3 raw3.img]
+      [--max N] [--trace N]
     Android 引导协议：解析 ANDROID!/VNDRBOOT/init_boot，按 generic boot 布局
     组合 vendor_ramdisk||generic_ramdisk||bootconfig trailer 并装载内核+DTB。`)
 	os.Exit(2)
@@ -83,7 +84,7 @@ func parseU64(s string) uint64 {
 // androidBootCmd — 波11 L4b：Android boot/vendor_boot/init_boot 装载与启动
 func androidBootCmd(args []string) {
 	path := args[0]
-	vendorPath, initPath, dtbPath, diskPath, disk2Path := "", "", "", "", ""
+	vendorPath, initPath, dtbPath, diskPath, disk2Path, disk3Path := "", "", "", "", "", ""
 	maxInsns := uint64(200_000_000)
 	traceEvery := uint64(0)
 	for i := 1; i < len(args); i++ {
@@ -103,6 +104,9 @@ func androidBootCmd(args []string) {
 		case "--disk2":
 			i++
 			disk2Path = args[i]
+		case "--disk3":
+			i++
+			disk3Path = args[i]
 		case "--max":
 			i++
 			maxInsns = parseU64(args[i])
@@ -169,6 +173,16 @@ func androidBootCmd(args []string) {
 		C.free(unsafe.Pointer(cdisk2))
 		if rc != 0 {
 			fmt.Fprintln(os.Stderr, "virtio-blk2 磁盘打开失败:", disk2Path)
+			os.Exit(1)
+		}
+	}
+	// 波44：第三盘 userdata/vdc（槽4，懒创建；需 DTB 含 virtio-blk@0a000800）
+	if disk3Path != "" {
+		cdisk3 := C.CString(disk3Path)
+		rc := C.armemu_machine_blk3_attach(m, cdisk3)
+		C.free(unsafe.Pointer(cdisk3))
+		if rc != 0 {
+			fmt.Fprintln(os.Stderr, "virtio-blk3(userdata) 磁盘打开失败:", disk3Path)
 			os.Exit(1)
 		}
 	}

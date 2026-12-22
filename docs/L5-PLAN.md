@@ -30,11 +30,11 @@
 | boot 协议 | boot v4 / vendor_boot v4 / init_boot v4 / bootconfig 打包-解包双向自检 PASS；`armemu androidboot` 可装载 | L4B §2；PLAN-NEXT L4b-1 |
 | 用户态 | init 第一/二阶段 + `servicemanager` 持续运行；`zygote64` 启动 | L4B §19/§27/§30 |
 | SELinux | **enforcing=1 enabled=1**（波22 首次进入并保持） | L4B §19.1 |
-| 设备模型 | virtio-net 槽0 + virtio-blk 槽1（vda=GSI system.img 已挂载、vdb=自建 vendor.img）；DRAM 1GiB；fb 寄存器窗 + 扫描区端到端 PASS；SP804 已迁 `0x0A00_4000` | devices §0.1/§2.6/§2.7；L4B §14/波35 |
+| 设备模型 | virtio-net 槽0 + virtio-blk 槽1（vda=GSI system.img 已挂载、vdb=自建 vendor.img）；**波44 增 virtio-blk 槽4（vdc=userdata，懒创建）**；DRAM 1GiB；fb 寄存器窗 + 扫描区端到端 PASS；SP804 已迁 `0x0A00_4000` | devices §0.1/§2.6/§2.7；L4B §14/波35/§44 |
 | 网络 | 宿主用户态 NIC/NAT 后端 + UDP 隧道 + TCP 中继，Debian 真核实测 UDP 25B / TCP 132B HTTP 往返；**入站 TCP 中继已实现但默认关（`listen_port=0`）** | devices §2.6 |
 | adb | **未在 Android guest 打通**（无 adbd 运行实例；`adb connect` 未验证） | devices §2.6 未实现/边界；L4B 全文无 adbd 记录 |
 | root / Frida | 完全未开工；信号链（sigframe/sigreturn + fpsimd 恢复）已通，可作 ptrace 前置 | GAP-MATRIX D7；PLAN-NEXT §6.6；HANDOFF 波4b（⑩） |
-| 结构缺口 | userdata 分区（无 blk3，`/data` 借 tmpfs）、`/dev/block` SELinux 标签、linkerconfig `SANITIZER_DEFAULT_VENDOR`、HWC/Gralloc/Vulkan HAL、VINTF `/vendor/manifest.xml`、APEX updatable、AArch32 EL0 | L4B §27.7/§30/§32.5 |
+| 结构缺口 | userdata 分区（**波44 已离线制备 blk3+vdc+fstab+ext4 镜像，待低负载窗口引导验证**）、`/dev/block` SELinux 标签、linkerconfig `SANITIZER_DEFAULT_VENDOR`、HWC/Gralloc/Vulkan HAL、VINTF `/vendor/manifest.xml`、APEX updatable、AArch32 EL0 | L4B §27.7/§30/§32.5/§44 |
 
 ---
 
@@ -60,7 +60,7 @@
 |---|---|---|---|---|---|
 | P1 | preloadClasses 完成（当前 11e9 cycles 到 202s，需 ~15–16e9） | **缺口**（纯吞吐/预算问题，非缺陷） | 小-中：提高 `--max` 或继续波36 式提速 | 全部下游 | L4B §42.6 |
 | P2 | `system_server` fork 与启动 | **缺口**（zygote 未走到 fork） | 中：取证系统服务死亡链 | ③⑤⑥ | L4B §38.1 |
-| P3 | userdata 分区（blk3 + DT 节点 + fstab + ext4 镜像），替代 tmpfs `/data` | **缺口** | 中：机器加第 3 个 virtio-blk（需扩 MMIO/IRQ）+ 镜像脚本 | ③（APK 落盘）、vold/FBE 真实语义 | L4B §27.7 |
+| P3 | userdata 分区（blk3 + DT 节点 + fstab + ext4 镜像），替代 tmpfs `/data` | **已离线制备（波44）**：C 层 blk3（槽4/vdc，懒创建）+ `--disk3` + DTB 节点 + ramdisk fstab + 3GiB 稀疏 ext4（sha256 可重放）+ file_contexts/rc 均已就绪并通过离线校验；**待低负载窗口引导验证** | 小（剩引导验证：确认 vdc 命名/`/data` 真挂载/vold 可读） | ③（APK 落盘）、vold/FBE 真实语义 | L4B §27.7/§44 |
 | P4 | keystore2 / audioserver / netd 稳定（当前 SIGSEGV 风暴 ~2.9s/次、exit(1)） | **缺口** | 中-大：逐服务归因（部分为 ISA 长尾） | ②④ | L4B §33/§34 |
 | P5 | adb over TCP：guest adbd 起来 + `service.adb.tcp.port=5555` + 宿主入站中继 `listen_port` | **部分具备**（传输层已实测，adb 未接） | 小-中 | ③⑤（`frida-ps -U`） | devices §2.6；PLAN-NEXT L4A-04 |
 | P6 | HWC/Gralloc/Vulkan HAL + SwiftShader（出画） | **缺口**（现停 SF 走 headless 旁路） | 大（graphics-perf §10 列为最大不确定项） | 「目标 App 有界面」场景、指纹项 GPU 面 | L4B §32；devices §4.4 |

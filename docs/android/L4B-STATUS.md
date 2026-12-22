@@ -3767,3 +3767,97 @@ zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出�
 - Unicorn 为唯一运行期金标，且其 FMULX(0×∞) 与标量/向量 underflow 报告存在
   上述不一致；已在工具中分类，不并入「语义一致」。
 - 欠账：停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。
+
+## 44. 波44：Android userdata 分区离线制备（blk3/vdc + 稀疏 ext4 + fstab/SELinux）
+
+> 日期：2026-12-23。基线 HEAD=a283aab（未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【未核验】**＝本轮未做 Android 引导长跑。
+> 不改 GSI `system.img`，不触碰 w38 长跑镜像（`build/w38/vendor-w38d.img`、
+> `tools/assets/gsi-system.img` 的 mtime 保持 Dec17/18/22 未变）。
+
+### 44.1 结论（先定性）
+
+- **【实测】userdata 镜像已离线制备并通过全部静态校验**：
+  `build/android/userdata.img`，ext4（`-L userdata`，metadata_csum/64bit/extent），
+  表观 **3GiB**、实占 **1.67MiB**（稀疏率 0.05%），sha256
+  `376a9c2f2232943cfb2b1d433a93ff98830ad33473a612cc7ac4ad7bd4f4400f`；
+  `e2fsck -fn` rc=0 且无 inconsistency/modified。**连续两次重跑构建脚本字节一致**
+  （同一 sha256）。内核 config 核对：`CONFIG_EXT4_FS=y` 与 `CONFIG_F2FS_FS=y`
+  均在（`build/android/kconfig.txt` L6419/L6435），选 ext4 与 GSI 自带
+  `fstab.ranchu` 的 `/data` 行一致。
+- **【实测】第三块盘接入已落地（默认零行为变化）**：`core/machine.{h,c}` 增加
+  `blk3`（槽4 `0x0A00_0800`，SPI20→全局 IRQ52），**懒创建**——仅
+  `armemu_machine_blk3_attach()` 首次绑定镜像时注册 MMIO，默认两盘配置
+  （vda system + vdb vendor）设备集与行为逐字节不变；`tools/mkdtb.py`
+  增 `--virtio-blk3` DT 节点；`cli/main.go` 与 `tools/boot_android_run.py`
+  增 `--disk3`。因需扩 MMIO/IRQ 与 DT 节点，本波改了 `core/`、`tools/mkdtb.py`
+  （超出委托所列目录的最小必要集成，已在交付说明列明）。
+- **【实测】fstab/SELinux 配置就绪**：ramdisk `fstab.armemu` 三行齐备
+  （vda/system ro first_stage_mount、vdb/vendor ro first_stage_mount、
+  **vdc/data ext4 `noatime,nosuid,nodev,errors=remount-ro` + `wait,check`**，
+  纯可读优先、无 FBE/quota/latemount）；GSI 自带 `first_stage_ramdisk/fstab.ranchu`
+  已剔除（其 data 行含 fileencryption/fsverity/keydirectory，会依赖 vold/metadata）。
+  `vendor_file_contexts` 增 `/dev/vdc[0-9]* → block_device`；`/data` 根 inode
+  预烧 `system_data_file:s0`，预置 `/data/media/0` 并标 `media_rw_data_file:s0`
+  （类型均来自 GSI `plat_file_contexts`，未引入新类型）。
+- **【未核验】未做引导长跑**：vdc 是否按探测序命名为 `/dev/block/vdc`、init
+  是否真把 `/data` 挂到该盘（而非 tmpfs）、vold/keystore 在真实 userdata 上的
+  可读性，均留待低负载窗口用 §44.5 命令验证。
+
+### 44.2 新增脚本与可复现资产
+
+| 类型 | 路径 | 说明 |
+|---|---|---|
+| 脚本 | `tools/android/make_userdata_img.py` | 稀疏预分配→mke2fs(ext4)→超块/inode 时间戳归一化→烧 SELinux xattr；固定 UUID，双跑字节一致 |
+| 脚本 | `tools/android/check_userdata_assets.py` | 23 项离线校验（e2fsck/容量/inode/xattr/fstab/DT/boot 资产/可重放），日志 `build/w44/validate.log` |
+| 脚本改动 | `tools/android/add_fstab.py` | `--entry` 支持竖线分隔（挂载选项含逗号）；新增 `--drop` 剔除既有归档条目 |
+| 脚本改动 | `tools/android/ramdisk.py` | `cpio_flatten(..., drop=())` |
+| 脚本改动 | `tools/android/make_vendor_img.py` | `VENDOR_FILE_CONTEXTS` 增 `/dev/vdc`；`/data` 标签来源注释 |
+| rc | `tools/android/assets/armemu_force_w44.rc` | 去掉 tmpfs `/data`，改由 fstab 挂 vdc；保留 w38d console 取证与强拉 zygote/SF headless |
+| 镜像 | `build/android/userdata.img` | 3GiB 稀疏 ext4（canonical，sha256 见上） |
+| 资产 | `build/w44/{generic-fstab3.cpio.gz,init_boot-w44.img,board-w44.dtb,vendor_boot-w44.img,vendor-w44.img}` | 供后续引导验证的完整三盘配置（--disk/--disk2/--disk3） |
+
+### 44.3 离线校验（当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `python3 tools/android/check_userdata_assets.py --log build/w44/validate.log` | 0 | 23 项全 PASS：e2fsck 干净；inode=196608/blocks=786432；根 ctx=system_data_file；双跑重建 sha256 一致；fstab vda/vdb/vdc 齐备且 data 纯 ext4；DT `virtio-blk@0a000800` reg=`0x0A000800/0x200` hwirq=SPI20；vendor_boot/init_boot 就位 | `build/w44/validate.log` |
+| `python3 tools/android/make_userdata_img.py --seed-dirs`（×2 + canonical） | 0 | 三次 sha256 均为 `376a9c2f…4400f`，BYTE-IDENTICAL | `build/w44/mkuserdata*.log` |
+| `e2fsck -fn build/android/userdata.img` | 0 | `13/196608 files … 18750/786432 blocks`，无告警 | 同上 |
+| blk3 懒创建探针（ctypes→libarmemu） | 0 | attach 前 `blk3_base=0x0A000800`/`capacity` 不存在；attach userdata.img 后 `capacity=6291456` 扇区（×512=3.0GiB），`map_ok=0`，blk/blk2 基址不变 | `build/w44/blk3-probe.log` |
+
+### 44.4 回归（硬性，仅快速项；未做 Android 长跑）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；test_virtio failures=0（blk2 语义未回退）；enc 53/53；bootimg SELFTEST PASS；fdt_check PASS；memguard failures=0 | `build/w44/regress-check.log` |
+| `make diff` | 0 | asm **53/53**；fpvec **1435/1435**（无回退） | `build/w44/regress-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w44/regress-boottest.log` |
+
+### 44.5 待低负载窗口引导验证项（命令模板）
+
+```
+python3 tools/boot_android_run.py \
+  --boot build/android/boot-cmdline.img \
+  --vendor-boot build/w44/vendor_boot-w44.img \
+  --init-boot build/w44/init_boot-w44.img \
+  --disk tools/assets/gsi-system.img \
+  --disk2 build/w44/vendor-w44.img \
+  --disk3 build/android/userdata.img \
+  --max <预算> --jit 0 --tee build/w44/long-userdata.tee --out build/w44/long-userdata.json
+```
+验收点：① guest 出现 `/dev/block/vdc` 且容量 3GiB；② `/data` 的 `mount` 源为
+`vdc`（非 tmpfs）；③ `e2fsck`（guest 内或宿主离线）仍干净；④ installd/APK 落盘
+不再受 tmpfs 只读/易失限制；⑤ vold/FBE 若启用需补 `/metadata` 与加密属性（本波
+预留 `encryptable`/fileencryption 可选项，未启用）。
+
+### 44.6 风险与欠账
+
+- **命名顺序依赖探测序**：vdc 名称按 virtio-mmio DT 顺序分配（slot4 在 slot3 后），
+  需在引导中实证；若内核按其它序编号，fstab 设备名需同步调整。
+- **备份超级块被改写**：为实现字节级可重放，备份超块以主超块覆盖（消除 mke2fs
+  写入的随机 s_uuid/lastcheck）；`e2fsck -fn` 干净，但**挂载期兼容性未实证**。
+- **FBE/vold 未启用**：本波只保证「可挂载可读」；`ro.crypto.state`、odsign、
+  `/metadata` 加密链仍是结构欠账（L5-PLAN P3 备注）。
+- 本波改动含 `core/`、`tools/mkdtb.py`（最小必要集成）；未 git commit/push，
+  未改 GSI `system.img`，未触碰长跑镜像与运行进程。

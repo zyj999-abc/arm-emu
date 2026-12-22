@@ -355,6 +355,7 @@ struct armemu_machine {
     virtio_net_backend *net_be;  /* 波10：宿主 NIC/NAT 后端 */
     virtio_mmio *blk;            /* 波17：virtio-blk transport（NULL=禁用） */
     virtio_mmio *blk2;           /* 波22：第二 virtio-blk（vendor，vdb；NULL=禁用） */
+    virtio_mmio *blk3;           /* 波44：第三 virtio-blk（userdata，vdc；懒创建，默认 NULL） */
     uint32_t t0_ris, t1_ris;
 };
 
@@ -590,6 +591,7 @@ void armemu_machine_free(struct armemu_machine *m) {
     if (m->net)    virtio_mmio_free(m->net);
     if (m->blk)    virtio_mmio_free(m->blk);
     if (m->blk2)   virtio_mmio_free(m->blk2);
+    if (m->blk3)   virtio_mmio_free(m->blk3);
     emu64_set_step_hook(m->e, NULL, NULL);
     free(m);
 }
@@ -623,6 +625,12 @@ int armemu_machine_map_ok(const armemu_machine *m) {
         r[n].e = m->cfg.virtio_blk2_base + 0x200;
         n++;
     }
+    /* 波44：blk3 懒创建，仅在 attach 后存在；r[10] 容量恰好容下。 */
+    if (m->blk3) {
+        r[n].s = m->cfg.virtio_blk3_base;
+        r[n].e = m->cfg.virtio_blk3_base + 0x200;
+        n++;
+    }
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++)
             if (r[i].s < r[j].e && r[j].s < r[i].e)
@@ -644,6 +652,20 @@ int armemu_machine_blk_attach(armemu_machine *m, const char *path) {
 int armemu_machine_blk2_attach(armemu_machine *m, const char *path) {
     if (!m || !m->blk2) return -1;
     return virtio_mmio_blk_set_backend(m->blk2, path);
+}
+
+/* 波44：blk3 懒创建 + 绑定 userdata 镜像。 */
+int armemu_machine_blk3_attach(armemu_machine *m, const char *path) {
+    if (!m || m->cfg.virtio_blk3_off) return -1;
+    if (!m->blk3) {
+        if (m->cfg.virtio_blk3_base == 0)
+            m->cfg.virtio_blk3_base = 0x0A000800ull;
+        m->blk3 = virtio_mmio_blk_new(m->e, m->cfg.virtio_blk3_base,
+                                      ARMEMU_IRQ_VIRTIO_BLK3,
+                                      machine_irq_set, m, NULL);
+        if (!m->blk3) return -1;
+    }
+    return virtio_mmio_blk_set_backend(m->blk3, path);
 }
 
 void armemu_machine_tick(armemu_machine *m) { machine_step(m); }
@@ -682,6 +704,12 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
     if (!strcmp(name, "net_base"))   { *out = m->cfg.virtio_net_base; return 0; }
     if (!strcmp(name, "blk_base"))   { *out = m->cfg.virtio_blk_base; return 0; }
     if (!strcmp(name, "blk2_base"))  { *out = m->cfg.virtio_blk2_base; return 0; }
+    if (!strcmp(name, "blk3_base"))  {
+        *out = m->blk3 ? m->cfg.virtio_blk3_base
+                       : (m->cfg.virtio_blk3_base ? m->cfg.virtio_blk3_base
+                                                  : 0x0A000800ull);
+        return 0;
+    }
     if (m->net && !strncmp(name, "net.", 4))
         return virtio_mmio_dbg(m->net, name + 4, out);
     if (m->net_be && !strncmp(name, "netbe.", 6))
@@ -690,5 +718,7 @@ int armemu_machine_dbg(struct armemu_machine *m, const char *name, uint64_t *out
         return virtio_mmio_dbg(m->blk, name + 4, out);
     if (m->blk2 && !strncmp(name, "blk2.", 5))
         return virtio_mmio_dbg(m->blk2, name + 5, out);
+    if (m->blk3 && !strncmp(name, "blk3.", 5))
+        return virtio_mmio_dbg(m->blk3, name + 5, out);
     return -1;
 }
