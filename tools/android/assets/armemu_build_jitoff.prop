@@ -1,0 +1,9 @@
+# arm-emu environment defaults (self-built vendor, not GSI)
+# 波31：AArch32 不支持，分区级 abilist 规避。
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+# 波38e 诊断：zygote preloadClasses 期 BouncyCastle ASN1ObjectIdentifier 对
+# "1" 调 Integer.parseInt 抛 NumberFormatException，导致 system_server 之前的
+# zygote 致命异常。怀疑 JIT 误编译（模拟器 ISA 缺陷），先关 JIT 验证。
+dalvik.vm.usejit=false

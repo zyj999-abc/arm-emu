@@ -84,6 +84,20 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 ; kmsg node is labeled tmpfs:s0 (not kmsg_device).  Emulator-only forensics
 ; bypass, not real-device semantics.
 (allow dumpstate tmpfs (chr_file (write getattr open ioctl lock append map)))
+; wave38: with CONFIG_DEVTMPFS=n /dev/kmsg is matched by plat_file_contexts
+; as kmsg_device:s0 (measured AVC tcontext=u:object_r:kmsg_device:s0), so in
+; addition to tmpfs allow dumpstate(logcat) write kmsg; otherwise
+; `logcat -b main -f /dev/kmsg` cannot mirror the main buffer to serial.
+; Emulator forensics bypass, not real-device semantics.
+(allow dumpstate kmsg_device (chr_file (read write open getattr ioctl lock append map)))
+; wave38b: alternate logcat output channel to /dev/console (serial); needed
+; because -f /dev/kmsg exits 1 in this environment. Emulator forensics bypass.
+(allow dumpstate console_device (chr_file (read write open getattr ioctl lock append map)))
+; wave38f: app_process -classpath /vendor/etc/armemu/armtest.dex transitions
+; into the zygote domain (zygote_exec label); allow reading the injected dex
+; and its parent dirs. Emulator forensics bypass, not real-device semantics.
+(allow zygote vendor_file (dir (read search getattr open)))
+(allow zygote vendor_file (file (read getattr open map)))
 ; wave35 forensics: let crash_dump produce a tombstone for surfaceflinger
 ; (abort message + native backtrace) instead of being blocked at /data.
 (allow crash_dump system_data_root_file (dir (read search getattr open watch watch_reads)))

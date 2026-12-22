@@ -1235,3 +1235,33 @@
 - **欠账**：停 SF 属 headless 规避（无图形合成）；真实设备应提供 Vulkan/
   GLES RenderEngine 或 HWC/Gralloc HAL；system 服务 onrestart 无法经
   vendor override 修改。未改 GSI system.img、未 git commit/push。
+
+## 28. 波38：~175s zygote 死因闭环（BouncyCastle fatal）与 logcat console 通道（2026-12-22）
+
+- **事件链（实测，w38d）**：zygote VM init 成功（`START ZygoteInit`/`Using default boot
+  image`）→ `preloadClasses()` 期 BouncyCastle `ASN1ObjectIdentifier.doOutput` 对
+  `"1"` 调 `Integer.parseInt` 抛 `NumberFormatException`（PKCSObjectIdentifiers.<clinit>）
+  → `System zygote died with fatal exception` + `Shutting down VM` → VM 关停期
+  `Jit thread pool` SIGSEGV（SEGV_ACCERR @0x726da690，`ClassLinker::LinkMethods…`
+  ← `ZygoteVerificationTask::Run`）→ init ~177s 重启 zygote。**system_server /
+  PackageManager 从未启动**；波37「system_server 崩溃级联」推测否定。
+- **非 JIT 因素（实测）**：`dalvik.vm.usejit=false` 下同一异常复现（w38e/f）。
+- **二次非必现风险（实测）**：w38c 一次 libopenjdk `JNI_OnLoad` 注册
+  `java.io.Console.encoding()` 抛 NoSuchMethodError → `Runtime::Abort`；同配置
+  w38d/e/f 未复现。
+- **取证通道（实测可用）**：`logcat -b main/events/crash -f /dev/console` 可把
+  Java 日志实时打到串口；`-f /dev/kmsg` 仍 exit 1（未定位）。新增
+  `tools/android/assets/armemu_force_w38d.rc` + vendor CIL（console_device/
+  kmsg_device、zygote→vendor_file 读）。
+- **诊断设施（core/arm64.c，默认关）**：`ARMEMU_EXIT_COMM`（按内核 per-cpu
+  `__entry_task` 扫描 comm 归因）、`ARMEMU_TRACE_DUMP_ZERO`、
+  `ARMEMU_EXIT_RING_LO/HI`、`ARMEMU_EXIT_RING_ONLY_EXIT`。
+- **回归**：make check/boottest/android_check/stress 全 RC=0（asm 53/53、
+  fpvec 1435/1435、failures=0）；Debian `--jit 0 --max 2e9` serial_sha256=
+  `1a298914…d04f0` 与基线完全相同。日志 `build/w38/reg-*`、`rc.txt`。
+- **下一阻塞（方案见 §38.4）**：primary＝隔离 `Integer.parseInt("1")` 是否被误执行
+  （自建最小 DEX 已备，低负载窗口重跑；若失败用 Unicorn 对拍 parseInt/charAt）；
+  次要＝console.encoding ABORT 复现统计；后续才是 system_server 阶段的 VINTF/HAL
+  缺口。**未越过 175s，未宣称进入 system_server。**
+- **欠账**：隔离实验本轮因共享容器负载（load avg 20–29，模拟器仅 ~15–20% CPU）
+  未跑完；停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。

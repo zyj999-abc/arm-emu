@@ -4844,6 +4844,13 @@ static long g_exit_ring_max = 16, g_exit_dumps;
 static long g_exit_ring_print = 256;   /* 每次 dump 最多打印的环形条数 */
 static uint64_t g_last_app_proc_cyc;   /* 最近一次 app_process* execve 的 cycle */
 static uint64_t g_zygote_win = 500000000ull; /* 只 dump 该窗口内的退出/信号 */
+/* 波38：可选 cycle 过滤，只 dump 指定窗口（避免长跑中早期退出耗尽配额）。 */
+static uint64_t g_er_lo, g_er_hi;
+static int g_er_only_exit;
+static int st_in_er_window(emu64 *e) {
+    if (!g_er_hi) return 1;
+    return e->cycles >= g_er_lo && e->cycles <= g_er_hi;
+}
 
 static void st_exit_ring_cfg(void) {
     const char *s = getenv("ARMEMU_EXIT_RING");
@@ -4869,6 +4876,11 @@ static void st_exit_ring_cfg(void) {
         unsigned long long v = strtoull(w, NULL, 0);
         if (v) g_zygote_win = v;
     }
+    const char *lo = getenv("ARMEMU_EXIT_RING_LO");
+    const char *hi = getenv("ARMEMU_EXIT_RING_HI");
+    if (lo) g_er_lo = strtoull(lo, NULL, 0);
+    if (hi) g_er_hi = strtoull(hi, NULL, 0);
+    g_er_only_exit = getenv("ARMEMU_EXIT_RING_ONLY_EXIT") != NULL;
     fprintf(stderr, "[exitring] enabled n=%u maxdumps=%ld print=%ld win=%llu\n",
             g_svc_ring_n, g_exit_ring_max, g_exit_ring_print,
             (unsigned long long)g_zygote_win);
@@ -4894,6 +4906,8 @@ static inline void st_svc_record(emu64 *e) {
 
 static void st_exit_ring_dump(emu64 *e, const char *tag, uint32_t trig_nr) {
     if (!g_svc_ring || g_exit_dumps >= g_exit_ring_max) return;
+    if (g_er_only_exit && trig_nr != 93 && trig_nr != 94) return;
+    if (!st_in_er_window(e)) return;
     g_exit_dumps++;
     fprintf(stderr, "[exitring %ld] tag=%s cyc=%llu trig_nr=%u cnt=%u\n",
             g_exit_dumps, tag, (unsigned long long)e->cycles, trig_nr,
@@ -5384,6 +5398,82 @@ static uint64_t g_tp_sp;
 static int g_tp_wait;            /* execve 已命中，等待 EL0 首指令 */
 static uint64_t g_tp_last_cyc;   /* 最近一次命中 execve 的 cycle */
 static uint64_t g_tp_win = 100000000000ULL;  /* 退出事件归属窗口 */
+static int g_tp_dump_zero;      /* 波38：status==0 的 exit 也导出环形现场 */
+
+/* 波38：EL0 退出/致命信号时按候选名扫描当前 task_struct（TPIDR_EL1），
+ * 用于给 [trace-exit]/[exit] 归因具体进程。默认关闭，env 门控。
+ * 说明：Linux arm64 的 comm 位于 task_struct 前部，扫描前 0x900 字节
+ * 即可命中；命中多个时全部打印，人工判读。 */
+static const char *g_comm_cands[] = {
+    "app_process64", "zygote", "netd", "statsd", "keystore2",
+    "audioserver", "logcat", "crash_dump64", "servicemanager",
+    "vold", "init", "gsid", "apexd", "surfaceflinger",
+    "system_server", "media.codec", "codec2", "bootanim",
+};
+static int g_exit_comm;
+static int st_guest_mem(emu64 *e, uint64_t va, void *buf, int n);
+static void comm_cfg(void) { g_exit_comm = getenv("ARMEMU_EXIT_COMM") != NULL; }
+/* 本 ACK android14-6.1 内核的 per-cpu `__entry_task`（=current）符号 VA。
+ * 仅诊断用，随内核版本失效；由 System.map（build/w13-ack-system.map）核得。 */
+#define ARMEMU_ENTRY_TASK_VA 0xffffffc009c1b308ULL
+static void comm_scan(emu64 *e, const char *tag, unsigned nr) {
+    if (!g_exit_comm) return;
+    static int done;
+    if (!done) { done = 1; comm_cfg(); }
+    if (!g_exit_comm) return;
+    uint64_t cur = 0;
+    if (st_guest_mem(e, ARMEMU_ENTRY_TASK_VA, &cur, 8) != 8 || !cur) {
+        fprintf(stderr, "[comm] %s cyc=%llu nr=%u entry_task-unavail\n",
+                tag, (unsigned long long)e->cycles, nr);
+        return;
+    }
+    uint64_t base = cur;
+    if ((base >> 48) != 0xffffULL) {
+        fprintf(stderr, "[comm] %s cyc=%llu nr=%u task=%llx nonkernel\n",
+                tag, (unsigned long long)e->cycles, nr,
+                (unsigned long long)base);
+        return;
+    }
+    /* task_struct 前部扫描；分块读，容忍末尾未映射页。 */
+    unsigned char buf[0x900];
+    size_t got = 0;
+    while (got < sizeof buf) {
+        int n = (int)(sizeof buf - got);
+        if (n > 64) n = 64;
+        int r = st_guest_mem(e, base + got, buf + got, n);
+        if (r <= 0) break;
+        got += (size_t)r;
+        if ((size_t)r < (size_t)n) break;
+    }
+    if (!got) {
+        fprintf(stderr, "[comm] %s cyc=%llu nr=%u base=%llx read-fail\n",
+                tag, (unsigned long long)e->cycles, nr,
+                (unsigned long long)base);
+        return;
+    }
+    int hit = 0;
+    for (size_t i = 0; i < sizeof g_comm_cands / sizeof g_comm_cands[0]; i++) {
+        const char *c = g_comm_cands[i];
+        size_t cl = strlen(c);
+        for (size_t off = 0; off + cl <= got; off++)
+            if (memcmp(buf + off, c, cl) == 0) {
+                fprintf(stderr,
+                        "[comm] %s cyc=%llu nr=%u tid=%llx base=%llx "
+                        "match='%s' off=0x%zx\n",
+                        tag, (unsigned long long)e->cycles, nr,
+                        (unsigned long long)e->tpidr_el0, (unsigned long long)base,
+                        c, off);
+                hit = 1;
+                break;
+            }
+    }
+    (void)hit;
+    if (!hit)
+        fprintf(stderr,
+                "[comm] %s cyc=%llu nr=%u tid=%llx task=%llx nomatch\n",
+                tag, (unsigned long long)e->cycles, nr,
+                (unsigned long long)e->tpidr_el0, (unsigned long long)base);
+}
 
 static int st_guest_mem(emu64 *e, uint64_t va, void *buf, int n) {
     unsigned char *b = buf;
@@ -5535,6 +5625,7 @@ static void tp_cfg(void) {
     if (m) { long v = atol(m); if (v > 0) g_tp_max = v; }
     const char *rc = getenv("ARMEMU_TRACE_RING");
     if (rc) { long v = atol(rc); if (v > 0) tr_cfg((uint32_t)v); }
+    g_tp_dump_zero = getenv("ARMEMU_TRACE_DUMP_ZERO") != NULL;
     g_tp_live = getenv("ARMEMU_TRACE_LIVE") != NULL;
     fprintf(stderr, "[trace] proc='%s' nsub=%d max=%ld ring=%u live=%d\n",
             s, g_tp_nsub, g_tp_max, g_tr_n, g_tp_live);
@@ -5583,7 +5674,8 @@ static void tp_emit(emu64 *e) {
             tr_dump_tid(e->tpidr_el0, g_tp_tag, nr, sg);
     }
     if (nr == 93 || nr == 94) {                      /* exit / exit_group */
-        if (e->x[0] && (e->cycles - g_tp_last_cyc) < g_tp_win)
+        if ((e->x[0] || g_tp_dump_zero) &&
+            (e->cycles - g_tp_last_cyc) < g_tp_win)
             tr_dump_tid(e->tpidr_el0, g_tp_tag, nr, e->x[0]);
         fprintf(stderr,
                 "[trace-exit] %s cyc=%llu nr=%u status=%llx tid=%llx pc=%llx\n",
@@ -5621,17 +5713,22 @@ static void sig_cfg(void) {
     done = 1;
     g_sig_log = getenv("ARMEMU_SIGNAL_LOG") != NULL;
     g_exit_log = getenv("ARMEMU_EXIT_LOG") != NULL;
-    if (g_sig_log || g_exit_log)
-        fprintf(stderr, "[sig] signal_log=%d exit_log=%d\n",
-                g_sig_log, g_exit_log);
+    if (getenv("ARMEMU_EXIT_COMM")) g_exit_comm = 1;
+    if (g_sig_log || g_exit_log || g_exit_comm)
+        fprintf(stderr, "[sig] signal_log=%d exit_log=%d exit_comm=%d\n",
+                g_sig_log, g_exit_log, g_exit_comm);
 }
 static void sig_emit(emu64 *e) {
-    if (!g_sig_log && !g_exit_log) return;
+    if (!g_sig_log && !g_exit_log && !g_exit_comm) return;
     unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
     uint64_t sig = 0;
     if (nr == 131) sig = e->x[2];              /* tgkill(tgid,pid,sig) */
     else if (nr == 130) sig = e->x[1];         /* tkill(tid,sig) */
     else if (nr == 129) sig = e->x[1];         /* kill(pid/pgid,sig) */
+    /* 波38：退出现场归因（默认关，ARMEMU_EXIT_COMM=1）。 */
+    if ((nr == 93 || nr == 94) ||
+        (g_sig_log && (sig == 4 || sig == 6 || sig == 9 || sig == 11)))
+        comm_scan(e, "exit", nr);
     if (g_sig_log && (sig == 4 || sig == 6 || sig == 9 || sig == 11)) {
         fprintf(stderr,
                 "[sig] cyc=%llu pc=%llx nr=%u tgid/pid=%llx pid/tid=%llx "

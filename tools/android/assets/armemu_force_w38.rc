@@ -1,0 +1,70 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波38
+#
+# 目标：越过 ~175s。波37 实测 zygote 连续 >=60s，但 ~172.7s 主动
+# exit_group(0)（build/w37/long-j0-w37i.err cyc=9439020121），init 于
+# ~174.6s 重启 zygote（onrestart 级联）。串口看不到 logcat，无法判断
+# system_server/PackageManager 是否启动过。
+#
+# 本 rc 在 w37 基础上增加取证通道（仍是环境旁路，非真实设备语义）：
+#   ① main 日志缓冲区实时镜像到 /dev/kmsg——用于看到 AMS 的
+#      "Start proc ..."、PackageManager、SystemServer 等 Java 日志；
+#   ② 保留 crash 缓冲区实时镜像；
+#   ③ zygote/netd 状态变化时补 dump。
+#
+# 波37 已确认：override 不能改 system 服务；SF headless 必 SIGABRT，故仍
+# 用 init 原生 stop 停 SF（欠账见 docs/android/L4B-STATUS.md §37/§38）。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    # crash 缓冲区实时落 /dev/kmsg（logd 在 first stage 已起）。
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/kmsg
+    # 波38：main 缓冲区实时落 /dev/kmsg——取证 system_server/PackageManager/
+    # AMS 的 Java 日志（此前只能靠退出时 dump，且被 kmsg_device 标签拒绝）。
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/kmsg
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.netd=restarting
+    write /dev/kmsg "ARMEMU_NETD restarting: dump rings\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -d -t 400 -f /dev/kmsg
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/kmsg
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

@@ -1,0 +1,68 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波38c（复现/定位 ABORT）
+#
+# w38 实测：`-f /dev/kmsg` 持续镜像全部 exit 1；`-f /dev/console` 成功把 logcat
+# main 缓冲区打到串口（见 build/w38/long-j0-w38c.tee）。本 rc 只保留
+# console 通道，并增加 events 通道（捕获 AMS am_proc_start / Watchdog 等），
+# 去掉必然失败的 kmsg 变体以减少噪声。
+#
+# w38c 首次实测在 zygote VM 初始化期命中确定性 ABORT：
+#   E zygote64: Failed to register native method java.io.Console.encoding()
+#   F zygote64: thread.cc:2517] No pending exception expected:
+#              java.lang.NoSuchMethodError ... "Ljava/io/Console;.encoding()..."
+#   native: Runtime::Start -> InitNativeMethods -> LoadNativeLibrary(libopenjdk)
+#           -> JNI_OnLoad -> jniRegisterNativeMethods -> FindClass
+#           -> AssertNoPendingException -> Runtime::Abort
+# 但同类配置的 w38b（无 console 流）未见此 ABORT（zygote 以 exit_group(0) 结束）。
+# 本波复跑以判定是确定性缺陷还是时序相关。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+    # 波38：隔离验证 Integer.parseInt("1"/"123"/"-5")——zygote preloadClasses
+    # 期 BouncyCastle ASN1ObjectIdentifier 对 "1" 抛 NumberFormatException。
+    exec_background - root root -- /system/bin/app_process -classpath /vendor/etc/armemu/armtest.dex /system/bin Test
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -d -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

@@ -1,0 +1,63 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波38b
+#
+# 在 w38 基础上增加 logcat 输出通道变体取证：
+#   ① -f /dev/kmsg（此前一直 exit 1，原因待查）
+#   ② -f /dev/console（tty 控制台 = 串口，可能绕开 kmsg 的 stat/ioctl 失败）
+# 目的：拿到 system_server / PackageManager / AMS 的 Java 日志，定位
+# ~172.6s zygote exit_group(0) 是否由 system_server 死亡触发
+# （libandroid_runtime 内嵌串 "System server process has died. Restarting
+# Zygote!"，见 docs/android/L4B-STATUS.md §38）。
+
+on early-init
+    write /dev/kmsg "ARMEMU_ENV early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/kmsg
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/kmsg
+    # 波38b：改用串口控制台作为 logcat 输出（若 kmsg 因 stat/fstat 失败）
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.netd=restarting
+    write /dev/kmsg "ARMEMU_NETD restarting: dump rings\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 400 -f /dev/console
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump crash buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+    exec_background - root root -- /system/bin/ls -l /data/tombstones
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

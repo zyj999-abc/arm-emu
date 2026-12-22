@@ -3328,3 +3328,118 @@ wall 为脚本内 `emu64_run` 墙钟，cycles 为内核精确计数。
 - `build/w37/vendor-w37b.img`；`build/w37/long-j0-w37{d,f,g,h,i}.*`。
 - 未改 `core/` 既有语义（Debian 逐字节一致）、未改 GSI `system.img`、
   未 git commit/push。
+
+## 38. 波38：~175s zygote 死因闭环（BouncyCastle fatal）与 logcat console 通道
+
+> 日期：2026-12-22。基线 HEAD=ce8129b。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；
+> **【未核验】**＝未完成运行期实证。不改 GSI `system.img`，不 git commit/push。
+
+### 38.1 结论（先定性）
+
+- **【实测】~175s 事件链已闭环（非 system_server 崩溃级联，也非 HAL 依赖）**：
+  1. zygote VM 初始化成功：`AndroidRuntime: >>>>>> START com.android.internal.os.ZygoteInit`
+     （build/w38/long-j0-w38d.tee L1795），`Using default boot image`（无编译 boot image）；
+  2. `ZygoteInit.preloadClasses()` 阶段加载 BouncyCastle：
+     `E Zygote: Error preloading android.content.pm.InstantAppResolveInfo$InstantAppDigest.`，
+     `Caused by: java.lang.NumberFormatException: For input string: "1"`，栈为
+     `ASN1ObjectIdentifier.doOutput:281 ← getBody:313 ← intern:433 ←
+     PKCSObjectIdentifiers.<clinit>:132`（w38d tee L2524–2605）；
+  3. 该异常升级为 **`E Zygote: System zygote died with fatal exception`** +
+     `D AndroidRuntime: Shutting down VM`（w38d tee L2571/L2612）；
+  4. VM 关停期间 **Jit thread pool** 线程并发崩溃：tombstone 实测
+     `signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x726da690`，
+     `pc=…/libart.so art::ClassLinker::LinkMethodsHelper<8>::LinkMethods+39408`
+     ← `LinkClass` ← `DefineClass` ← `FindClass` ← `VdexFile::ComputeClassStatus`
+     ← `VerifyClass` ← `jit::ZygoteVerificationTask::Run`（w38d tee L2789–2810）；
+  5. init 收尸后于 ~177.1s 重启 zygote（`... started service 'zygote' has pid 363`，
+     w38d tee L2865）。**因此 system_server/PackageManager 从未获得启动机会**——
+     波37「疑 system_server 崩溃级联」经本波取证**否定**。
+- **【实测】JIT 不是主因**：vendor build.prop 设 `dalvik.vm.usejit=false`
+  （init 实测 `Overriding previous property 'dalvik.vm.usejit':'true' with new value 'false'`，
+  w38e tee L271；zygote option `-Xusejit:false` w38e tee L1811）后，同一
+  NumberFormatException 仍在（w38e tee L2438、w38f tee L2721）。
+- **【实测】另一条非必现 ABORT 链（二次风险）**：w38c 一次运行在 VM 初始化早期
+  libopenjdk `JNI_OnLoad → jniRegisterNativeMethods` 注册
+  `java.io.Console.encoding()` 时抛 `NoSuchMethodError`，触发
+  `Thread::AssertNoPendingException → Runtime::Abort`（w38c tee L1985–2083）。
+  同类配置的 w38d/e/f 未复现，判定为时序相关，非确定性。
+- **【实测】logcat 取证通道建立**：`logcat -f /dev/console` 可把 main/events/crash
+  缓冲区实时打到串口（w38c/d 起 tee 出现 `--------- beginning of main` 与 Java 日志）；
+  `logcat -f /dev/kmsg` 仍全部 exit 1（原因未定位）。这是本波能拿到 zygote Java
+  栈的直接原因。
+- **【推断】根因方向**：primary 是 **Java 致命异常**（BouncyCastle 解析 OID 时
+  `Integer.parseInt("1")` 失败）。`parseInt("1")` 在正确 JVM 上不可能失败，
+  指向运行环境/数据层面异常（解释器执行、String.charAt、或常量数据被破坏）；
+  因宿主负载过高，隔离验证（自建最小 DEX，见 38.4）**未完成**，故不宣称已定位到
+  ISA/访存缺陷。secondary SIGSEGV 发生在 VM shutdown 并发验证期，疑为关停竞态或
+  同源数据异常。
+
+### 38.2 证据链（命令/文件/关键行）
+
+| 环节 | 命令/文件 | 关键行 |
+|---|---|---|
+| 长跑 | `build/w38/run_w38{d,e,f}.sh`（`--jit 0 --max 9.9e9`） | `long-j0-w38d.{tee,err}` 等 |
+| zygote VM init 成功 | w38d.tee L1795–1798 | `START com.android.internal.os.ZygoteInit` / `Using default boot image` |
+| primary 异常 | w38d.tee L2524–2605 | `NumberFormatException: For input string: "1"` + BC 栈 |
+| 升级致命 | w38d.tee L2571/L2612 | `System zygote died with fatal exception` / `Shutting down VM` |
+| secondary SIGSEGV | w38d.tee L2789–2810 | tombstone：`Jit thread pool`、`SEGV_ACCERR far=0x726da690`、`LinkMethods+39408` |
+| init 重启 | w38d.tee L2865 | `started service 'zygote' has pid 363` |
+| JIT off 复现 | w38e.tee L271/L1811/L2438；w38f.tee L2721 | 同上异常依旧 |
+| 非必现 ABORT | w38c.tee L1985–2083 | `Failed to register native method java.io.Console.encoding()` → `Runtime::Abort` |
+| console 通道生效 | w38c.tee L487 | `--------- beginning of main`（`-f /dev/console`） |
+
+### 38.3 诊断设施改动（默认关闭，env 门控；`core/arm64.c`）
+
+- `ARMEMU_EXIT_COMM=1`：EL0 退出/致命信号时读内核 per-cpu `__entry_task`
+  （本 ACK android14-6.1 符号 VA，随内核版本失效）扫描 task_struct 前部候选
+  comm，给 `[trace-exit]/[exit]` 归因；带分块读容忍末页未映射。
+- `ARMEMU_TRACE_DUMP_ZERO=1`：`exit_group(0)` 也导出环形 syscall 现场
+  （此前仅 status!=0 导出）。
+- `ARMEMU_EXIT_RING_LO/HI`、`ARMEMU_EXIT_RING_ONLY_EXIT`：退出现场环的
+  cycle 窗口过滤与「只 dump exit/exit_group」，避免长跑中被 cgroup SIGKILL
+  噪声耗尽 dump 配额。
+- 以上均默认关闭；热路径只增加常数次判断，Debian 真核路径逐字节不变（见 38.5）。
+
+### 38.4 修复/推进与结构性缺口
+
+- **本波未修复阻塞性缺陷**：blocking 根因（`Integer.parseInt("1")` 异常）未隔离到
+  具体指令/数据，不满足「确定性缺陷即修」的前提；已完成的只是取证闭环与诊断设施。
+- **推进（可复现资产）**：`tools/android/make_vendor_img.py` VENDOR_CIL 增
+  `dumpstate→kmsg_device/console_device` 写、`zygote→vendor_file` 读；新增
+  `tools/android/assets/armemu_force_w38d.rc`（main/events/crash → /dev/console）。
+  vendor-w38d/e/f/k 镜像均由该脚本生成。
+- **【未核验】隔离实验**：自写最小 DEX（`build/w38/mkdextest.py`，Test.main 依次
+  `Integer.parseInt("1"/"123"/"-5")`）经 `--file` 注入 vendor、以
+  `app_process -classpath ... Test` 运行。首轮因 DEX 头 `map_off` 字段错位被 ART
+  判 Bad checksum；修正后环境（共享容器 load average 20–29，模拟器仅得 ~15–20% CPU）
+  无法在本轮内跑到该用例（需 guest ~136s，>1h wall），故 **parseInt 是否被误执行
+  未核验**。
+- **下一阻塞与方案（工作量）**：
+  1. **primary**：在低负载窗口重跑 DEX 隔离用例（0.5 人日）；若 parseInt 仍失败，
+     用 Unicorn oracle 对拍 ART/libcore 的 `Integer.parseInt`/`String.charAt`
+     本地 ARM 代码（1–2 人日）；若 parseInt 正常，则转向「zygote 常量/字符串数据
+     被破坏」取证（guest 侧 `/proc/self/maps`+mem 导出或 `dd` 到 console 比对，
+     1 人日）。
+  2. **console.encoding ABORT**：非必现，需低负载下复跑统计；如复现，用
+     `ARMEMU_TRACE_PROC=app_process` + FindClass 现场定位（0.5 人日）。
+  3. **system_server 阶段前置**：越过 zygote preload 后才会暴露的 VINTF manifest、
+     HWC/Gralloc/Vulkan HAL、keystore2/audioserver SIGSEGV 风暴等结构性缺口（见 §37）。
+  4. `logcat -f /dev/kmsg` exit 1 未定位（console 旁路已可用，非阻塞）。
+- **欠账**：停 SF 的 headless 规避延续（§37）；system 服务 onrestart 不能经 vendor
+  override 修改；未改 GSI `system.img`、未 git commit/push。
+
+### 38.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；asm **53/53**；fpvec **1435/1435**；SELFTEST PASS；ANDROID BOOTIMG PASS；memguard failures=0 | `build/w38/reg-check.log`（`rc.txt`: check rc=0） |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w38/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS（kernel=512 vendor_rd=22 generic_rd=23 bc=30） | `build/w38/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w38/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`，与 w33/w36/w37 基线**完全相同** | `build/w38/reg-debian.log` |
+| Android 长跑（诊断） | rc=1 err=0 | w38d cycles=9,899,844,215 / wall 690.4s；取得 zygote Java fatal 栈与 Jit thread pool tombstone | `build/w38/long-j0-w38d.*` |
+
+**目标达成度**：**未越过 175s 到达 system_server/PackageManager**；已把「~175s
+zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出下一波可直接执行的
+隔离方案。**不宣称**已进入 system_server。
