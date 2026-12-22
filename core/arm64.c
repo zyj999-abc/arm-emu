@@ -2465,7 +2465,8 @@ ARMEMU_INLINE int cond_ok(uint32_t nzcv, uint32_t cond) {
         case 12: return z == 0 && n == v;  /* GT */
         case 13: return z == 1 || n != v;  /* LE */
         case 14: return 1;                 /* AL */
-        default: return 0;
+        default: return 1;                 /* 1111：Unicorn/QEMU arm_test_cc 映射为
+                                            * ALWAYS（波41 差分；架构 NV 保留） */
     }
 }
 
@@ -2722,18 +2723,19 @@ ARMEMU_INLINE uint32_t fp_host_flags(void) {
     return r;
 }
 
-/* ARM NaN 传播：任一 SNaN 取 quiet 后的第一个；否则第二操作数 QNaN 优先。 */
+/* ARM NaN 传播：任一 SNaN 取 quiet 后的该操作数；否则首个 NaN（Rn）
+ * 优先（Unicorn/QEMU float*_add/mul 逐组合实测，波41）。 */
 ARMEMU_INLINE uint32_t fp32_nan_result(uint32_t a, uint32_t b) {
     if (fp32_is_snan(a)) return fp32_quiet(a);
     if (fp32_is_snan(b)) return fp32_quiet(b);
-    if (fp32_is_nan(b))  return b;
-    return a;
+    if (fp32_is_nan(a))  return a;
+    return b;
 }
 ARMEMU_INLINE uint64_t fp64_nan_result(uint64_t a, uint64_t b) {
     if (fp64_is_snan(a)) return fp64_quiet(a);
     if (fp64_is_snan(b)) return fp64_quiet(b);
-    if (fp64_is_nan(b))  return b;
-    return a;
+    if (fp64_is_nan(a))  return a;
+    return b;
 }
 
 enum { FPM_ADD = 0, FPM_SUB, FPM_MUL, FPM_DIV, FPM_SQRT };
@@ -2806,6 +2808,156 @@ static uint64_t fp_raw64(int op, uint64_t ab, uint64_t bb, int ftz, uint32_t *fl
     return fp_f64_u64(vr);
 }
 
+/* FP max/min 二元归约（pairwise/across）。number_op=0：FMAX/FMIN，
+ * 任一操作数为 NaN 即返回首个 NaN 的 quiet 位型；number_op=1：FMAXNM/
+ * FMINNM，忽略 NaN（全 NaN 才回默认 NaN）。SNaN 置 IOC（Unicorn 实证）。
+ * 符号零：max 取 +0 优先、min 取 -0 优先。 */
+ARMEMU_INLINE uint32_t fp_maxmin32(uint32_t a, uint32_t b, int is_min,
+                                   int number_op, uint32_t *fl) {
+    int an = fp32_is_nan(a), bn = fp32_is_nan(b);
+    if (an || bn) {
+        int asn = fp32_is_snan(a), bsn = fp32_is_snan(b);
+        if (asn || bsn) {                       /* SNaN：传播 quiet 位型 */
+            *fl |= ARMEMU_FPSR_IOC;
+            return fp32_quiet(asn ? a : b);
+        }
+        if (number_op) {
+            if (an && bn) return fp32_quiet(a);
+            return an ? b : a;
+        }
+        return fp32_quiet(an ? a : b);
+    }
+    if ((a & 0x7FFFFFFFu) == 0 && (b & 0x7FFFFFFFu) == 0)
+        return is_min ? (a | b) : (a & b);
+    float fa = fp_u32_f32(a), fb = fp_u32_f32(b);
+    int take_b = is_min ? (fb < fa) : (fb > fa);
+    return take_b ? b : a;
+}
+ARMEMU_INLINE uint64_t fp_maxmin64(uint64_t a, uint64_t b, int is_min,
+                                   int number_op, uint32_t *fl) {
+    int an = fp64_is_nan(a), bn = fp64_is_nan(b);
+    if (an || bn) {
+        int asn = fp64_is_snan(a), bsn = fp64_is_snan(b);
+        if (asn || bsn) {
+            *fl |= ARMEMU_FPSR_IOC;
+            return fp64_quiet(asn ? a : b);
+        }
+        if (number_op) {
+            if (an && bn) return fp64_quiet(a);
+            return an ? b : a;
+        }
+        return fp64_quiet(an ? a : b);
+    }
+    if ((a & 0x7FFFFFFFFFFFFFFFull) == 0 && (b & 0x7FFFFFFFFFFFFFFFull) == 0)
+        return is_min ? (a | b) : (a & b);
+    double da = fp_u64_f64(a), db = fp_u64_f64(b);
+    int take_b = is_min ? (db < da) : (db > da);
+    return take_b ? b : a;
+}
+
+ARMEMU_INLINE uint32_t fp_fma_nan32(uint32_t a, uint32_t b, uint32_t c,
+                                   uint32_t *fl);
+ARMEMU_INLINE uint64_t fp_fma_nan64(uint64_t a, uint64_t b, uint64_t c,
+                                   uint32_t *fl);
+
+/* 融合乘加（FMADD/FMSUB/FNMADD/FNMSUB）：NaN 输入取首个 NaN 的 quiet 位型
+ * o1/o0 为编码位：00=FMADD 01=FMSUB 10=FNMADD 11=FNMSUB。 */
+ARMEMU_INLINE uint32_t fp_fma32(uint32_t ab, uint32_t bb, uint32_t cb,
+                                int o1, int o0, int ftz, uint32_t *fl) {
+    uint32_t a = ab, b = bb, c = cb;
+    *fl = 0;
+    /* Unicorn 逐项先取反再选 NaN：o1 取反 c，o0!=o1 取反 a。
+     * 取反 NaN 会翻转符号位，直接影响选中的 NaN 位型（实测）。 */
+    if (o1) c ^= 0x80000000u;
+    if (o0 != o1) a ^= 0x80000000u;
+    int an = fp32_is_nan(a), bn = fp32_is_nan(b), cn = fp32_is_nan(c);
+    if (an || bn || cn)
+        return fp_fma_nan32(a, b, c, fl);
+    if (ftz && (fp32_is_denorm(a) || fp32_is_denorm(b) || fp32_is_denorm(c))) {
+        *fl |= ARMEMU_FPSR_IDC;
+        if (fp32_is_denorm(a)) a &= 0x80000000u;
+        if (fp32_is_denorm(b)) b &= 0x80000000u;
+        if (fp32_is_denorm(c)) c &= 0x80000000u;
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile float va = fp_u32_f32(a), vb = fp_u32_f32(b), vc = fp_u32_f32(c);
+    volatile float vr = fmaf(va, vb, vc);
+    *fl |= fp_host_flags();
+    if (*fl & ARMEMU_FPSR_IOC) return ARMEMU_FP32_DEFAULT_NAN;
+    uint32_t r = fp_f32_u32(vr);
+    if (ftz && fp32_is_denorm(r)) { *fl |= ARMEMU_FPSR_IDC; r &= 0x80000000u; }
+    return r;
+}
+ARMEMU_INLINE uint64_t fp_fma64(uint64_t ab, uint64_t bb, uint64_t cb,
+                                int o1, int o0, int ftz, uint32_t *fl) {
+    uint64_t a = ab, b = bb, c = cb;
+    *fl = 0;
+    if (o1) c ^= 0x8000000000000000ull;
+    if (o0 != o1) a ^= 0x8000000000000000ull;
+    int an = fp64_is_nan(a), bn = fp64_is_nan(b), cn = fp64_is_nan(c);
+    if (an || bn || cn)
+        return fp_fma_nan64(a, b, c, fl);
+    if (ftz && (fp64_is_denorm(a) || fp64_is_denorm(b) || fp64_is_denorm(c))) {
+        *fl |= ARMEMU_FPSR_IDC;
+        if (fp64_is_denorm(a)) a &= 0x8000000000000000ull;
+        if (fp64_is_denorm(b)) b &= 0x8000000000000000ull;
+        if (fp64_is_denorm(c)) c &= 0x8000000000000000ull;
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double va = fp_u64_f64(a), vb = fp_u64_f64(b), vc = fp_u64_f64(c);
+    volatile double vr = fma(va, vb, vc);
+    *fl |= fp_host_flags();
+    if (*fl & ARMEMU_FPSR_IOC) return ARMEMU_FP64_DEFAULT_NAN;
+    uint64_t r = fp_f64_u64(vr);
+    if (ftz && fp64_is_denorm(r)) { *fl |= ARMEMU_FPSR_IDC; r &= 0x8000000000000000ull; }
+    return r;
+}
+
+/* FMA NaN 选择：按 ARM pickNaNMulAdd 顺序 c(sNaN)→a(sNaN)→b(sNaN)→
+ * c(qNaN)→a(qNaN)→b；(inf,zero,qNaN) 组合返回默认 NaN。
+ * 与 Unicorn/QEMU float muladd 逐组合实测对齐（波41）。 */
+ARMEMU_INLINE uint32_t fp_fma_nan32(uint32_t a, uint32_t b, uint32_t c,
+                                   uint32_t *fl) {
+    int ain = fp32_is_nan(a), bin = fp32_is_nan(b), cin = fp32_is_nan(c);
+    int asn = fp32_is_snan(a), bsn = fp32_is_snan(b), csn = fp32_is_snan(c);
+    if (asn || bsn || csn) *fl |= ARMEMU_FPSR_IOC;
+    int ainf = ((a >> 23) & 0xFFu) == 0xFFu && (a & 0x7FFFFFu) == 0;
+    int binf = ((b >> 23) & 0xFFu) == 0xFFu && (b & 0x7FFFFFu) == 0;
+    int azer = (a & 0x7FFFFFFFu) == 0, bzer = (b & 0x7FFFFFFFu) == 0;
+    if ((ainf && bzer) || (azer && binf)) {
+        if (cin && !csn) { *fl |= ARMEMU_FPSR_IOC;
+                           return ARMEMU_FP32_DEFAULT_NAN; }
+    }
+    if (csn) return fp32_quiet(c);
+    if (asn) return fp32_quiet(a);
+    if (bsn) return fp32_quiet(b);
+    if (cin) return c;
+    if (ain) return a;
+    return b;
+}
+ARMEMU_INLINE uint64_t fp_fma_nan64(uint64_t a, uint64_t b, uint64_t c,
+                                   uint32_t *fl) {
+    int ain = fp64_is_nan(a), bin = fp64_is_nan(b), cin = fp64_is_nan(c);
+    int asn = fp64_is_snan(a), bsn = fp64_is_snan(b), csn = fp64_is_snan(c);
+    if (asn || bsn || csn) *fl |= ARMEMU_FPSR_IOC;
+    int ainf = (a & 0x7FF0000000000000ull) == 0x7FF0000000000000ull &&
+               (a & 0x000FFFFFFFFFFFFFull) == 0;
+    int binf = (b & 0x7FF0000000000000ull) == 0x7FF0000000000000ull &&
+               (b & 0x000FFFFFFFFFFFFFull) == 0;
+    int azer = (a & 0x7FFFFFFFFFFFFFFFull) == 0;
+    int bzer = (b & 0x7FFFFFFFFFFFFFFFull) == 0;
+    if ((ainf && bzer) || (azer && binf)) {
+        if (cin && !csn) { *fl |= ARMEMU_FPSR_IOC;
+                           return ARMEMU_FP64_DEFAULT_NAN; }
+    }
+    if (csn) return fp64_quiet(c);
+    if (asn) return fp64_quiet(a);
+    if (bsn) return fp64_quiet(b);
+    if (cin) return c;
+    if (ain) return a;
+    return b;
+}
+
 /* FCVT* 整数转换的舍入模式（ARM FCVTZS/PS/MS/AS 及其无符号变体）：
  * mode 0=Z(截断) 1=P(+inf) 2=M(-inf) 3=A(最近，ties away)。
  * 饱和/IOC/IXC 语义与原 FCVTZS/ZU 实现一致，仅「舍入到整数值」一步不同。 */
@@ -2836,14 +2988,16 @@ static uint64_t fp_fcvtr(int mode, int dest_wide, int unsign, double v,
         }
         default: tv = trunc(v); break;                       /* Z */
     }
-    if (tv != v) *fl |= ARMEMU_FPSR_IXC;
+    int inexact = (tv != v);        /* 越界/无效时不叠加 IXC（Unicorn 实证） */
     if (unsign) {
         if (tv < 0.0) { *fl |= ARMEMU_FPSR_IOC; return 0; }
         if (tv >= uhi) { *fl |= ARMEMU_FPSR_IOC; return sat_u; }
+        if (inexact) *fl |= ARMEMU_FPSR_IXC;
         return (uint64_t)tv;
     }
     if (tv < -shi) { *fl |= ARMEMU_FPSR_IOC; return sat_neg; }
     if (tv >= shi) { *fl |= ARMEMU_FPSR_IOC; return sat_pos; }
+    if (inexact) *fl |= ARMEMU_FPSR_IXC;
     return (uint64_t)(int64_t)tv;
 }
 
@@ -3047,12 +3201,15 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         return 0;
     }
     case FPF_FMOVR:
+        /* 先快照源再清目的，避免 rd==rn 就地形式被清零（波41）。 */
         if (wide) {
+            uint64_t r; memcpy(&r, e->fregs[d.rn], 8);
             memset(e->fregs[d.rd], 0, 16);
-            memcpy(e->fregs[d.rd], e->fregs[d.rn], 8);
+            memcpy(e->fregs[d.rd], &r, 8);
         } else {
+            uint32_t r; memcpy(&r, e->fregs[d.rn], 4);
             memset(e->fregs[d.rd], 0, 16);
-            memcpy(e->fregs[d.rd], e->fregs[d.rn], 4);
+            memcpy(e->fregs[d.rd], &r, 4);
         }
         return 0;
     case FPF_FADD: case FPF_FSUB: case FPF_FMUL: case FPF_FDIV:
@@ -3181,11 +3338,11 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         if (wd) {
             uint64_t b; memcpy(&b, e->fregs[d.rn], 8);
             if (ftz && fp64_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x8000000000000000ull; }
-            res = fp_fcvtr(0, 0, unsign, fp_u64_f64(b), &fl);
+            res = fp_fcvtr(0, wd, unsign, fp_u64_f64(b), &fl);
         } else {
             uint32_t b; memcpy(&b, e->fregs[d.rn], 4);
             if (ftz && fp32_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x80000000u; }
-            res = fp_fcvtr(0, 0, unsign, (double)fp_u32_f32(b), &fl);
+            res = fp_fcvtr(0, wd, unsign, (double)fp_u32_f32(b), &fl);
         }
         e->fpsr |= fl;
         memset(e->fregs[d.rd], 0, 16);
@@ -3255,7 +3412,7 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&a, e->fregs[d.rn], 8);
             if (!use_zero) memcpy(&b, e->fregs[d.rm], 8);
             if (fp64_is_nan(a) || fp64_is_nan(b)) {
-                if (fcpe || fp64_is_snan(a) || fp64_is_snan(b))
+                if (fp64_is_snan(a) || fp64_is_snan(b) || fcpe)
                     e->fpsr |= ARMEMU_FPSR_IOC;
                 nzb = 3;
             } else {
@@ -3267,7 +3424,7 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&a, e->fregs[d.rn], 4);
             if (!use_zero) memcpy(&b, e->fregs[d.rm], 4);
             if (fp32_is_nan(a) || fp32_is_nan(b)) {
-                if (fcpe || fp32_is_snan(a) || fp32_is_snan(b))
+                if (fp32_is_snan(a) || fp32_is_snan(b) || fcpe)
                     e->fpsr |= ARMEMU_FPSR_IOC;
                 nzb = 3;
             } else {
@@ -3287,7 +3444,7 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&ua, e->fregs[d.rn], 8);
             memcpy(&ub, e->fregs[d.rm], 8);
             if (fp64_is_nan(ua) || fp64_is_nan(ub)) {
-                if (fp64_is_snan(ua) || fp64_is_snan(ub))
+                if (fp64_is_snan(ua) || fp64_is_snan(ub) || (w >> 4 & 1))
                     flc |= ARMEMU_FPSR_IOC;
                 nib = 3;
             } else {
@@ -3298,7 +3455,7 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&a, e->fregs[d.rn], 4);
             memcpy(&b, e->fregs[d.rm], 4);
             if (fp32_is_nan(a) || fp32_is_nan(b)) {
-                if (fp32_is_snan(a) || fp32_is_snan(b))
+                if (fp32_is_snan(a) || fp32_is_snan(b) || (w >> 4 & 1))
                     flc |= ARMEMU_FPSR_IOC;
                 nib = 3;
             } else {
@@ -3306,11 +3463,13 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
                 nib = (da > db) ? 2 : (da < db) ? 8 : 6;
             }
         }
-        e->fpsr |= flc;
-        if (cond_ok(e->nzcv, d.cond))
+        if (cond_ok(e->nzcv, d.cond)) {
+            e->fpsr |= flc;                /* 条件不成立时跳过比较与标志
+                                            * （Unicorn FCCMP 实测） */
             e->nzcv = nib;
-        else
+        } else {
             e->nzcv = d.rd & 0xFu;
+        }
         return 0;
     }
     case FPF_FCSEL: {
@@ -3383,39 +3542,26 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         return 0;
     }
     case FPF_FMA: {
-        /* 标量融合乘加：用宿主 libm fma/fmaf（单次舍入）。 */
+        /* 标量融合乘加：fp_fma32/64 提供 NaN/SNaN/IOC、宿主异常→FPSR、
+         * 单次舍入与 FTZ（旧实现用 long double 比较 IXC，漏报且不置位）。 */
         int o1 = (int)fld(w, 21, 21), o0 = (int)fld(w, 15, 15);
         uint32_t ra = fld(w, 14, 10);
+        int ftz = fp_ftz(e);
+        fl = 0;
         if (wide) {
-            uint64_t ub, vb, cb;
+            uint64_t ub, vb, cb, rr;
             memcpy(&ub, e->fregs[d.rn], 8);
             memcpy(&vb, e->fregs[d.rm], 8);
             memcpy(&cb, e->fregs[ra], 8);
-            double a = fp_u64_f64(ub), b = fp_u64_f64(vb),
-                   c = fp_u64_f64(cb), r;
-            long double t;
-            if (!o1 && !o0)      { r = fma(a, b, c);   t = (long double)a * b + c; }
-            else if (!o1 && o0)  { r = fma(-a, b, c);  t = (long double)c - (long double)a * b; }
-            else if (o1 && !o0)  { r = -fma(a, b, c);  t = -((long double)a * b + c); }
-            else                 { r = fma(a, b, -c);  t = (long double)a * b - c; }
-            fl = ((long double)r != t) ? ARMEMU_FPSR_IXC : 0;
-            uint64_t rr = fp_f64_u64(r);
+            rr = fp_fma64(ub, vb, cb, o1, o0, ftz, &fl);
             memset(e->fregs[d.rd], 0, 16);
             memcpy(e->fregs[d.rd], &rr, 8);
         } else {
-            uint32_t ub, vb, cb;
+            uint32_t ub, vb, cb, rr;
             memcpy(&ub, e->fregs[d.rn], 4);
             memcpy(&vb, e->fregs[d.rm], 4);
             memcpy(&cb, e->fregs[ra], 4);
-            float a = fp_u32_f32(ub), b = fp_u32_f32(vb),
-                  c = fp_u32_f32(cb), r;
-            long double t;
-            if (!o1 && !o0)      { r = fmaf(a, b, c);   t = (long double)a * b + c; }
-            else if (!o1 && o0)  { r = fmaf(-a, b, c);  t = (long double)c - (long double)a * b; }
-            else if (o1 && !o0)  { r = -fmaf(a, b, c);  t = -((long double)a * b + c); }
-            else                 { r = fmaf(a, b, -c);  t = (long double)a * b - c; }
-            fl = ((long double)r != t) ? ARMEMU_FPSR_IXC : 0;
-            uint32_t rr = fp_f32_u32(r);
+            rr = fp_fma32(ub, vb, cb, o1, o0, ftz, &fl);
             memset(e->fregs[d.rd], 0, 16);
             memcpy(e->fregs[d.rd], &rr, 4);
         }
@@ -3708,14 +3854,14 @@ static int neon_decode(uint32_t w, ndec *d) {
     if ((w & 0xBFA0FC00u) == 0x0E20D400u) { d->f = NF_FVEC; d->kind = 0; return 0; }
     if ((w & 0xBFA0FC00u) == 0x0EA0D400u) { d->f = NF_FVEC; d->kind = 1; return 0; }
     if ((w & 0xBFA0FC00u) == 0x2E20DC00u) { d->f = NF_FVEC; d->kind = 2; return 0; }
-    if ((w & 0xBFA0FC00u) == 0x0EA0F800u) { d->f = NF_FVEC; d->kind = 3; return 0; }
-    if ((w & 0xBFA0FC00u) == 0x2EA0F800u) { d->f = NF_FVEC; d->kind = 4; return 0; }
+    if ((w & 0xBFB0FC00u) == 0x0EA0F800u) { d->f = NF_FVEC; d->kind = 3; return 0; }
+    if ((w & 0xBFB0FC00u) == 0x2EA0F800u) { d->f = NF_FVEC; d->kind = 4; return 0; }
     if ((w & 0xBFA0FC00u) == 0x0E20E400u) { d->f = NF_FVEC; d->kind = 5; return 0; }
     if ((w & 0xBFA0FC00u) == 0x2EA0E400u) { d->f = NF_FVEC; d->kind = 6; return 0; }
     if ((w & 0xBFA0FC00u) == 0x2E20E400u) { d->f = NF_FVEC; d->kind = 7; return 0; }
-    if ((w & 0xBFA0FC00u) == 0x0EA0D800u) { d->f = NF_FVEC; d->kind = 5; d->imm0 = 1; return 0; }
-    if ((w & 0xBFA0FC00u) == 0x0EA0C800u) { d->f = NF_FVEC; d->kind = 6; d->imm0 = 1; return 0; }
-    if ((w & 0xBFA0FC00u) == 0x2EA0C800u) { d->f = NF_FVEC; d->kind = 7; d->imm0 = 1; return 0; }
+    if ((w & 0xBFB0FC00u) == 0x0EA0D800u) { d->f = NF_FVEC; d->kind = 5; d->imm0 = 1; return 0; }
+    if ((w & 0xBFB0FC00u) == 0x0EA0C800u) { d->f = NF_FVEC; d->kind = 6; d->imm0 = 1; return 0; }
+    if ((w & 0xBFB0FC00u) == 0x2EA0C800u) { d->f = NF_FVEC; d->kind = 7; d->imm0 = 1; return 0; }
     /* CSEL/CSINC/CSINV/CSNEG（含别名） */
     if ((w & 0x1FE00000u) == 0x1A800000u) {
         d->f = NF_CSEL;
@@ -4619,8 +4765,11 @@ static int neon_fvec_one(emu64 *e, uint32_t insn, int kind, int imm0) {
                 memcpy(&a, e->fregs[rn] + i * 8, 8);
                 if (!imm0) memcpy(&b, e->fregs[rm] + i * 8, 8);
                 if (fp64_is_nan(a) || fp64_is_nan(b)) {
-                    if (fp64_is_snan(a) || fp64_is_snan(b))
-                        fl |= ARMEMU_FPSR_IOC;
+                    /* FCMEQ 为 quiet 比较（仅 SNaN 置 IOC）；FCMGT/FCMGE
+                     * 对任一 NaN 置 IOC（Unicorn 逐型实测）。 */
+                    int sig = (kind == 5) ? (fp64_is_snan(a) || fp64_is_snan(b))
+                                          : 1;
+                    if (sig) fl |= ARMEMU_FPSR_IOC;
                 } else {
                     double da = fp_u64_f64(a), db = fp_u64_f64(b);
                     hit = kind == 5 ? (da == db) : kind == 6 ? (da > db) : (da >= db);
@@ -4630,8 +4779,9 @@ static int neon_fvec_one(emu64 *e, uint32_t insn, int kind, int imm0) {
                 memcpy(&a, e->fregs[rn] + i * 4, 4);
                 if (!imm0) memcpy(&b, e->fregs[rm] + i * 4, 4);
                 if (fp32_is_nan(a) || fp32_is_nan(b)) {
-                    if (fp32_is_snan(a) || fp32_is_snan(b))
-                        fl |= ARMEMU_FPSR_IOC;
+                    int sig = (kind == 5) ? (fp32_is_snan(a) || fp32_is_snan(b))
+                                          : 1;
+                    if (sig) fl |= ARMEMU_FPSR_IOC;
                 } else {
                     float fa = fp_u32_f32(a), fb = fp_u32_f32(b);
                     hit = kind == 5 ? (fa == fb) : kind == 6 ? (fa > fb) : (fa >= fb);
@@ -7263,7 +7413,7 @@ static int step(emu64 *e) {
      * 编码 0q001110 size 11000 11011 10 Rn Rd：size=b23:22（00=B/01=H/10=S），
      * 结果零扩展（上半清零）；size=11 保留 → 显式非法 --- */
     DISP_32: dc_put(insn, 32);
-    if ((insn & 0xBF3FB800u) == 0x0E31B800u) {
+    if ((insn & 0xBF3FFC00u) == 0x0E31B800u) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
         int q = (insn >> 30) & 1;
         int lb = 1 << ((insn >> 22) & 3);         /* 源 lane 字节数：B=1/H=2/S=4 */
@@ -7302,22 +7452,32 @@ static int step(emu64 *e) {
         int is_uaddlp = (pat == 0x2E202800u);
         int is_sadalp = (pat == 0x0E206800u);
         int is_uadalp = (pat == 0x2E206800u);
-        int is_faddp   = (pat == 0x3E30D800u);
-        int is_fmaxp   = (pat == 0x3E30F800u);
-        int is_fminp   = (pat == 0x3EB0F800u);
-        int is_fmaxnmp = (pat == 0x3E30C800u);
-        int is_fminnmp = (pat == 0x3EB0C800u);
-        int is_fmaxv   = (pat == 0x2E30F800u);
-        int is_fminv   = (pat == 0x2EB0F800u);
-        int is_fmaxnmv = (pat == 0x2E30C800u);
-        int is_fminnmv = (pat == 0x2EB0C800u);
+        /* 浮点 across/成对：bit23=min、bit22=D、U(bit29)=1（H 形式 U=0
+         * 不在支持范围，显式拒绝）。fppat 固定 bits23:20，避免 FMAX*/
+        /* FMIN* 因 bit23 未屏蔽而撞车（波41 Unicorn 差分实测）。 */
+        uint32_t fppat = insn & 0xBFFFFC00u;
+        int fu = (insn >> 29) & 1;
+        int fmn = (insn >> 23) & 1;
+        int fsz = (insn >> 22) & 1;
+        int is_faddp   = fu && !fmn && (fppat == (0x3E30D800u | (fsz << 22)));
+        int is_fmaxp   = fu && !fmn && (fppat == (0x3E30F800u | (fsz << 22)));
+        int is_fminp   = fu &&  fmn && (fppat == (0x3EB0F800u | (fsz << 22)));
+        int is_fmaxnmp = fu && !fmn && (fppat == (0x3E30C800u | (fsz << 22)));
+        int is_fminnmp = fu &&  fmn && (fppat == (0x3EB0C800u | (fsz << 22)));
+        int is_fmaxv   = fu && !fmn && (fppat == 0x2E30F800u);
+        int is_fminv   = fu &&  fmn && (fppat == 0x2EB0F800u);
+        int is_fmaxnmv = fu && !fmn && (fppat == 0x2E30C800u);
+        int is_fminnmv = fu &&  fmn && (fppat == 0x2EB0C800u);
         int fp_across = is_faddp || is_fmaxp || is_fminp || is_fmaxnmp || is_fminnmp ||
                         is_fmaxv || is_fminv || is_fmaxnmv || is_fminnmv;
         if (is_saddlv || is_uaddlv || is_smaxv || is_umaxv || is_sminv || is_uminv ||
             is_saddlp || is_uaddlp || is_sadalp || is_uadalp || fp_across) {
             int q = (insn >> 30) & 1;
             int size = (insn >> 22) & 3;
-            if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
+            /* size==3（bits23:22=11）仅对整数跨向量非法；标量 FP pairwise
+             * D 形态该两位为 11，必须放行（旧码误拒导致 fminp.d/fminnmp.d
+             * 被判非法）。 */
+            if (size == 3 && !fp_across) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
             int lb = 1 << size;
             uint32_t rd = insn & 31, rn = (insn >> 5) & 31;
             uint8_t tmp[16];
@@ -7340,24 +7500,13 @@ static int step(emu64 *e) {
                     if (is_saddlp || is_uaddlp) {
                         sum = a + b;
                     } else {
+                        /* SADALP/UADALP：成对和与 Vd 累加为模 2^(2*esize)
+                         * 环绕（Unicorn/QEMU neon_addl_* 实测不饱和；波41
+                         * 差分纠正旧实现的 Saturate 语义）。 */
                         uint64_t acc = a + b;
                         uint64_t cur = 0;
                         memcpy(&cur, e->fregs[rd] + j * rb, rb);
-                        if (sgn) {
-                            if (cur & (1ull << (rb * 8 - 1)))
-                                cur |= ~((1ull << (rb * 8)) - 1);
-                            int64_t sc = (int64_t)cur + (int64_t)acc;
-                            int64_t lo = -(int64_t)(1ull << (rb * 8 - 1));
-                            int64_t hi = (int64_t)((1ull << (rb * 8 - 1)) - 1);
-                            if (sc > hi) sc = hi;
-                            if (sc < lo) sc = lo;
-                            sum = (uint64_t)sc;
-                        } else {
-                            uint64_t uc = cur + acc;
-                            uint64_t hi = (rb == 8) ? ~0ull : ((1ull << (rb * 8)) - 1);
-                            if (uc > hi) uc = hi;
-                            sum = uc;
-                        }
+                        sum = cur + acc;
                     }
                     uint64_t m = (rb == 8) ? ~0ull : ((1ull << (rb * 8)) - 1);
                     memcpy(tmp + j * rb, &sum, rb);
@@ -7368,53 +7517,65 @@ static int step(emu64 *e) {
             }
 
             if (fp_across) {
-                /* 该族 size 字段：0=单精度(4B)、1=双精度(8B)；标量形态 Q=1、n=2 */
-                int flb = 1 << (size + 2);
-                int vec = is_fmaxv || is_fminv || is_fmaxnmv || is_fminnmv;
-                int n = vec ? ((q ? 16 : 8) / flb) : 2;
-                double best = 0; int have = 0;
-                uint64_t bits = 0;
-                for (int i = 0; i < n; i++) {
-                    double v;
+                int vec_across = is_fmaxv || is_fminv || is_fmaxnmv || is_fminnmv;
+                /* 标量 pairwise：S/D 由 bit22 定宽；向量 across 仅 S（H 形式
+                 * U=0 已在解码层拒绝）。 */
+                int flb = vec_across ? 4 : (fsz ? 8 : 4);
+                int n = vec_across ? ((q ? 16 : 8) / flb) : 2;
+                uint32_t fl = 0;
+                uint8_t out[8];
+                memset(out, 0, sizeof out);
+                if (is_faddp) {
+                    /* 标量 pairwise add：同寄存器相邻两 lane 做一次 FP 加，
+                     * 经 fp_raw* 取得正确的单次舍入与 FPSR 异常。 */
                     if (flb == 4) {
-                        uint32_t w; memcpy(&w, e->fregs[rn] + i * 4, 4);
-                        v = fp_u32_f32(w);
+                        uint32_t a = 0, b = 0, r;
+                        memcpy(&a, e->fregs[rn], 4);
+                        memcpy(&b, e->fregs[rn] + 4, 4);
+                        r = fp_raw32(FPM_ADD, a, b, fp_ftz(e), &fl);
+                        memcpy(out, &r, 4);
                     } else {
-                        uint64_t w; memcpy(&w, e->fregs[rn] + i * 8, 8);
-                        v = fp_u64_f64(w);
+                        uint64_t a = 0, b = 0, r;
+                        memcpy(&a, e->fregs[rn], 8);
+                        memcpy(&b, e->fregs[rn] + 8, 8);
+                        r = fp_raw64(FPM_ADD, a, b, fp_ftz(e), &fl);
+                        memcpy(out, &r, 8);
                     }
-                    if (!have) { best = v; bits = (flb == 4) ? f32_bits(v) : f64_bits(v); have = 1; continue; }
-                    uint64_t vb = (flb == 4) ? f32_bits(v) : f64_bits(v);
-                    int vnan = (flb == 4) ? fp32_is_nan(vb) : fp64_is_nan(vb);
-                    int bnan = (flb == 4) ? fp32_is_nan(bits) : fp64_is_nan(bits);
-                    int number_op = (is_fmaxnmp || is_fminnmp || is_fmaxnmv || is_fminnmv);
-                    if (vnan || bnan) {
-                        if (vnan && bnan) {
-                            bits = (flb == 4) ? ARMEMU_FP32_DEFAULT_NAN : ARMEMU_FP64_DEFAULT_NAN;
-                        } else if (vnan) {
-                            if (!number_op) { bits = (flb == 4) ? fp32_quiet(vb) : (vb | 0x0008000000000000ull); }
-                        } else {
-                            if (!number_op) { bits = (flb == 4) ? fp32_quiet(bits) : (bits | 0x0008000000000000ull); }
-                            else { bits = vb; best = v; }
-                        }
-                        continue;
-                    }
-                    if (is_faddp) {
-                        double r = best + v;
-                        best = r; bits = (flb == 4) ? f32_bits((float)r) : f64_bits(r);
-                    } else {
-                        int take;
-                        if (is_fmaxp || is_fmaxv || is_fmaxnmp || is_fmaxnmv)
-                            take = (v > best) || (v == best && vb < bits);
-                        else
-                            take = (v < best) || (v == best && vb < bits);
-                        if (take) { best = v; bits = vb; }
-                    }
+                } else if (flb == 4) {
+                uint32_t tv[16];
+                for (int i = 0; i < n; i++)
+                    memcpy(tv + i, e->fregs[rn] + i * 4, 4);
+                int m = n;
+                while (m > 1) {          /* ARM Reduce()：相邻成对逐层折半 */
+                    for (int i = 0; i < m / 2; i++)
+                        tv[i] = fp_maxmin32(tv[2 * i], tv[2 * i + 1],
+                                            is_fminp || is_fminv ||
+                                            is_fminnmp || is_fminnmv,
+                                            is_fmaxnmp || is_fminnmp ||
+                                            is_fmaxnmv || is_fminnmv, &fl);
+                    m /= 2;
                 }
-                memset(e->fregs[rd], 0, 16);
-                if (flb == 4) memcpy(e->fregs[rd], &bits, 4);
-                else          memcpy(e->fregs[rd], &bits, 8);
-                e->pc = next; return 0;
+                memcpy(out, tv, 4);
+            } else {
+                uint64_t tv[8];
+                for (int i = 0; i < n; i++)
+                    memcpy(tv + i, e->fregs[rn] + i * 8, 8);
+                int m = n;
+                while (m > 1) {
+                    for (int i = 0; i < m / 2; i++)
+                        tv[i] = fp_maxmin64(tv[2 * i], tv[2 * i + 1],
+                                            is_fminp || is_fminv ||
+                                            is_fminnmp || is_fminnmv,
+                                            is_fmaxnmp || is_fminnmp ||
+                                            is_fmaxnmv || is_fminnmv, &fl);
+                    m /= 2;
+                }
+                memcpy(out, tv, 8);
+            }
+            e->fpsr |= fl;
+            memset(e->fregs[rd], 0, 16);
+            memcpy(e->fregs[rd], out, flb);
+            e->pc = next; return 0;
             }
 
             /* 既有整数跨向量：SADDLV/UADDLV/SMAXV/UMAXV/SMINV/UMINV */
@@ -7514,7 +7675,9 @@ static int step(emu64 *e) {
             if (size == 3) { e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1; }
             int lb = 1 << size, db = lb * 2;
             int n = (q ? 16 : 8) / lb;
-            int src_off = q ? n : 0;          /* Q=1 用上半元素 */
+            /* Q=1（-2 形式）取源寄存器高半区：字节偏移恒为 8，
+             * 元素下标偏移 = 8/lb（旧码误用 n=元素数，越界读到下一寄存器）。 */
+            int src_off = q ? (8 / lb) : 0;
             int sgn = (is_smull || is_smlal);
             int acc = (is_umlal || is_smlal);
             uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
@@ -7886,6 +8049,10 @@ static int step(emu64 *e) {
         uint32_t rd = insn & 31, rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
         int q = (insn >> 30) & 1;
         int lb = 1 << ((insn >> 22) & 3);
+        if (lb == 8 && !q) {
+            /* .1d 形态未分配（Unicorn 实测拒绝），仅 .2d 合法 */
+            e->last_err = ARMEMU_ERR_ILLEGAL_INSN; return -1;
+        }
         int npairs = (q ? 16 : 8) / (2 * lb);
         uint8_t tmp[16];
         memset(tmp, 0, 16);
@@ -8199,8 +8366,14 @@ static int step(emu64 *e) {
             uint64_t a = 0;
             memcpy(&a, e->fregs[rn] + i * lb, lb);
             uint64_t r;
-            if (u) r = a >> shift;
-            else {
+            if (shift >= 8 * lb) {
+                /* esz=64 且 shift=64：逻辑右移为 0，算术右移按符号填充。
+                 * 必须特判，否则宿主 a>>64 为未定义行为（波41 差分实证）。 */
+                int neg = ((a >> (8 * lb - 1)) & 1) != 0;
+                r = (!u && neg) ? ~0ull : 0;
+            } else if (u) {
+                r = a >> shift;
+            } else {
                 int64_t s = (int64_t)(lb == 1 ? (int8_t)a : lb == 2 ? (int16_t)a :
                              lb == 4 ? (int32_t)a : (int64_t)a);
                 r = (uint64_t)(s >> shift);

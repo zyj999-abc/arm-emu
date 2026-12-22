@@ -18,3 +18,17 @@ void emu64_simd_dump(const emu64 *e, uint8_t *out) {
 
 uint64_t emu64_fpcr_get(const emu64 *e) { return e ? e->fpcr : 0; }
 uint64_t emu64_fpsr_get(const emu64 *e) { return e ? e->fpsr : 0; }
+
+/* 波41：差分水线注入初态（只新增导出，不改 core/）。
+ * emu64_simd_set: 写 V[i] 低 16 字节（i 越界忽略）。
+ * emu64_fpsr_set: 设 FPSR（用于 FP 语义复现含 IOC/IDC/DZC 累积）。 */
+void emu64_simd_set(emu64 *e, int i, const uint8_t *v) {
+    if (!e || !v || i < 0 || i > 31)
+        return;
+    memcpy(e->fregs[i], v, 16);
+}
+
+void emu64_fpsr_set(emu64 *e, uint64_t v) {
+    if (e)
+        e->fpsr = v;
+}

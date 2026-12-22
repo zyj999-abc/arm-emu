@@ -1318,3 +1318,22 @@
   触发后补 guest 越过 ~157s 的证据与 system_server/PackageManager 方向。
   **不宣称 preload 已越过。**
 - **欠账**：无 QEMU，Unicorn 唯一金标；未改 GSI `system.img`、未 git commit/push。
+
+## 31. 波41：SIMD/标量 FP 全量差分审计（Unicorn 金标，负载无关）
+
+- **审计（实测）**：新增 `tools/w41_simd_diff.py`，单指令程序经 shim 注入
+  V0–V31/FPSR，与 Unicorn 对照 X1–X30/V0–V31/NZCV/FPSR/PC；编码器自检 125/125
+  与 clang 汇编一致。终审 `--rounds 120 --seed 4141` → `build/w41/audit-final.log`：
+  **103 族 12458 例 0 分歧**（12337 语义一致 + 121 双侧同判非法），每族 ≥120。
+- **修复 17 处确定性缺陷**（`docs/research/simd-diff.md` §10.3 逐条含 file:line）：
+  ADDV/ADDP 门歧义、SMULL2 等高半源越界、FP pairwise/across 门漏 bit23、
+  SADALP/UADALP 误饱和、FMAXNMV 归约顺序、FMA NaN 选择与取反序、FCVTZS_R 宽度、
+  FMOV 就地清零、FCCMP E 位/条件门控、向量 FCMxx IOC、USHR/SSHR shift=esize UB、
+  ADDP `.1d`、cond=0xF、双 QNaN 取 Rn。
+- **双向单测**：`test_w41_simd_fp`（11 组）随 make check failures=0。
+- **回归（实测）**：make check RC=0（asm 53/53、fpvec 1435/1435、memguard=0）；
+  boottest/android_check/stress RC=0；Debian 真核 serial sha 见 §41。
+- **skip**：向量 pairwise FP 3-same、ABS/SQABS/SQNEG、FMULX、FMLA/FMLS、FP16、
+  非默认 FPCR(DN/FTZ) 未实现或未注入；加密簇不在本轮。
+- **欠账**：Android 长跑/zygote preload 复验仍受负载阻塞；未改 GSI system.img、
+  未 git commit/push。

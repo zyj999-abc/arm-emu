@@ -3647,3 +3647,44 @@ zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出�
   runtime 问题与 W 形缺陷的因果关系未证（可能同为更底层数据破坏的症状，也可能无关）。
 - **欠账**：preload 端到端复验受负载阻塞；`watch_low_load.sh` 触发后需补 cycles/
   guest 时间与 system_server 方向证据；未改 GSI `system.img`、未 git commit/push。
+
+## 41. 波41：SIMD/标量 FP 全量差分审计（Unicorn 金标，负载无关）
+
+### 41.1 结论
+
+- 新增 `tools/w41_simd_diff.py`：103 族 directed + 每族 ≥120 随机，终审
+  **12458 例 0 分歧**（12337 语义一致 + 121 双侧同判非法）；覆盖 X1–X30/V0–V31/NZCV/FPSR/PC。
+  编码器自检 125/125 与 clang 汇编一致。日志 `build/w41/audit-final.log`。
+- 修复 **17 处确定性缺陷**（ADDV/ADDP 解码歧义、SMULL2 高半越界、FP pairwise/across
+  门漏 bit23、SADALP/UADALP 误饱和、FMA NaN/取反序、FCVTZS_R 宽度、FMOV 就地清零、
+  FCCMP E 位与条件门控、向量 FCMxx IOC 规则、SSHR shift=esize UB、cond=0xF 等），
+  详见 `docs/research/simd-diff.md` §10.3。
+- 双向单测 `test_w41_simd_fp` 随 `make check` failures=0。
+
+### 41.2 覆盖与 skip
+
+- 覆盖：三操作数同宽（整数/FP）、3-diff（EXT/ZIP/UZP/TRN/UADDW/长乘/PMULL）、
+  移位立即数（USHR/SSHR/SHL/SHRN/SSHLL/USHLL）、比较·绝对值·取反（CMxx 寄存器/零、
+  NEG/FABS/FNEG、FCMxx）、跨 lane（ADDV/SADDLP/SADALP/FMAXP/FMINP/FMAXV/FMAXNMV 等）、
+  标量 FP 常用（FADD/FSUB/FMUL/FDIV/FSQRT/FMOV/FCVT/SCVTF/UCVTF/FRINT/FCMP/FCCMP/
+  FMADD/FCSEL/FMAX/FMIN）。
+- skip/缺口：向量 pairwise FP 3-same、ABS/SQABS/SQNEG、FMULX、FMLA/FMLS、FP16、
+  非默认 FPCR（DN/FTZ）未实现或未注入；加密簇不在本轮（波27 KAT 闭环）。
+
+### 41.3 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含新测）；asm 53/53；fpvec 1435/1435；enc 53/53；fdt 20+3 PASS；memguard/virtio failures=0 | `build/w41/reg-check.log` |
+| `make diff` | 0 | asm 53/53；fpvec 1435/1435（无回退） | `build/w41/reg-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w41/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS + fb PASS | `build/w41/reg-android.log` |
+| `python3 tools/stress.py` | 0 | PASS×4（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） | `build/w41/reg-stress.log` |
+| Debian `--jit 0 --max 2e9` | 1（预算耗尽，err=0） | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`（cycles=1,999,999,790，serial 15129B/156.978s），与 w33/w36/w37/w38/w39/w40 基线**逐字节一致** | `build/w41/reg-debian.log` |
+| 本波审计 | 0 | 12458 例 0 分歧（12337 一致 + 121 双侧非法）；enc-selftest 125/125 | `build/w41/audit-final.log` |
+
+### 41.4 风险与欠账
+
+- Unicorn 为唯一运行期金标；`cond=0xF` 按 QEMU `arm_test_cc` 映射 ALWAYS 对齐并记录。
+- FP16/DN/FTZ 模式、未实现 SIMD 大族留待后续波次；Android 长跑/zygote preload
+  复验仍受负载阻塞（本轮负载无关）。未改 GSI `system.img`、未 git commit/push。

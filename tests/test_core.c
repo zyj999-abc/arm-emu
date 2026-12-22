@@ -7571,6 +7571,175 @@ static void test_excl_monitor_w32(void) {
     emu64_free(e);
 }
 
+static void test_w41_simd_fp(void) {
+    printf("== test_w41_simd_fp\n");
+    /* 1) ADDV/ADDP 解码歧义：同一编码空间，前者跨 lane、后者成对 */
+    {
+        emu64 *e = mk();
+        for (int i = 0; i < 8; i++) e->fregs[0][i] = i + 1;
+        prog p = {0}; emit(&p, 0x0E31B801u); emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fregs[1][0] == 36, "ADDV b1,v0.8b = 36（未被 ADDP 语义截获）");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        uint32_t w[4] = {1, 2, 3, 4};
+        memcpy(e->fregs[0], w, 16);
+        /* addp v1.2s,v0.2s,v0.2s（Q=0, size=S）：两源各一对 → 3,3 */
+        prog p = {0};
+        emit(&p, 0x0EA0BC01u);
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t h[2]; memcpy(h, e->fregs[1], 8);
+        CHECK(h[0]==3 && h[1]==3,
+              "ADDP v1.2s,v0.2s,v0.2s 成对和布局");
+        emu64_free(e);
+    }
+    /* 2) SMULL2 高半源偏移（旧码越界读下一寄存器） */
+    {
+        emu64 *e = mk();
+        e->fregs[0][8] = 2; e->fregs[1][8] = 3;
+        prog p = {0};
+        emit(&p, 0x4E20C000u | (1 << 16) | (0 << 5) | 2);  /* smull2 v2.8h,v0.16b,v1.16b */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint16_t h[8]; memcpy(h, e->fregs[2], 16);
+        CHECK(h[0] == 6 && h[1] == 0 && h[7] == 0,
+              "SMULL2 .8h 取源高半区首个字节乘积");
+        emu64_free(e);
+    }
+    /* 3) UADALP 累加为模 2^16 环绕（非饱和） */
+    {
+        emu64 *e = mk();
+        memset(e->fregs[0], 0xFF, 8);
+        memset(e->fregs[1], 0xFF, 8);
+        prog p = {0}; emit(&p, 0x2E206801u); emit_exit(&p); run_prog(e, &p, 1);
+        uint16_t h[4]; memcpy(h, e->fregs[1], 8);
+        CHECK(h[0] == 0x01FD && h[3] == 0x01FD,
+              "UADALP v1.4h 环绕累加 0xFFFF+0x01FE=0x01FD");
+        emu64_free(e);
+    }
+    /* 4) FMOV 寄存器 rd==rn 就地形式不得清零 */
+    {
+        emu64 *e = mk();
+        uint64_t d = 0x1122334455667788ull; memcpy(e->fregs[3], &d, 8);
+        prog p = {0}; emit(&p, 0x1E604000u | (3 << 5) | 3); emit_exit(&p); run_prog(e, &p, 1);
+        uint64_t r; memcpy(&r, e->fregs[3], 8);
+        CHECK(r == d, "FMOV d3,d3 就地保持原值");
+        emu64_free(e);
+    }
+    /* 5) FCVTZU（SIMD&FP 目的）S/D 宽度与标志 */
+    {
+        emu64 *e = mk();
+        float f = -3.5f; memcpy(e->fregs[5], &f, 4);
+        prog p = {0}; emit(&p, 0x7EA1B800u | (5 << 5) | 1); emit_exit(&p);
+        run_prog(e, &p, 1);
+        CHECK((e->fpsr & 0x1u) && !(e->fpsr & 0x10u),
+              "FCVTZU s 负数仅置 IOC 不置 IXC");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        double d = 1e300; memcpy(e->fregs[5], &d, 8);
+        prog p = {0}; emit(&p, 0x7EE1B800u | (5 << 5) | 1); emit_exit(&p);
+        run_prog(e, &p, 1);
+        uint64_t r; memcpy(&r, e->fregs[1], 8);
+        CHECK(r == 0xFFFFFFFFFFFFFFFFull && (e->fpsr & 0x1u),
+              "FCVTZU d 越界饱和 0xFFFF... 且置 IOC");
+        emu64_free(e);
+    }
+    /* 6) FCCMP 条件不成立时跳过比较（SNaN 也不置 IOC） */
+    {
+        emu64 *e = mk();
+        uint64_t sn = 0x7FF0000000000001ull; memcpy(e->fregs[5], &sn, 8);
+        e->nzcv = 0x4;      /* Z=1：mi(cond=4) 为假 */
+        prog p = {0};
+        emit(&p, 0x1E200400u | (6 << 16) | (4 << 12) | (5 << 5));
+        emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fpsr == 0 && e->nzcv == 0,
+              "FCCMP 条件假不比较：FPSR/NZCV 均不写");
+        emu64_free(e);
+    }
+    /* 7) 向量 FCMEQ（quiet）对 QNaN 不置 IOC；FCMGT/FCMGE 置 IOC */
+    {
+        emu64 *e = mk();
+        uint32_t qn = 0x7FC00000u, one = 0x3F800000u;
+        memcpy(e->fregs[5], &qn, 4); memcpy(e->fregs[5] + 4, &one, 4);
+        memcpy(e->fregs[6], &one, 4); memcpy(e->fregs[6] + 4, &one, 4);
+        prog p = {0};
+        emit(&p, 0x4E20E400u | (6 << 16) | (5 << 5) | 9);  /* fcmeq v9.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(!(e->fpsr & 0x1u), "FCMEQ QNaN 不置 IOC（quiet 比较）");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        uint32_t qn = 0x7FC00000u, one = 0x3F800000u;
+        memcpy(e->fregs[5], &qn, 4); memcpy(e->fregs[5] + 4, &one, 4);
+        memcpy(e->fregs[6], &one, 4); memcpy(e->fregs[6] + 4, &one, 4);
+        prog p = {0};
+        emit(&p, 0x6EA0E400u | (6 << 16) | (5 << 5) | 9);  /* fcmgt v9.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        CHECK(e->fpsr & 0x1u, "FCMGT QNaN 置 IOC");
+        emu64_free(e);
+    }
+    /* 8) FMADD FNMSUB 的取反传播：c(SNaN) 先取反再选 NaN */
+    {
+        emu64 *e = mk();
+        uint32_t sn = 0x7F800001u, one = 0x3F800000u;
+        memcpy(e->fregs[3], &one, 4); memcpy(e->fregs[3] + 4, &one, 4);
+        memcpy(e->fregs[4], &one, 4); memcpy(e->fregs[4] + 4, &one, 4);
+        memcpy(e->fregs[17], &sn, 4); memcpy(e->fregs[17] + 4, &one, 4);
+        prog p = {0};
+        /* fnmsub s30,s3,s3,s17：o1=o0=1（c 取反、a 不取反） */
+        emit(&p, 0x1F000000u | (1 << 21) | (4 << 16) | (17 << 10) |
+                   (1 << 15) | (3 << 5) | 30);
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r; memcpy(&r, e->fregs[30], 4);
+        CHECK(r == 0xFFC00001u && (e->fpsr & 0x1u),
+              "FNMSUB 负 SNaN 累加器：结果 quiet(-SNaN)+IOC");
+        emu64_free(e);
+    }
+    /* 9) 向量 FADD NaN 位型取首个操作数（Rn 优先） */
+    {
+        emu64 *e = mk();
+        uint32_t qa = 0x7FC00001u, qb = 0xFFC00002u;
+        memcpy(e->fregs[5], &qa, 4); memcpy(e->fregs[5] + 4, &qa, 4);
+        memcpy(e->fregs[6], &qb, 4); memcpy(e->fregs[6] + 4, &qb, 4);
+        prog p = {0};
+        emit(&p, 0x4E20D400u | (6 << 16) | (5 << 5) | 9);  /* fadd v9.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r; memcpy(&r, e->fregs[9], 4);
+        CHECK(r == qa, "FADD 双 QNaN 取 Rn（首操作数）位型");
+        emu64_free(e);
+    }
+    /* 11) SSHR .2d #64：shift==元素宽度走符号填充（宿主 a>>64 UB 特判） */
+    {
+        emu64 *e = mk();
+        uint64_t d[2] = {0xFFFFFFFFFFFFFFFFull, 1};
+        memcpy(e->fregs[5], d, 16);
+        prog p = {0};
+        emit(&p, 0x4F4004A9u);                  /* sshr v9.2d,v5.2d,#64 */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint64_t r[2]; memcpy(r, e->fregs[9], 16);
+        CHECK(r[0] == 0xFFFFFFFFFFFFFFFFull && r[1] == 0,
+              "SSHR .2d #64 符号填充");
+        emu64_free(e);
+    }
+    /* 10) FMAXNMV 递归两两归约：相邻 SNaN 对折半后仍传播 */
+    {
+        emu64 *e = mk();
+        uint32_t sn = 0x7F800001u, mz = 0x80000000u;
+        uint32_t lanes[4] = {sn, sn, mz, sn};
+        memcpy(e->fregs[5], lanes, 16);
+        prog p = {0};
+        emit(&p, 0x6E30C800u | (5 << 5) | 9);              /* fmaxnmv s9,v5.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r; memcpy(&r, e->fregs[9], 4);
+        CHECK(r == 0x7FC00001u && (e->fpsr & 0x1u),
+              "FMAXNMV 树形归约传播 quiet(SNaN)");
+        emu64_free(e);
+    }
+}
+
 int main(void) {
     setenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT", "1", 1);
     test_w28_selftest_service_ok();
@@ -7686,6 +7855,7 @@ int main(void) {
     test_simd_cmgt_w31();
     test_watch_range_w32();
     test_watch_anom_stop_w32();
+    test_w41_simd_fp();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

@@ -288,3 +288,93 @@ FIPS-180 标准串，覆盖长度 0/1/55/56/57/63/64/65/119/120/127/128/1000。
 （`build/w27-guest-kat.log`）；同批还确认 AESE/AESD/AESMC/AESIMC、
 SHA1H/SU1/H2/SU0/SU1 的真实用法。QEMU 源码 `crypto_helper.c` 的 SU0
 只更新两 lane，与真实硬件/BoringSSL 行为不符；本波以真实 CE 代码为金标。
+
+## 10. 波41：SIMD/标量指令全量差分审计（负载无关，2026-12-22）
+
+范围：`core/arm64.c`、`tools/simd_shim.c`、`tests/test_core.c`、新增
+`tools/w41_simd_diff.py`；日志 `build/w41/`。未 git commit/push，未改 GSI。
+
+### 10.1 方法
+
+- 工具 `tools/w41_simd_diff.py`：单指令程序（可选 `msr nzcv` 前置），
+  经 `libsimd_shim.so` 注入 V0–V31/FPSR（新增 `emu64_simd_set`/
+  `emu64_fpsr_set` 导出，不改 core），与 Unicorn 2.x 对照
+  X1–X30、V0–V31、NZCV、FPSR、PC；双侧同判非法视为一致并单列。
+- 编码器自检：125/125 与 clang `--target=aarch64-linux-gnu
+  -march=armv8.2-a+fp16+crypto` 汇编基准逐字一致（`build/w41/enc_ref.S/o`）。
+- 终审命令：`python3 tools/w41_simd_diff.py --rounds 120 --seed 4141`
+  → `build/w41/audit-final.log`：**12458 例，0 分歧**（12337 语义一致 +
+  121 双侧同判非法，日志行 `---- 12337/12458`）。
+  每族 directed + 120 随机，全部 ≥120。
+
+### 10.2 覆盖矩阵（用例数 × 分歧）
+
+| 族 | 例数 | 分歧 | | 族 | 例数 | 分歧 |
+| --- | --- | --- | --- | --- | --- | --- |
+| add | 121 | 0 | | cmgt0 | 120 | 0 |
+| sub | 120 | 0 | | cmge0 | 120 | 0 |
+| mul | 120 | 0 | | cmlt0 | 120 | 0 |
+| mla/mls | 120/120 | 0 | | cmle0 | 120 | 0 |
+| and/bic/orr/orn/eor/bsl/bit3/bif | 各120 | 0 | | neg | 121 | 0 |
+| cmeq_r/cmhs/cmhi/cmgt/cmge/cmtst | 各120 | 0 | | addv | 121 | 0 |
+| smaxp/sminp/umaxp/uminp | 各120 | 0 | | saddlv/uaddlv/smaxv/umaxv/sminv/uminv | 各120 | 0 |
+| addp | 120 | 0 | | saddlp/uaddlp/sadalp/uadalp | 各120 | 0 |
+| fadd_v/fsub_v/fmul_v | 121/121/121 | 0 | | faddp/fmaxp/fminp | 121/120/120 | 0 |
+| fcmeq_v/fcmgt_v/fcmge_v | 各120 | 0 | | fmaxnmp/fminnmp | 各120 | 0 |
+| fcmeq0_v/fcmgt0_v/fcmge0_v | 各120 | 0 | | fmaxv/fminv | 121/120 | 0 |
+| fabs_v/fneg_v | 各120 | 0 | | fmaxnmv/fminnmv | 各120 | 0 |
+| ext | 120 | 0 | | fmov_imm/fmov_reg | 122/120 | 0 |
+| zip1/zip2/uzp1/uzp2/trn1/trn2 | 各120 | 0 | | fadd_s/fsub_s/fmul_s/fdiv_s | 121/120/120/121 | 0 |
+| uaddw | 121 | 0 | | fsqrt_s/fabs_s/fneg_s | 121/120/120 | 0 |
+| smull/umlal/umull/umlal2 | 121/120/120/120 | 0 | | fconv_sd | 120 | 0 |
+| pmull_byte/pmull_1q | 各120 | 0 | | scvtf/ucvtf | 125/125 | 0 |
+| ushr/sshr | 132/132 | 0 | | scvtf_r/ucvtf_r | 各120 | 0 |
+| shl | 126 | 0 | | fcvtz/fcvtz_r | 123/120 | 0 |
+| shrn | 129 | 0 | | frint | 127 | 0 |
+| sshll/ushll | 129/129 | 0 | | fcmp/fccmp | 121/121 | 0 |
+| cmeq0 | 121 | 0 | | fmadd/fcsel/fmaxmin | 各121 | 0 |
+
+合计 103 族 12458 例；语义分歧 0（其中 121 例双侧同判非法）。
+
+### 10.3 修复的确定性缺陷（按编码定位）
+
+| # | 位置（core/arm64.c 现行行） | 缺陷 | 最小复现（修复前→后） |
+| --- | --- | --- | --- |
+| W41-1 | 7416（ADDV 门 `0xBF3FB800`→`0xBF3FFC00`） | ADDV 门未固定 bits15:10，ADDP/成对族被截获按跨 lane 求和 | `addp v*.2s` core=跨 lane 和 → Unicorn=成对和；改门后一致 |
+| W41-2 | 7680（long 乘 `src_off=q?n:0`→`8/lb`） | SMULL2/UMLAL2/UMULL2/UMLAL2 `-2` 形式源偏移越界读下一寄存器 | `smull2 .8h` 全 0 → 取高半字节乘积 |
+| W41-3 | 7462–7469（fppat 屏蔽 bit23）+7511–7575 | FP pairwise/across 门漏 bit23：FMIN*/FMINNMP/FMINV* 被当 FMAX*；且累加/归约顺序不符 | fminv/fminnmp 100% 分歧 → 0 |
+| W41-4 | 7480（size==3 放行 fp_across） | 标量 FP pairwise D 形态 size=11 被整数分支误拒 | fminp.d/fminnmp.d 判非法 → 正常 |
+| W41-5 | 7495–7510（SADALP/UADALP 累加） | 旧实现按「饱和」语义；Unicorn/QEMU `neon_addl_*` 为模 2^(2esize) 环绕 | src=0xFF×8,dst=0xFF×8 → core=0xFFFF → 0x01FD |
+| W41-6 | 7549–7575（Reduce 树） | 跨 lane max/min 用顺序折叠，SNaN 中间态被数值覆盖 | fmaxnmv [SNaN,SNaN,-0,SNaN] → core=-0 → quiet(SNaN) |
+| W41-7 | 8053（ADDP `.1d` 拒绝） | Q=0,size=3（.1d）未分配却执行 | 该编码 core 接受 → 显式非法（与 Unicorn 一致） |
+| W41-8 | 2728/2737（fp32/64_nan_result） | 双 QNaN 时取第二操作数（Rm）；Unicorn ARM pickNaN 规则取 Rn 优先 | FADD v9.4s 两 QNaN 位型错误 → Rn 位型 |
+| W41-9 | 2815–2870（fp_maxmin32/64） | 新增 FP max/min 二元归约：SNaN 传播 quiet 位型、符号零规则、QNaN/数值选择 | 支撑 W41-3/6 |
+| W41-10 | 2916–2960（fp_fma_nan32/64）+2865/2895 | FMA NaN 选择顺序不符（应按 c→a→b 的 sNaN/qNaN 优先级），且 o1/o0 取反须在选择前作用于操作数位型 | FNMSUB 负 SNaN 累加器位型错 → quiet(-SNaN) |
+| W41-11 | 2991（fp_fcvtr） | 越界/无效转换同时置 IXC；Unicorn 仅 IOC | fcvtzu(-3.5) core=0x11 → 0x1 |
+| W41-12 | 3341/3345（FCVTZS_R dest_wide） | SIMD&FP 目的 D 形仍按 32 位饱和 | fcvtzu d 大值低 8 字节截断 → 0xFFFFFFFFFFFFFFFF |
+| W41-13 | 3204（FMOV 寄存器） | rd==rn 就地形式先清目的后拷源 → 恒 0 | fmov d3,d3=0 → 保持原值 |
+| W41-14 | 4770/4782（向量 FCMxx） | FCMEQ 为 quiet（仅 SNaN 置 IOC），FCMGT/FCMGE 任一 NaN 置 IOC；旧码一律只查 SNaN | fcmgt QNaN fpsr=0 → 0x1 |
+| W41-15 | 447/3458（FCCMP E 位 + 条件门控） | FCCMPE 对 QNaN 不置 IOC；条件不成立时仍比较并污染 FPSR | fccmpe qNaN fpsr=0 → 1；条件假 SNaN → FPSR/NZCV 均不写 |
+| W41-16 | 8369（USHR/SSHR shift==esize） | esz=64 且 shift=64 走宿主 `>>64` UB | sshr .2d #64 结果不确定 → 符号填充 |
+| W41-17 | 2468（cond_ok 默认分支） | cond=0xF（NV）返回假；Unicorn/QEMU `arm_test_cc` 映射 ALWAYS | CSEL/FCSEL cond=F 选边相反 → 与 Unicorn 一致 |
+
+### 10.4 Skip / 覆盖缺口（不伪装通过）
+
+- **未实现 → 显式非法（覆盖缺口，非本轮缺陷）**：向量 pairwise FP 三操作数形态
+  （FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP 的 vector 3-same）、整数 ABS/SQABS/SQNEG、
+  FMULX、FMLA/FMLS、FP16 全族、SIMD LDP/STP 等。core 判非法而 Unicorn 可执行，
+  本轮审计生成器限定在已声明合法域内，未将这些计入「语义一致」。
+- **未分配编码**：`.2d`/`.1d` Q=0 的比较/算术、SHL shift=esize（imm 碰撞不可表示）等；
+  core 与 Unicorn 同判非法或未纳入随机域。121 例双侧同判非法单列。
+- **金标边界**：Unicorn 不支持加密簇（波27 已用 clang+QEMU 源码+KAT 闭环）；
+  本轮不含 FP16/DN/FTZ 非默认模式，FPCR 保持默认 0。
+- **cond=0xF**：架构 NV 保留，按 Unicorn 实证映射 ALWAYS（已在 core 对齐并记录）。
+
+### 10.5 双向单测与回归
+
+- `tests/test_core.c::test_w41_simd_fp`：覆盖 ADDV/ADDP 歧义、SMULL2 高半偏移、
+  UADALP 环绕、FMOV 就地、FCVTZU S/D 标志与饱和、FCCMP 条件门控、FCMEQ/FCMGT
+  的 QNaN 标志差异、FNMSUB 负 SNaN、FADD Rn 优先、FMAXNMV 树形归约、
+  SSHR .2d #64 符号填充；随 `make check` failures=0。
+- 回归：见 `docs/android/L4B-STATUS.md` §41 与 `docs/HANDOFF.md` 波41；
+  日志 `build/w41/reg-*.log`、`build/w41/audit-final.log`。
