@@ -3688,3 +3688,82 @@ zygote 死亡」从推测闭环为可复现的 Java 致命异常链，并给出�
 - Unicorn 为唯一运行期金标；`cond=0xF` 按 QEMU `arm_test_cc` 映射 ALWAYS 对齐并记录。
 - FP16/DN/FTZ 模式、未实现 SIMD 大族留待后续波次；Android 长跑/zygote preload
   复验仍受负载阻塞（本轮负载无关）。未改 GSI `system.img`、未 git commit/push。
+
+## 42. 波42：复验 zygote 越过 preload 失败点（按元素 FP 缺口闭环 + skip 族补齐）
+
+> 日期：2026-12-22。基线 HEAD=2fc3209（工作区改动，未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。不改 GSI `system.img`。
+
+### 42.1 结论（先定性）
+
+- **【实测】波40 的 preload 复验结果（二进制先于波41）**：`build/w40/run_w40_zygote.sh`
+  低负载跑满 `--max 9.9e9`，cycles=9,899,848,896、wall 1059.8s；zygote 在
+  guest kernel 时间 **166.4s**（logcat 00:02:43.018）被 **SIGILL** 终止，
+  第一现场 `[undef] cyc=8,856,649,153 pc=0x7d656debdc insn=0x0F8190A1`
+  = `fmul v1.2s,v5.2s,v1.s[0]` 落 EL0 undef（`build/w40/long-j0-w40.tee` L2710、
+  `run_w40_zygote.stdout`）。原 BouncyCastle `NumberFormatException` 未再出现，
+  但 preloadClasses 段暴露**按元素 FP 整族缺口**。
+- **【实测】波42 修复后低负载复验：已越过原 ~175s 失败点**。`build/w42/run_w42_zygote.sh`
+  同配置 `--max 11e9`：cycles=**10,999,835,001**、wall 1451.2s、err=0；
+  `long-j0-w42.tee` 中 **无 `[undef]`、无 SIGILL、无 NumberFormatException /
+  System zygote died**；zygote（pid 196）在 guest kernel **[202.528210]s**
+  仍存活并继续 preload（logcat 末行 00:03:21.935 仍为 class-loading 的
+  `No Compatibility callbacks set!` 查询），远超 w40 的 166.4s 死亡点。
+- **【实测·边界】preloadClasses 未在本轮预算内完成**：末次 Zygote 相关日志仍是
+  `Preloading classes...`（00:02:34.300）之后的类加载过程，未见
+  `Preloading resources...` / `Preload done.`，故**未到达 system_server/
+  PackageManager**；「越过失败点」成立，「越过整个 preload」未核验。
+- **【实测】按元素 FP 与波41 skip 族已补齐并对 Unicorn 对齐**：新增
+  `NF_FELM`（FMUL/FMULX/FMLA/FMLS，向量 .2S/.4S/.2D + 标量 S/D）、
+  `NF_ABS`（ABS/SQABS/SQNEG，饱和置 QC）、`NF_PWFP`（pairwise FP 三操作数）；
+  `tools/w42_simd_gap.py --rounds 2000 --seed 4242` → PASS=5036、FAIL=0、
+  BOTH-ILLEGAL=200、ORACLE-ANOMALY=9、RESIDUAL-UFC=4、STRUCT-GAP=0
+  （`build/w42/audit-final.log`）。FP16 仍为显式非法（Unicorn 2.1.4 自身不支持，
+  无法作金标）。
+
+### 42.2 第一现场与修复对应
+
+| 项 | w40（修复前） | w42（修复后） |
+|---|---|---|
+| 首现场指令 | `fmul v1.2s,v5.2s,v1.s[0]`=0x0F8190A1 落 EL0 undef | 无 undef 记录 |
+| zygote 存活 | kernel 166.4s SIGILL 死亡 | kernel 202.5s 仍存活 |
+| BouncyCastle NFE | （w38 旧症）不再出现 | 无 |
+| cycles / wall | 9,899,848,896 / 1059.8s | 10,999,835,001 / 1451.2s |
+
+### 42.3 审计与已知金标边界（不伪装通过）
+
+- **ORACLE-ANOMALY（9 例）**：Unicorn 的 FMULX 在 `0×∞` 输入时返回 ±2.0 且
+  不置 IOC（标量 `fmulx s` 同样），与 ARM 架构「默认 NaN + InvalidOp」不符；
+  core 按架构实现，该类输入在审计中单列。FMUL 同输入两侧一致。
+- **RESIDUAL-UFC（4 例）**：宿主 `fmaf` 对「精确值略低于最小正规数、校正量低于
+  long double 分辨率」不报 UE；core 已按 before-rounding tininess 用 long double
+  补 FPSR.UFC，残余仅差 UFC 标志且数值逐位一致（`docs/research/simd-diff.md` §11）。
+- **FP16 结构性缺口**：core 保持显式非法；Unicorn 2.1.4 对 by-element FP16 编码
+  抛 UcError，无法作为运行期金标，且 core 无半精度算术模型。
+
+### 42.4 双向单测与回归（硬性）
+
+- `tests/test_core.c::test_w42_felm`（6 组：FMUL/FMULX/FMLA/FMLS/标量清零/H 非法）、
+  `test_w42_gap`（5 组：ABS/SQABS+QC/SQNEG+QC/FADDP/FMINNMP），随 `make check`
+  failures=0（`build/w42/check5.log`）。
+- 回归终表见下方 §42.5（日志 `build/w42/reg-*.log`）。
+
+### 42.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含 `test_w42_felm`/`test_w42_gap`）；asm **53/53**；fpvec **1435/1435**；SELFTEST/ANDROID BOOTIMG PASS；memguard/virtio failures=0 | `build/w42/reg-check.log` |
+| `make diff` | 0 | asm **53/53**；fpvec **1435/1435**（无回退） | `build/w42/reg-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w42/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS + fb PASS | `build/w42/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | PASS×4（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） | `build/w42/reg-stress.log` |
+| Debian `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`（cycles=1,999,999,790，wall 214.6s），与 w33–w41 基线**逐字节一致** | `build/w42/reg-debian.log` |
+| 本波差分审计 | 0 | 2000 轮：PASS=5036 / FAIL=0 / BOTH-ILLEGAL=200 / ORACLE-ANOMALY=9 / RESIDUAL-UFC=4 | `build/w42/audit-final.log` |
+
+### 42.6 风险与欠账
+
+- preloadClasses 未跑完即达 11e9 cycles；下一窗口应提高 `--max`（约 15–16e9）
+  或优化 preload 吞吐，以取得 `Preload done` 与 system_server 方向证据。
+- Unicorn 为唯一运行期金标，且其 FMULX(0×∞) 与标量/向量 underflow 报告存在
+  上述不一致；已在工具中分类，不并入「语义一致」。
+- 欠账：停 SF headless 规避延续；未改 GSI `system.img`、未 git commit/push。

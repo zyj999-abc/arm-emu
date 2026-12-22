@@ -1337,3 +1337,27 @@
   非默认 FPCR(DN/FTZ) 未实现或未注入；加密簇不在本轮。
 - **欠账**：Android 长跑/zygote preload 复验仍受负载阻塞；未改 GSI system.img、
   未 git commit/push。
+
+## 32. 波42：复验 zygote 越过 preload（按元素 FP 缺口闭环）
+
+- **分支**：开工 load1=9.48<12，走 A（低负载长跑）；编辑/回归期间负载升至 16，
+  未再叠加第二根长跑。w40 已有的低负载 run 作为修复前基线引用。
+- **w40 基线（实测，二进制先于波41）**：`build/w40/run_w40_zygote.sh` 跑满 9.9e9
+  cycles；zygote kernel 166.4s 被 SIGILL 杀，第一现场 `insn=0x0F8190A1`
+  = `fmul v1.2s,v5.2s,v1.s[0]` 落 EL0 undef（tee L2710）。
+- **修复（实测）**：新增 `NF_FELM`（FMUL/FMULX/FMLA/FMLS 向量+标量）、
+  `NF_ABS`（ABS/SQABS/SQNEG 饱和+QC）、`NF_PWFP`（pairwise FP 三操作数），
+  并补向量 FMA before-rounding tiny 的 UFC；`core/arm64.c` +267 行。
+- **差分审计（实测）**：`tools/w42_simd_gap.py --rounds 2000 --seed 4242`
+  → PASS=5036 / FAIL=0 / BOTH-ILLEGAL=200 / ORACLE-ANOMALY=9 /
+  RESIDUAL-UFC=4（`build/w42/audit-final.log`）。FP16 显式非法（Unicorn 亦不支持）。
+- **preload 复验（实测）**：`build/w42/run_w42_zygote.sh --max 11e9` →
+  cycles=10,999,835,001、wall 1451.2s、err=0；**无 undef/SIGILL/NFE**，
+  zygote 存活至 guest kernel **[202.528]s**（logcat 00:03:21.9），
+  已越过原 ~175s 失败点与 w40 的 166.4s 死亡点。
+- **边界（如实）**：preloadClasses 未完成（末次仍是类加载日志，未见
+  `Preload done`），system_server/PackageManager 方向未到达；下一窗口需
+  `--max` ≥15e9 续跑。
+- **单测/回归**：`test_w42_felm`+`test_w42_gap` failures=0；回归终表见
+  `docs/android/L4B-STATUS.md` §42.5 与 `build/w42/rc.txt`。
+- **欠账**：Unicorn 唯一金标且 FMULX(0×∞) 异常；未改 GSI system.img、未 git commit/push。

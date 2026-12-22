@@ -7740,6 +7740,176 @@ static void test_w41_simd_fp(void) {
     }
 }
 
+/* 波42：按元素 FP 乘/乘加（FMUL/FMULX/FMLA/FMLS）。
+ * 第一现场：zygote preloadClasses 命中 fmul v1.2s,v5.2s,v1.s[0]
+ * =0x0F8190A1 落 EL0 undef → SIGILL（build/w40/long-j0-w40.tee L2710）。 */
+static void test_w42_felm(void) {
+    printf("== test_w42_felm\n");
+    /* 1) 第一现场字：fmul v1.2s,v5.2s,v1.s[0]，Vm 与 Rd 同寄存器 */
+    {
+        emu64 *e = mk();
+        uint32_t a[2] = {0x40400000u, 0xC0000000u};   /* 3.0, -2.0 */
+        uint32_t m = 0x40800000u;                    /* 4.0 */
+        memcpy(e->fregs[5], a, 8);
+        memcpy(e->fregs[1], &m, 4);
+        prog p = {0};
+        emit(&p, 0x0F8190A1u);
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r[2]; memcpy(r, e->fregs[1], 8);
+        CHECK(r[0] == 0x41400000u && r[1] == 0xC1000000u,
+              "FMUL v1.2s,v5.2s,v1.s[0] = [12.0,-8.0]");
+        emu64_free(e);
+    }
+    /* 2) FMULX .2d：按元素索引、Q=1 目的清零布局 */
+    {
+        emu64 *e = mk();
+        uint64_t n[2] = {0x4000000000000000ull, 0x4008000000000000ull};
+        uint64_t m[2] = {0x4014000000000000ull, 0};    /* 5.0 */
+        memcpy(e->fregs[1], n, 16); memcpy(e->fregs[2], m, 16);
+        memset(e->fregs[0], 0xFF, 16);
+        prog p = {0};
+        emit(&p, 0x6FC29020u);                       /* fmulx v0.2d,v1.2d,v2.d[0] */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint64_t r[2]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 0x4024000000000000ull && r[1] == 0x402E000000000000ull,
+              "FMULX v0.2d,v1.2d,v2.d[0] = [10.0,15.0]");
+        emu64_free(e);
+    }
+    /* 3) FMLA .4s 累加；4) FMLS .4s 乘减（索引 0） */
+    {
+        emu64 *e = mk();
+        uint32_t n[4] = {0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+        uint32_t acc[4] = {0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u};
+        uint32_t m[4] = {0, 0, 0x41200000u, 0};      /* v2.s[2]=10.0 */
+        memcpy(e->fregs[1], n, 16); memcpy(e->fregs[0], acc, 16);
+        memcpy(e->fregs[2], m, 16);
+        prog p = {0};
+        emit(&p, 0x4F821820u);                       /* fmla v0.4s,v1.4s,v2.s[2] */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r[4]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 0x41300000u && r[3] == 0x42240000u,
+              "FMLA v0.4s += v1.4s*v2.s[2]（11/21/31/41）");
+        emu64_free(e);
+    }
+    {
+        emu64 *e = mk();
+        uint32_t n[4] = {0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+        uint32_t acc[4] = {0x41200000u, 0x41200000u, 0x41200000u, 0x41200000u};
+        uint32_t m[4] = {0x40000000u, 0, 0, 0};      /* v2.s[0]=2.0 */
+        memcpy(e->fregs[1], n, 16); memcpy(e->fregs[0], acc, 16);
+        memcpy(e->fregs[2], m, 16);
+        prog p = {0};
+        emit(&p, 0x4F825020u);                       /* fmls v0.4s,v1.4s,v2.s[0] */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r[4]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 0x41000000u && r[1] == 0x40C00000u &&
+              r[2] == 0x40800000u && r[3] == 0x40000000u,
+              "FMLS v0.4s -= v1.4s*v2.s[0]（8/6/4/2）");
+        emu64_free(e);
+    }
+    /* 5) 标量形式：仅写低 lane，目的高位清零（Unicorn 实证） */
+    {
+        emu64 *e = mk();
+        uint32_t f = 0x40400000u, m = 0x40800000u;   /* 3.0, 4.0 */
+        memcpy(e->fregs[5], &f, 4); memcpy(e->fregs[6], &m, 4);
+        memset(e->fregs[1], 0xFF, 16);
+        prog p = {0};
+        emit(&p, 0x5F8690A1u);                       /* fmul s1,s5,v6.s[0] */
+        emit_exit(&p); run_prog(e, &p, 1);
+        uint32_t r; memcpy(&r, e->fregs[1], 4);
+        CHECK(r == 0x41400000u && memcmp(e->fregs[1] + 4, "\0\0\0\0\0\0\0\0\0\0\0\0", 12) == 0,
+              "标量 FMUL 低 lane=12.0 且高位清零");
+        emu64_free(e);
+    }
+    /* 6) H/FP16 形态本轮显式非法（结构性缺口，不静默） */
+    {
+        emu64 *e = mk();
+        prog p = {0};
+        emit(&p, 0x0F0190A1u);                       /* fmul v1.4h,...（未实现） */
+        if (emu64_load(e, p.buf, p.n, ENTRY) != 0) { fprintf(stderr, "load failed\n"); exit(2); }
+        int rc = emu64_run(e, ENTRY, 100);
+        CHECK(rc == -1 && emu64_last_error(e) == ARMEMU_ERR_ILLEGAL_INSN,
+              "H/FP16 by-element 保持显式非法");
+        emu64_free(e);
+    }
+}
+
+/* 波42：波41 skip 族补齐——ABS/SQABS/SQNEG、pairwise FP 三操作数。 */
+static void test_w42_gap(void) {
+    printf("== test_w42_gap\n");
+    /* 1) ABS .4s 回绕取绝对值 */
+    {
+        emu64 *e = mk();
+        int32_t v[4] = {-1, 2, -3, 4};
+        memcpy(e->fregs[1], v, 16);
+        prog p = {0};
+        emit(&p, 0x4EA0B820u | (1 << 5));            /* abs v0.4s,v1.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        int32_t r[4]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 1 && r[1] == 2 && r[2] == 3 && r[3] == 4,
+              "ABS v0.4s = [1,2,3,4]");
+        emu64_free(e);
+    }
+    /* 2) SQABS .4h：INT16_MIN 饱和 INT16_MAX 且置 QC */
+    {
+        emu64 *e = mk();
+        int16_t v[4] = {-32768, 100, -5, 7};
+        memcpy(e->fregs[1], v, 8);
+        prog p = {0};
+        /* sqabs v0.4h,v1.4h：0x0E U0 ... size1 op7 bit21 bit11 */
+        emit(&p, (0x0Eu << 24) | (1u << 30) | (1u << 22) | (1u << 21) |
+                   (0x7u << 12) | (1u << 11) | (1u << 5));
+        emit_exit(&p); run_prog(e, &p, 1);
+        int16_t r[4]; memcpy(r, e->fregs[0], 8);
+        CHECK(r[0] == 32767 && r[1] == 100 && r[2] == 5 && r[3] == 7 &&
+              (e->fpsr & 0x8000000u),
+              "SQABS INT16_MIN 饱和 32767 且置 QC");
+        emu64_free(e);
+    }
+    /* 3) SQNEG .8b：INT8_MIN 饱和 INT7_MAX 且置 QC */
+    {
+        emu64 *e = mk();
+        int8_t v[8] = {-128, 5, -1, 0, 127, -127, 1, -2};
+        memcpy(e->fregs[1], v, 8);
+        prog p = {0};
+        emit(&p, (0x2Eu << 24) | (1u << 30) | (0u << 22) | (1u << 21) |
+                   (0x7u << 12) | (1u << 11) | (1u << 5));
+        emit_exit(&p); run_prog(e, &p, 1);
+        int8_t r[8]; memcpy(r, e->fregs[0], 8);
+        CHECK(r[0] == 127 && r[1] == -5 && r[2] == 1 && r[3] == 0 &&
+              r[4] == -127 && r[5] == 127 && r[6] == -1 && r[7] == 2 &&
+              (e->fpsr & 0x8000000u),
+              "SQNEG 逐字节取负、INT8_MIN 饱和且置 QC");
+        emu64_free(e);
+    }
+    /* 4) FADDP .4s：低半 Vn 成对、高半 Vm 成对 */
+    {
+        emu64 *e = mk();
+        float n[4] = {1, 2, 3, 4}, m[4] = {10, 20, 30, 40};
+        memcpy(e->fregs[1], n, 16); memcpy(e->fregs[2], m, 16);
+        prog p = {0};
+        emit(&p, 0x6E22D420u);                       /* faddp v0.4s,v1.4s,v2.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        float r[4]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 3 && r[1] == 7 && r[2] == 30 && r[3] == 70,
+              "FADDP .4s = [3,7,30,70]");
+        emu64_free(e);
+    }
+    /* 5) FMINNMP .4s：成对取小（数值布局与 FADDP 对齐验证） */
+    {
+        emu64 *e = mk();
+        float n[4] = {1, 2, 3, 4}, m[4] = {10, 20, 30, 40};
+        memcpy(e->fregs[1], n, 16); memcpy(e->fregs[2], m, 16);
+        prog p = {0};
+        emit(&p, 0x6EA2C420u);                       /* fminnmp v0.4s,v1.4s,v2.4s */
+        emit_exit(&p); run_prog(e, &p, 1);
+        float r[4]; memcpy(r, e->fregs[0], 16);
+        CHECK(r[0] == 1 && r[1] == 3 && r[2] == 10 && r[3] == 30,
+              "FMINNMP .4s = [1,3,10,30]");
+        emu64_free(e);
+    }
+}
+
 int main(void) {
     setenv("ARMEMU_SUPPRESS_SELFTEST_REBOOT", "1", 1);
     test_w28_selftest_service_ok();
@@ -7856,6 +8026,8 @@ int main(void) {
     test_watch_range_w32();
     test_watch_anom_stop_w32();
     test_w41_simd_fp();
+    test_w42_felm();
+    test_w42_gap();
     printf("----\nfailures = %d\n", failures);
     return failures ? 1 : 0;
 }

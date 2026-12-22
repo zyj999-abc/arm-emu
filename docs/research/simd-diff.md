@@ -360,10 +360,11 @@ SHA1H/SU1/H2/SU0/SU1 的真实用法。QEMU 源码 `crypto_helper.c` 的 SU0
 
 ### 10.4 Skip / 覆盖缺口（不伪装通过）
 
-- **未实现 → 显式非法（覆盖缺口，非本轮缺陷）**：向量 pairwise FP 三操作数形态
-  （FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP 的 vector 3-same）、整数 ABS/SQABS/SQNEG、
-  FMULX、FMLA/FMLS、FP16 全族、SIMD LDP/STP 等。core 判非法而 Unicorn 可执行，
-  本轮审计生成器限定在已声明合法域内，未将这些计入「语义一致」。
+- **部分已补齐（波42）**：向量 pairwise FP 三操作数、ABS/SQABS/SQNEG、
+  FMULX、FMLA/FMLS 由 `tools/w42_simd_gap.py` 审计并对 Unicorn 对齐后实现
+  （见 §11）；仍未覆盖：**FP16 全族**（Unicorn 2.1.4 亦不支持，无法作金标）、
+  SIMD LDP/STP 等。core 对 FP16 保持显式非法，未计入「语义一致」。
+  波41 轮次时这些为「未实现 → 显式非法」缺口。
 - **未分配编码**：`.2d`/`.1d` Q=0 的比较/算术、SHL shift=esize（imm 碰撞不可表示）等；
   core 与 Unicorn 同判非法或未纳入随机域。121 例双侧同判非法单列。
 - **金标边界**：Unicorn 不支持加密簇（波27 已用 clang+QEMU 源码+KAT 闭环）；
@@ -378,3 +379,35 @@ SHA1H/SU1/H2/SU0/SU1 的真实用法。QEMU 源码 `crypto_helper.c` 的 SU0
   SSHR .2d #64 符号填充；随 `make check` failures=0。
 - 回归：见 `docs/android/L4B-STATUS.md` §41 与 `docs/HANDOFF.md` 波41；
   日志 `build/w41/reg-*.log`、`build/w41/audit-final.log`。
+
+## 11. 波42：skip 族补齐（按元素 FP / ABS·SQABS·SQNEG / pairwise FP 3-same）
+
+- **背景**：波40 zygote preload 第一现场为 `fmul v1.2s,v5.2s,v1.s[0]`
+  =`0x0F8190A1` 落 EL0 undef → SIGILL（`build/w40/long-j0-w40.tee` L2710），
+  与 §10.4 skip 的 FMULX/FMLA/FMLS 同属「按元素 FP」编码族。
+- **新增工具**：`tools/w42_simd_gap.py`（复用 w41 shim/运行器/比较器；单指令
+  程序 + Unicorn 对照 V0–V31/FPSR/PC）。终审 `--rounds 2000 --seed 4242`
+  → `build/w42/audit-final.log`：**PASS=5036、BOTH-ILLEGAL=200、FAIL=0**
+  （另有 ORACLE-ANOMALY=9、RESIDUAL-UFC=4，见下）。
+- **实现（core/arm64.c，新增 NF_FELM/NF_ABS/NF_PWFP）**：
+  - 按元素 FP 乘/加：FMUL/FMULX/FMLA/FMLS，向量 .2S/.4S/.2D 与标量 S/D；
+    索引字段随 size 重排（H: M+2L+4H；S: L+2H；D: H），Rm 5 位跨 bit20。
+    FMLS 等价 `fp_fma*(a,b,c,o1=0,o0=1)`；FMULX 与 FMUL 的 NaN 传播经
+    Unicorn 逐组合一致（SNaN 优先 quiet，再取 Rn）。
+  - ABS/SQABS/SQNEG（向量整数 B/H/S/D）：INT_MIN 的 SQABS/SQNEG 饱和为
+    INT_MAX 且置 FPSR.QC；ABS 回绕。掩码收紧至 bits23:20，避免 ADDV 误吞。
+  - pairwise FP 三操作数 FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP（.2S/.4S/.2D）：
+    目的低半=Vn 相邻对、高半=Vm 相邻对；NaN 规则复用 fp_maxmin/fp_raw。
+- **已知金标异常/残余（单列，不计失败）**：
+  - ORACLE-ANOMALY：Unicorn 的 FMULX 在 0×∞ 时返回 ±2.0 且不置 IOC
+    （标量 fmulx s 亦如此）；ARM 架构为默认 NaN+IOC。本实现按架构处理，
+    该类输入在审计中单列。FMUL 同输入两侧一致（默认 NaN+IOC）。
+  - RESIDUAL-UFC：宿主 fmaf 对「精确值略低于最小正规数、校正量低于 long
+    double 分辨率」不报 UE；core 已按 before-rounding tininess 用 long double
+    补 UFC，边界残余仅差 FPSR.UFC 且数值完全一致，单列。
+- **FP16（结构性缺口）**：size=00 的 by-element 形态保持显式非法；Unicorn
+  2.1.4 本身对这些编码抛 UcError（无 FEAT_FP16 模型），无法作为金标，且
+  core 无半精度算术/舍入模型。列缺口不伪装通过。
+- **单测**：`test_w42_felm`（6 组）、`test_w42_gap`（ABS/SQABS/SQNEG/FADDP/
+  FMINNMP 5 组）随 `make check` failures=0。
+- **回归**：见 `docs/android/L4B-STATUS.md` §42、`docs/HANDOFF.md` 波42。
