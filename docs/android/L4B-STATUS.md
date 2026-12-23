@@ -4614,3 +4614,104 @@ bash build/w48/run_reg.sh                # rc.txt + reg-*.log
   RX 段 +0xc0000 len 0x1087c0；fd 标签不可信），反汇编并对其 callers 做寄存器级差分；
   ②或从 「String 对象头+count+value 指针」三字段写入链反向定位首个错误源；
   ③修复后按 §49.5 全套回归并重跑 `--max 16e9` 冲 `Preload done`。
+
+## 51. 波51：钉死资源名缓冲构建缺陷（SIMD 后变址故障重试写回）+ 冲 Preload done（未取得，新阻塞 EGL）
+
+> 日期：2026-12-24。基线 HEAD=含波50（未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`。本波**修改 `core/arm64.c`**（两处）+ `tests/test_core.c`
+> 两个新单测 + 新增 `tools/diag_w51.c`；开工 loadavg≈6.9–8.8，长跑限容 `build/w51/`。
+
+### 51.1 结论（先定性）
+
+- **【实测】0x783fb4fa7c 属 libicuuc `ucnv_fromUnicode_UTF8_72`**（VA 偏移
+  0x147a7c＝`strb w15,[x10],#1`，UTF-16→UTF-8 单字节 ASCII 路径；guest 基址
+  0x783fa08000 经字节复核）。但失败窗口该调用**源 UChar 缓冲本身已损坏**
+  （`diag1.err`/`diag2.err`：src=`7ffce3b02c`，content=
+  `com/android/i18n/phonenumb\0×6/phonenumbers/ti_data`）⇒ 症状点不是根因。
+- **【实测】真正首错在上游 ART `mirror::String::ToCharArray`**（libart VA 偏移
+  0x321288；写者 PC `art+0x321454`＝`stp q0,q1,[x14],#0x20`）：目标 char[53]
+  起 PA 0x74517fc0，数据跨页（0x74517fcc..0x74518035）；第二个 16B store 的
+  12B 落在未映射 VA 页 0x12e27000 → 数据中止；内核补页清零（EL1 PC
+  `ffffffc008ffa020`）后**原指令重试**，而模拟器在访存前已写回 `x14+=0x20`，
+  重试改写到 `0x7451800c`，形成「前 26 字正确＋断口 6 个 NUL＋后段错位」。
+- **【实测】根因＝SIMD/FP LDP/STP 后变址（post-index）基址写回早于两次访存**；
+  ARMv8-A 规定故障指令不得推进基址（可原样重试）。Unicorn 2.1.4 oracle：
+  故障瞬间 `x14=0x2ff0` 保持；arm-emu 修复前 `x14=0x3010`（已推进）。
+  同一指令序列单测 `test_simd_ldstp_postidx_fault_w51` 修复前 FAIL／修复后全 ok。
+- **【实测】修复 #1 后原 NPE 消失**：同窗口 ICU 两次 encode 源内容均为正确的
+  `com/android/i18n/phonenumbers/timezones/data/map_data`，serial 无
+  `failed initialization`/`NullPointerException`；zygote 推进过 7.311e9 并进入
+  guest 02:17 `Preloading resources...`。
+- **【实测】新阻塞 #2（非资源名链路）**：`preloadResources→preloadDrawables`
+  命中 libhwui `SkPaint::setColor` 的 `ucvtf v0.4s,v0.4s`（0x6E21D800，PC
+  `0x78614c8100`）→ EL0 undef/SIGILL（ILL_ILLOPC）。本波补齐 vector
+  UCVTF/SCVTF（.4s/.2s）。
+- **【实测】`Preload done` 仍未取得**：再往后 guest 02:18.097 `Preloading resources...`
+  → `ZygoteInit.maybePreloadGraphicsDriver`→`nativePreloadGraphicsDriver`
+  （libandroid_runtime）→ libEGL `Loader::open`/`egl_init_drivers`/`eglGetDisplay`；
+  02:18.598 `libEGL` abort `couldn't find an OpenGL ES implementation, make sure one
+  of persist.graphics.egl, ro.hardware.egl and ro.board.platform is set`，
+  02:21.838 SIGABRT（tombstone 02:30.420）。system_server/PackageManager 未获得
+  启动机会（zygote 死于 preload 阶段）。属设备模型/属性缺口（无 EGL 实现/相关
+  prop），需下一波处理。
+
+### 51.2 取证命令与关键行
+
+- 探针：`tools/diag_w51.c`（libicuuc/libart 基址字节复核；ICU 入口 args/源转储；
+  `String::ToCharArray` 写点；周期窗读写点；编译见文件头）。
+- Unicorn 对拍：`python3 build/w51/unicorn_oracle.py`（日志
+  `build/w51/unicorn_oracle.log`）：
+  - `[stp ...] x14_at_fault=0x2ff0 pc=0x1000 fault_addr=0x3000`；
+    `VERDICT stp_postidx_base_preserved=True`；LDP 对称项同。
+  - `[ucvtf v0.4s,v2.4s] lanes=00000000,3f800000,40000000,40400000`；
+    `VERDICT ucvtf_v4s=True`、`VERDICT scvtf_v4s=True`。
+- 寄存器/内存现场（`build/w51/diag1.err`、`diag2.err`）：
+  - 失败调用 cyc=7308942666 src=7ffce3b02c lim=7ffce3b096 tgt=b40000769f958f60，
+    content=`com/android/i18n/phonenumb....../phonenumbers/ti_data`；
+    对照调用 cyc=7308922741 src=7ffce3b05c content=完整正确名。
+  - 帧链：`frame[1] lr=75a2dd870c`（libicu_jni encode）→ `frame[2] lr=72febf18`
+    （boot-core-icu4j.oat Java 调用点）。
+- 写点重构（`build/w51/diag9.all` + `build/w51/wp9.bin`，解析脚本
+  `build/w51/analyze_a.py`）：
+  - cyc 7308937357 `pc=art+0x321454`（ToCharArray SIMD store）写
+    `74517fcc..74517fff`；q1 12B 越页缺页；
+  - cyc 7308938745 内核 `ffffffc008ffa020` 清零 `74518000..`（补页）；
+  - cyc 7308940080 同 PC 重试写 `7451800c..`（错位 tail）。
+- 修复后运行（`build/w51/diag10.all`、`diag11.all`）：
+  - `diag10` icu-entry（cyc=7309026360）content=
+    `com/android/i18n/phonenumbers/timezones/data/map_data`；
+    `grep -c "failed initialization\|NullPointerException"` = 0。
+  - `diag11` guest 02:18.598 libEGL abort、02:21.838 SIGABRT。
+
+### 51.3 修复内容（core/arm64.c）
+
+1. **SIMD/FP LDP/STP 后变址写回延后**：post-index（mode=1）不再在访存前
+   `base_w(rn, rn+imm)`；两次访存都成功后才写回，故障注入时基址保持可重试。
+   与既有标量 LDP/STP 的 r41 纪律一致。
+2. **新增 AdvSIMD UCVTF/SCVTF（vector，整数 lane→fp32）**：编码
+   `ucvtf .4s=0x6E21D800 / scvtf .4s=0x4E21D800 / .2s=0x2E/0x0E21D800`；
+   Q=0 高 64 位清零；与标量同口径（long double 精确表示后一次转 fp32，
+   不精确置 IXC）。单测 + Unicorn 逐 lane 对拍通过。
+
+### 51.4 回归（§49.5 全套，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core `failures=0`（含两个新单测）；asm 53/53；fpvec **1435/1435**；enc 53/53；SELFTEST/BOOTIMG/fb pattern=PASS；memguard/virtio failures=0 | `build/w51/reg-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w51/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + BOOTIMG PASS + fb pattern=PASS | `build/w51/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） | `build/w51/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914…d04f0`，与 w33–w49 基线逐字节一致 | `build/w51/reg-debian.log` |
+
+### 51.5 风险、欠账与下一波
+
+- **【实测】资源名链路缺陷已消除**（NPE 不再复现；同窗口 encode 名字正确）。
+- **【实测】`Preload done` 未取得**：新阻塞＝preloadResources 阶段 libEGL 找不到
+  OpenGL ES 实现并 abort（缺 `persist.graphics.egl`/`ro.hardware.egl`/
+  `ro.board.platform` 及 EGL HAL/Gralloc 后端）；属设备模型/资产范围。
+- **【推断】** 若需继续冲 `Preload done`：下一实验可为 vendor/属性侧提供
+  EGL 软件实现线索（如设置 `ro.hardware.egl=swiftshader`/`software` 并确认
+  libEGL 装载路径）或在探针内确认 libEGL 期望的 HAL 名称；均超出本波
+  「资源名缓冲」范围，须单独立项。
+- 本波新增 `tools/diag_w51.c` 为诊断工具（默认关闭语义，未改 GSI system.img）。

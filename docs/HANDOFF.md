@@ -2,7 +2,25 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-23（**波49：归因并修复单结构 LD1/ST1 lane 地址缺陷，越过 ART
+> 最近更新：2026-12-24（**波51：钉死资源名缓冲构建缺陷 + 冲 Preload done（未取得，新阻塞 EGL）**
+> ——①【实测】0x783fb4fa7c＝libicuuc `ucnv_fromUnicode_UTF8_72` 的 `strb w15,[x10],#1`
+> （UTF-16→UTF-8）；但失败窗口 ICU 源 UChar 已损坏，症状点非根因；②【实测】首错在
+> ART `String::ToCharArray`（libart+0x321288）`stp q0,q1,[x14],#0x20`（PC art+0x321454）
+> 跨页 store：第二段 12B 落未映射 VA 页 0x12e27000 → 数据中止→内核补页清零→原指令重试；
+> 模拟器 post-index 写回早于访存，重试写到 x14+0x20＝PA 0x7451800c，形成「前 26 字正确
+> ＋断口 6 NUL＋错位 tail」；③【实测】Unicorn oracle 故障瞬间 x14=0x2ff0 保持、arm-emu
+> 修复前=0x3010，单测修复前 FAIL／后 ok；④修复＝core/arm64.c SIMD/FP LDP/STP
+> post-index 写回延后至两次访存成功；⑤修复后原 NPE 消失（同窗口 encode 名字正确），
+> zygote 推进 guest 02:17 `Preloading resources...`；⑥新阻塞＝libhwui
+> `SkPaint::setColor` `ucvtf v0.4s,v0.4s`（0x6E21D800）SIGILL，本波补齐 vector
+> UCVTF/SCVTF（单测+Unicorn lane 对拍通过）；⑦再后 libEGL abort
+> `couldn't find an OpenGL ES implementation…`（缺 persist.graphics.egl/ro.hardware.egl/
+> ro.board.platform 与 EGL HAL；调用链 ZygoteInit.maybePreloadGraphicsDriver→
+> nativePreloadGraphicsDriver→libEGL，system_server/PackageManager 未获启动机会），
+> `Preload done` 仍未取得；⑧回归 make check/boottest/
+> android_check/stress/Debian 全 RC=0，fpvec 1435/1435、Debian 哈希与基线一致。
+> 详见 L4B-STATUS §51。）
+> 前一轮 2026-12-23（**波49：归因并修复单结构 LD1/ST1 lane 地址缺陷，越过 ART
 > `LinkMethods` 野指针**——①【实测】写出者＝libart `ImageHeader::VisitPackedImTables<
 > DoRelocateSpaces<8,true>::lambda>` 的 `st1 {v5.d}[1],[x17]` 等编码（runtime VA=
 > sym+0x75ad400000，实测 `pc=0x75ad8ba3ec` 对应符号 VA `0x4ba3ec`）；②根因＝模拟器把 `<index>`

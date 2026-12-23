@@ -7951,11 +7951,17 @@ static int step(emu64 *e) {
         int sz = (opc == 0) ? 4 : (opc == 1) ? 8 : 16;
         int64_t imm = sext(fld(insn, 21, 15), 7) * sz;
         uint64_t addr = base_r(e, rn);
+        int wb_post = 0;
+        uint64_t wb_val = 0;
         if (mode == 3) {
             addr += imm;
             base_w(e, rn, addr);
         } else if (mode == 1) {
-            base_w(e, rn, base_r(e, rn) + imm);
+            /* 波51：post-index 写回必须等两次访存都成功——故障指令会被
+             * 内核原样重试，若基址已推进则重试写到 +imm，造成跨页堆对象
+             * 「前段正确＋断口零页＋后段错位」（preload 资源名损坏实测）。 */
+            wb_post = 1;
+            wb_val = base_r(e, rn) + imm;
         } else if (mode == 2) {
             addr += imm;
         } else {
@@ -7980,6 +7986,7 @@ static int step(emu64 *e) {
             }
         }
         if (!ok) return -1;
+        if (wb_post) base_w(e, rn, wb_val);
         e->pc = next; return 0;
     }
 
@@ -9851,6 +9858,37 @@ static int step(emu64 *e) {
             memcpy(tmp + (q ? 8 : 0) + i * lb, &v, lb);
         }
         memcpy(e->fregs[rd], tmp, 16);
+        e->pc = next; return 0;
+    }
+
+    /* --- AdvSIMD UCVTF/SCVTF（vector，整数 lane → fp32）---
+     * 波51：preloadResources→preloadDrawables 实测 libhwui SkPaint::setColor
+     * 命中 `ucvtf v0.4s,v0.4s`=0x6E21D800 → EL0 undef/SIGILL。
+     * clang 基准：ucvtf .4s=0x6E21D800、scvtf .4s=0x4E21D800、
+     * ucvtf .2s=0x2E21D800、scvtf .2s=0x0E21D800；Q=b30 选 .4s/.2s（fp32）。
+     * 语义/舍入与标量 UCVTF/SCVTF 同口径（long double 精确表示后一次性
+     * 转 fp32；不精确置 IXC）。Q=0 时高 64 位清零。 */
+    if ((insn & 0x9FFFFC00u) == 0x0E21D800u) {
+        int q = (insn >> 30) & 1;
+        int unsign = (insn >> 29) & 1;
+        uint32_t rn = (insn >> 5) & 31, rd = insn & 31;
+        int nlanes = q ? 4 : 2;
+        uint8_t tmp[16];
+        memset(tmp, 0, sizeof tmp);
+        uint32_t fl = 0;
+        for (int i = 0; i < nlanes; i++) {
+            uint32_t s;
+            memcpy(&s, e->fregs[rn] + i * 4, 4);
+            long double lv = unsign ? (long double)(uint32_t)s
+                                    : (long double)(int32_t)s;
+            volatile float vr = (float)lv;
+            if ((long double)vr != lv) fl |= ARMEMU_FPSR_IXC;
+            uint32_t r = fp_f32_u32(vr);
+            memcpy(tmp + i * 4, &r, 4);
+        }
+        memset(e->fregs[rd], 0, 16);       /* Q=0 高 64 位清零 */
+        memcpy(e->fregs[rd], tmp, q ? 16 : 8);
+        e->fpsr |= fl;
         e->pc = next; return 0;
     }
 

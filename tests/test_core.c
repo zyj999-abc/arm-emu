@@ -2609,6 +2609,56 @@ static void test_simd_dup(void) {
     emu64_free(e);
 }
 
+static void test_simd_ucvtf_scvtf_w51(void) {
+    printf("== test_simd_ucvtf_scvtf_w51\n");
+    /* 波51：libhwui SkPaint::setColor 命中 ucvtf v0.4s,v0.4s=0x6E21D800
+     * 原 EL0 undef/SIGILL。clang 基准编码；期望值按 IEEE 最近偶数。 */
+    emu64 *e = mk();
+    prog p = {0};
+    uint32_t src[4] = {0, 1, 2, 3};
+    uint64_t fv[2];
+    memcpy(fv, src, 16);
+    emu64_set_freg(e, 2, fv);
+    emit(&p, 0x6E21D840u);                  /* ucvtf v0.4s, v2.4s */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint32_t r[4];
+    memcpy(r, e->fregs[0], 16);
+    CHECK(r[0] == 0x00000000u && r[1] == 0x3F800000u &&
+          r[2] == 0x40000000u && r[3] == 0x40400000u,
+          "ucvtf v.4s：0/1/2/3 → fp32 位型");
+
+    e = mk();
+    prog q = {0};
+    uint32_t s2[4] = {0xFFFFFFFFu, 0xFFFFFFFEu, 0x7FFFFFFFu, 0x80000000u};
+    memcpy(fv, s2, 16);
+    emu64_set_freg(e, 2, fv);
+    e->fpsr = 0;
+    emit(&q, 0x4E21D840u);                  /* scvtf v0.4s, v2.4s（有符号） */
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    memcpy(r, e->fregs[0], 16);
+    CHECK(r[0] == 0xBF800000u && r[1] == 0xC0000000u &&
+          r[2] == 0x4F000000u && r[3] == 0xCF000000u,
+          "scvtf v.4s：位型按有符号解释并就近舍入");
+    CHECK((e->fpsr & 0x10u) != 0, "scvtf 不精确置 IXC（FPSR bit4）");
+
+    /* Q=0（.2s）：只写低 64 位，高 64 位清零；无符号 0xFFFFFFFF → 2^32 */
+    e = mk();
+    prog s = {0};
+    memcpy(fv, s2, 16);
+    emu64_set_freg(e, 2, fv);
+    emu64_set_freg(e, 0, fv);               /* 预置脏高半 */
+    emit(&s, 0x2E21D840u);                  /* ucvtf v0.2s, v2.2s */
+    emit_exit(&s);
+    run_prog(e, &s, 1);
+    memcpy(r, e->fregs[0], 16);
+    CHECK(r[0] == 0x4F800000u && r[1] == 0x4F800000u &&
+          r[2] == 0 && r[3] == 0,
+          "ucvtf v.2s：低两 lane + 高 64 位清零");
+    emu64_free(e);
+}
+
 static void test_simd_ldst_post(void) {
     printf("== test_simd_ldst_post\n");
     /* r49：busybox init 停点 ld1 {v4.2d,v5.2d},[sp],#32=0x4CDFAFE4（capstone 对拍）。
@@ -3705,6 +3755,103 @@ static void test_stnp_ldnp(void) {
     run_prog(e, &q, 1);
     CHECK(emu64_reg(e, 4) == 0x55 && emu64_reg(e, 5) == 0x66,
           "ldnp 加载与普通对一致（正向）");
+    emu64_free(e);
+}
+
+static void test_simd_ldstp_postidx_fault_w51(void) {
+    printf("== test_simd_ldstp_postidx_fault_w51\n");
+    /* 波51：SIMD/FP LDP/STP 后变址基址写回必须在两次访存都成功后才进行。
+     * 场景复刻 preload 实测：ART String::ToCharArray 的
+     * `stp q0,q1,[x14],#0x20` 落在堆对象跨页处，第二个 16B store 缺页注入
+     * 数据中止；若基址已提前 +0x20，内核补页重试同一条指令会写到
+     * x14+0x20，造成目标缓冲「前段正确＋中断零页＋后段错位内容」。
+     * 正向：缺页后 x14 保持原值（可安全重试）；反向：正常完成时写回 +0x20。 */
+    emu64 *e = mk();
+    prog p = {0};
+    emit(&p, movz(1, 14, 0x2ff0, 0));       /* x14 = 0x2ff0（q0 在页内，q1 跨到 0x3000 缺页） */
+    emit(&p, 0xAC8105C0u);                  /* stp q0,q1,[x14],#32 */
+    emit_exit(&p);
+    uint64_t fv[2] = {0x1122334455667788ull, 0x99aabbccddeeff00ull};
+    emu64_set_freg(e, 0, fv);
+    emu64_set_freg(e, 1, fv);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    uint64_t *l0 = (uint64_t *)(e->mem + 0x20000);
+    uint64_t *l1 = (uint64_t *)(e->mem + 0x21000);
+    uint64_t *l2 = (uint64_t *)(e->mem + 0x22000);
+    uint64_t *l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1041;    /* VA 0x1000 代码 */
+    l3[(0x2000 >> 12) & 0x1FF] = 0x2041;    /* VA 0x2000 数据（RW） */
+    prog v = {0};
+    emit_exit(&v);
+    emu64_load(e, v.buf, v.n, 0x9400);
+    run_prog(e, &p, 1);
+    CHECK(e->el == 1, "跨页 SIMD store 缺页 → EL1 数据中止");
+    CHECK(emu64_reg(e, 14) == 0x2ff0,
+          "后变址 STP 故障时基址不写回（arch：可原样重试）");
+    uint8_t got[16];
+    memcpy(got, e->mem + 0x2ff0, 16);
+    CHECK(memcmp(got, fv, 16) == 0, "故障前已提交的 q0 低半写入保留");
+
+    /* 反向：两页均映射时正常完成后变址写回 +0x20，且 q1 落第二页 */
+    e = mk();
+    prog q = {0};
+    emit(&q, movz(1, 14, 0x2ff0, 0));
+    emit(&q, 0xAC8105C0u);                  /* stp q0,q1,[x14],#32 */
+    emit_exit(&q);
+    emu64_set_freg(e, 0, fv);
+    emu64_set_freg(e, 1, fv);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 1;                              /* 成功路径直接在 EL1 收尾，避免 EL0 SVC 向量 */
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1041;
+    l3[(0x2000 >> 12) & 0x1FF] = 0x2041;
+    l3[(0x3000 >> 12) & 0x1FF] = 0x3041;
+    run_prog(e, &q, 1);
+    CHECK(emu64_reg(e, 14) == 0x3010, "成功后变址 STP 写回基址 +0x20");
+    memcpy(got, e->mem + 0x3000, 16);
+    CHECK(memcmp(got, fv, 16) == 0, "q1 正常写入第二页");
+    emu64_free(e);
+
+    /* LDP 后变址故障对称项：第一 load 成功、第二 load 缺页 → 基址不写回 */
+    e = mk();
+    prog r = {0};
+    emit(&r, movz(1, 14, 0x2ff0, 0));
+    emit(&r, 0xACC105C0u);                  /* ldp q0,q1,[x14],#32 */
+    emit_exit(&r);
+    e->sctlr_el1 |= 1;
+    e->ttbr0_el1 = 0x20000;
+    e->vbar_el1 = 0x9000;
+    e->el = 0;
+    l0 = (uint64_t *)(e->mem + 0x20000);
+    l1 = (uint64_t *)(e->mem + 0x21000);
+    l2 = (uint64_t *)(e->mem + 0x22000);
+    l3 = (uint64_t *)(e->mem + 0x23000);
+    memset(l0, 0, 4096); memset(l1, 0, 4096);
+    memset(l2, 0, 4096); memset(l3, 0, 4096);
+    l0[0] = 0x21003; l1[0] = 0x22003; l2[0] = 0x23003;
+    l3[(0x1000 >> 12) & 0x1FF] = 0x1041;
+    l3[(0x2000 >> 12) & 0x1FF] = 0x2041;
+    prog rv = {0};
+    emit_exit(&rv);
+    emu64_load(e, rv.buf, rv.n, 0x9400);
+    run_prog(e, &r, 1);
+    CHECK(e->el == 1, "跨页 SIMD load 缺页 → EL1 数据中止");
+    CHECK(emu64_reg(e, 14) == 0x2ff0,
+          "后变址 LDP 故障时基址不写回（arch：可原样重试）");
     emu64_free(e);
 }
 
@@ -8135,6 +8282,7 @@ int main(void) {
     test_el0_fault();
     test_wnr();
     test_stnp_ldnp();
+    test_simd_ldstp_postidx_fault_w51();
     test_el0_perm();
     test_el1_user_va();
     test_el1_user_va_abort();
@@ -8148,6 +8296,7 @@ int main(void) {
     test_spsr_eret_el0();
     test_sp_el0_mem();
     test_simd_dup();
+    test_simd_ucvtf_scvtf_w51();
     test_simd_ldq_stq();
     test_simd_ldst_regoff();
     test_simd_ldur_stur();
