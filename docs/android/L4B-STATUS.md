@@ -4851,3 +4851,131 @@ build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img
   （power HAL 结构性缺失），与 C 轮一致。
 - 结论不变：**EGL abort 已越过、preload 完成、system_server 长存活**；下一阻塞
   为 power HAL（ISystemSuspend），非 EGL/GLES。
+
+## 53. 波53：清除 ISystemSuspend/default 等待（显式拉起 suspend HAL）+ libm hypot FNMUL 修复
+
+> 日期：2026-12-24。基线 HEAD=含波52。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`。本波修改 `core/arm64.c` + `tests/test_core.c`，新增 vendor
+> 资产（w53 prop/rc）；开工 loadavg≈6.2–8.7，产物限容 `build/w53/`。
+
+### 53.1 结论（先定性）
+
+- **【实测】等待链证据**：`build/w52/run-d.tee` 末尾（guest 03:39–03:40）pid 183
+  （system_server）`ServiceManagerCppClient: Waited one second for
+  android.system.suspend.ISystemSuspend/default`；servicemanager pid 68 周期性
+  `Since '...' could not be found, trying to start it as a lazy AIDL service`，
+  随后 init `Could not find 'aidl/android.system.suspend.ISystemSuspend/default'
+  for ctl.interface_start`。即：**AIDL 服务名查不到、servicemanager 尝试 lazy
+  start 但 init 无法经 VINTF 启动它**——等待者线程为 system_server 主线程
+  （PowerManagerService 的 SystemSuspend 构造）。
+- **【实测】HAL 并非缺失**：GSI `system.img` 已含
+  `/bin/hw/android.system.suspend-service`（210888 B）、
+  `/etc/init/android.system.suspend-service.rc`（`service system_suspend ...`
+  `class early_hal`）、`/etc/vintf/manifest/android.system.suspend-service.xml`
+  （同时声明 HIDL `@1.0::ISystemSuspend/default` 与 `<hal format="aidl">
+  ISystemSuspend/default</fqname>`）。反汇编该服务 main（`build/w53/main-disasm.txt`）
+  实测同时调用 `AServiceManager_addService`（AIDL，descriptor
+  `android.system.suspend.ISystemSuspend` + instance `default`）与
+  `V1_0::ISystemSuspend::registerAsService`（HIDL）。
+- **【实测】根因＝我方 vendor rc 连坐禁用**：`tools/android/assets/armemu_force_w52.rc`
+  （w46b 引入、用于压 keystore2 崩溃噪声）在 `on early-init` 写
+  `persist.init.dont_start_class.early_hal 1`；本 GSI `early_hal` class 仅含
+  `system_suspend` 与 `keystore2` 两个服务（实测 dump 全部 rc），故 suspend HAL
+  被整类禁启。取证：`build/w53/run-t1.tee`（max 3.2e9、`ARMEMU_TRACE_PROC=
+  android.system.suspend-service`）`trace-open` 计数 **0**（从未 execve）。
+- **【实测】处置生效**：`tools/android/assets/armemu_force_w53.rc` 保留
+  `dont_start_class.early_hal`（维持 keystore2 不自启），在 `on late-fs` 显式
+  `start system_suspend`（`dont_start_class` 只作用于 `class_start`，显式
+  `start` 不受限）。`build/w53/run-t2.tee`：kmsg `ARMEMU_W53 starting
+  system_suspend (ISystemSuspend)`（L361）、servicemanager `Found
+  android.system.suspend.ISystemSuspend/default in framework VINTF manifest`
+  （L383）、`HidlServiceManagement: Registered android.system.suspend@1.0::
+  ISystemSuspend/default`（L604，pid 84 存活至运行结束）。
+- **【实测】越过等待后的新阻塞（非 power HAL）**：`build/w53/run-t3.tee`
+  （max 12e9 / wall 860.3s / err=0）中 system_server pid 186 不再出现
+  `Waited one second`，进入 `SystemServer.startBootstrapServices`，于
+  guest 02:57 在 `DisplayManagerService.<init>` →
+  `android.util.Spline$MonotoneCubicSpline.<init>` 调 libm `hypot` 时
+  SIGILL/ILL_ILLOPC：pc 偏移 = hypot+480，反汇编命中 **`fnmul d3,d5,d5`
+  =0x1E6588A3**（`build/w53/libm.so` 取自 GSI `/system/apex/com.android.runtime.apex`
+  的 zip 内 ext4 payload，经 debugfs 提取；反汇编文本 `build/w53/main-disasm.txt`，
+  tombstone L2695–2760；提取用临时镜像已按限容纪律清理）。PackageManager 未出现。
+- **【实测】修复**：`core/arm64.c` 新增标量 FNMUL（解码模式
+  `(w & 0x7F20FC00u)==0x1E208800u`，与 FMUL 仅差 bit15；执行＝乘积位型整体
+  翻转符号位，含 ±0/inf/NaN/默认 NaN）。语义基准＝Unicorn 2.1.4 oracle
+  （`build/w53/oracle_fnmul.log`，S/D 共 23 例）。单测 `test_scalar_fnmul_w53`
+  （8 断言全过）。
+- **【实测】PackageManager 仍未取得（新阻塞＝SurfaceFlingerAIDL）**：t4
+  越过 libm FNMUL 后，system_server pid186 于 guest 03:39 起循环
+  `Waited one second for SurfaceFlingerAIDL`（servicemanager lazy-start +
+  init `Could not find 'aidl/SurfaceFlingerAIDL' for ctl.interface_start`），
+  直至 max 跑满；`PackageManager`/`dexopt` 计数=0（`build/w53/run-t4.tee`
+  L2918–2931、`grep -c` 计 0）。成因：w46d rc `stop surfaceflinger`（headless）；
+  GSI `/system/bin/surfaceflinger` 存在但缺 HWC/Gralloc，历史实测其启动必
+  SIGABRT@`failed to get hwcomposer service`（§31.6/§32.5，`build/w34/runSF.*`），
+  故无法自然注册 `SurfaceFlingerAIDL`。
+
+### 53.2 取证命令与关键行（任务 1）
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 清点 GSI suspend HAL | `debugfs -R "ls -l /bin/hw"`（gsi-system.img） | 仅 allocator + `android.system.suspend-service`（210888 B） |
+| rc/VINTF 期望 | `debugfs -R "dump /etc/init/android.system.suspend-service.rc"`；`.../manifest/android.system.suspend-service.xml` | `class early_hal`；aidl fqname `ISystemSuspend/default` 已声明 |
+| 二进制接口 | `strings` + capstone 反汇编 main（`build/w53/disasm_main.py`→`main-disasm.txt`） | 同时 AIDL `AServiceManager_addService` 与 HIDL `registerAsService` |
+| dont_start_class 连坐 | `ARMEMU_TRACE_PROC=android.system.suspend-service --max 3.2e9`（`run-t1.tee`） | `trace-open`=0，服务从未 execve |
+| 属性/依赖面 | `readelf -d`（NEEDED 均 GSI 内）；内核 `CONFIG_SUSPEND=y`、`CONFIG_PM_WAKELOCKS=y`（`build/android/kconfig.txt`） | /sys/power/{state,wakeup_count,...} 具备；无额外 vendor 依赖 |
+
+### 53.3 采用配置与生效证据（任务 2）
+
+- 资产：`tools/android/assets/armemu_build_w53.prop`（属性面同 w52）、
+  `tools/android/assets/armemu_force_w53.rc`（新增 `on late-fs: start
+  system_suspend`；其余触发器/取证沿用 w52）。
+- 构建：`python3 tools/android/make_vendor_img.py -o build/w53/vendor-w53.img
+  --build-prop ... --init-rc armemu_force_w53.rc=... --symlink
+  lib64/libstatssocket.so=/apex/com.android.os.statsd/lib64/libstatssocket.so`
+  → sha256 `8f7d72c0…b764`（16 MiB，`build/w53/mkvendor.log`）。
+- 生效：见 §53.1 run-t2 三行关键日志。
+
+### 53.4 推进轮次与回归（任务 3/4）
+
+| 轮次 | 配置 | 结果 |
+|---|---|---|
+| t1 `run-t1.tee` | w52 vendor / max 3.2e9 / TRACE_PROC | cycles=3,199,963,489 / wall 225.8s / err=0；suspend 服务 0 execve（根因佐证） |
+| t2 `run-t2.tee` | w53 vendor / max 4.2e9 | cycles=4,199,944,757 / wall 299.0s / err=0；服务注册成功 |
+| t3 `run-t3.tee` | w53 vendor / max 12e9 | cycles=11,999,846,440 / wall 860.3s / err=0；越过 ISystemSuspend，新阻塞 FNMUL（见 §53.1） |
+| t4 `run-t4.tee` | core+FNMUL（`make build/libarmemu.so`）/ max 12e9 | cycles=11,999,885,448 / wall 825.9s / err=0；**DMS 未再 SIGILL**（越过 t3 崩溃点 02:57），新阻塞＝system_server pid186 `Waited one second for SurfaceFlingerAIDL`（servicemanager lazy-start 循环，L2918–2931）；`PackageManager`/`dexopt` 计数=0 |
+
+**回归（最终代码状态，`build/w53/rc.txt`）**：
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core `failures=0`（含 `test_scalar_fnmul_w53` 8 断言）；asm 53/53；fpvec **1435/1435**；memguard/virtio failures=0 | `build/w53/reg-check.log` |
+| `make diff` | 0 | interp+JIT vs ref 无回退 | `build/w53/reg-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w53/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST/BOOTIMG PASS；fb pattern=PASS | `build/w53/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w53/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914…04f0`，与 w33–w52 基线逐字节一致 | `build/w53/reg-debian.log` |
+| Unicorn 对拍 | 0 | FNMUL S/D 共 23 例逐位型一致 | `build/w53/oracle_fnmul.log` |
+
+### 53.5 风险、欠账与下一波
+
+- **【实测】欠账（环境旁路）**：`start system_suspend` 绕过 `dont_start_class`
+  机制，属模拟器环境旁路而非真实设备语义；真实设备应正常 `class_start
+  early_hal`。若未来移除 keystore2 噪声根因，应改回整类启动。
+- **【实测】suspend 功能未验证**：仅证明服务可注册；`/sys/power/state` 写入、
+  wakeup_count、SuspendControlService 的实际 suspend/resume 行为未测（headless
+  内核无真正 suspend 目标），相关调用失败仅影响电源管理功能，不阻塞启动。
+- **【实测】持续缺口**：与波52 同模式——Skia/ART/libm 等原生库仍会命中新的
+  未解码指令；FNMUL 仅覆盖本次命中点，非完成时修复。
+- **【实测】下一阻塞处置评估（SurfaceFlingerAIDL）**：①让 SF 自启不可行——缺
+  HWC/Gralloc，历史两次 SIGABRT（§31.6，tombstone `failed to get hwcomposer
+  service`）；②提供最小 `SurfaceFlingerAIDL` AIDL stub 理论上可解除 DMS
+  waitForService，但需 arm64 Android 交叉构建（本机 clang18 无 NDK 头）、手写
+  libbinder_ndk parcel 交互并覆盖 DMS 后续 transact 序列，工作量大且通过率
+  不确定（属 graphics-perf §6/§10 dummy HWC/Gralloc 同源缺口）；③属性/rc
+  旁路无现成开关（DMS 无条件 getService("SurfaceFlingerAIDL")）。故本波不
+  强攻，标注为下一波结构性缺口。
+- **【未核验】**：AIDL `ISystemSuspend/default` 注册未在 servicemanager 侧直接
+  列名验证（logcat 采样可能丢行）；system_server 已无等待，间接证明其可用。
+

@@ -1,0 +1,81 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波53：拉起 ISystemSuspend
+#
+# 基线＝w52（越过 libEGL preload abort）＋w46d 定稿（精确状态触发器、
+# dont_start_class、main/crash console 取证、停 SF/强拉 zygote headless）。
+#
+# 波53 改动（唯一）：late-fs 显式 `start system_suspend`。
+#   背景（实测，见 L4B-STATUS §53）：system_server 等待
+#   android.system.suspend.ISystemSuspend/default；GSI 已含
+#   /bin/hw/android.system.suspend-service（AIDL 主路径）+ VINTF aidl fqname，
+#   但该服务 class=early_hal，被本文件 w46b 引入的
+#   `persist.init.dont_start_class.early_hal=1` 连坐禁用（keystore2 同属该 class，
+#   当初为压 keystore2 崩溃噪声而整类禁用）。
+#   dont_start_class 只作用于 `class_start`，显式 `start <svc>` 不受限，故此处
+#   精准拉起 system_suspend、保持 keystore2 不自启的降噪状态不变。
+#   欠账：属环境旁路而非真实设备语义；真实设备应正常 class_start early_hal。
+
+on early-init
+    setprop dalvik.vm.usejit false
+    setprop persist.init.dont_start_class.early_hal 1
+    write /dev/kmsg "ARMEMU_W53 early-init reached\n"
+
+on late-fs
+    write /dev/kmsg "ARMEMU_W53 starting system_suspend (ISystemSuspend)\n"
+    start system_suspend
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_W53 usejit=${dalvik.vm.usejit:-U} gl_preload_disable=${ro.zygote.disable_gl_preload:-U} hw_egl=${ro.hardware.egl:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 精确触发：仅在 running/restarting 时停一次，打断 init restart_period=5s 循环
+on property:init.svc.audioserver=running
+    write /dev/kmsg "ARMEMU_W46D audioserver running -> stop\n"
+    stop audioserver
+
+on property:init.svc.audioserver=restarting
+    write /dev/kmsg "ARMEMU_W46D audioserver restarting -> stop\n"
+    stop audioserver
+
+on property:init.svc.keystore2=running
+    write /dev/kmsg "ARMEMU_W46D keystore2 running -> stop\n"
+    stop keystore2
+
+on property:init.svc.keystore2=restarting
+    write /dev/kmsg "ARMEMU_W46D keystore2 restarting -> stop\n"
+    stop keystore2
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

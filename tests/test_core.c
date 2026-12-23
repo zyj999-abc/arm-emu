@@ -2769,6 +2769,108 @@ static void test_scalar_fmaxnm_fminnm_w52(void) {
     emu64_free(e);
 }
 
+static void test_scalar_fnmul_w53(void) {
+    printf("== test_scalar_fnmul_w53\n");
+    /* 波53：system_server startBootstrapServices → DisplayManagerService.<init>
+     * → android.util.Spline$MonotoneCubicSpline.<init> 命中 libm hypot+480
+     * 的 fnmul d3,d5,d5=0x1E6588A3（build/w53/run-t3.tee tombstone），原
+     * EL0 SIGILL/ILL_ILLOPC。编码 bits15:10=101000，与 FMUL 仅差 bit15。
+     * 语义基准＝Unicorn 2.1.4 oracle（build/w53/oracle_fnmul.log）：
+     * 结果＝乘积位型整体翻转符号位（含 ±0/inf/NaN/默认 NaN，sNaN quiet 后翻）。 */
+    emu64 *e = mk();
+    uint64_t fa[2], fb[2];
+    uint32_t av, bv, r;
+    /* rn=1, rm=2, rd=0 */
+    const uint32_t FNMUL_S = 0x1E228820u;   /* fnmul s0,s1,s2 */
+    const uint32_t FNMUL_D = 0x1E628820u;   /* fnmul d0,d1,d2 */
+
+    /* 1) 常规值：-(1.5 * -2.5) = +3.75；-(1.0 * 2.0) = -2.0 */
+    av = 0x3FC00000u; bv = 0xC0200000u;         /* 1.5, -2.5 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    prog p = {0};
+    emit(&p, FNMUL_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x40700000u && (e->fpsr & 0x01u) == 0,
+          "fnmul s(1.5,-2.5) = +3.75");
+
+    av = 0x3F800000u; bv = 0x40000000u;         /* 1.0, 2.0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    p = (prog){0};
+    emit(&p, FNMUL_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0xC0000000u, "fnmul s(1.0,2.0) = -2.0");
+
+    /* 2) ±0 符号取反 */
+    av = 0x00000000u; bv = 0x3F800000u;         /* +0, 1.0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    p = (prog){0};
+    emit(&p, FNMUL_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x80000000u, "fnmul s(+0,1.0) = -0");
+
+    /* 3) qNaN：返回负默认 NaN；sNaN：quiet 化并置 IOC */
+    av = 0x7FC00000u; bv = 0x3F800000u;         /* qNaN, 1.0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FNMUL_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0xFFC00000u && (e->fpsr & 0x01u) == 0,
+          "fnmul s(qNaN,1.0) = -qNaN");
+
+    av = 0x7F800001u;                           /* sNaN */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FNMUL_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0xFFC00001u && (e->fpsr & 0x01u) != 0,
+          "fnmul s(sNaN,1.0) = -quiet(sNaN) 且置 IOC");
+
+    /* 4) 双精度：-(1.0*2.0)、负 qNaN 翻正、inf*0 → -默认 NaN */
+    uint64_t da = 0x3FF0000000000000ull, db = 0x4000000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    memset(fb, 0, 16); memcpy(fb, &db, 8);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FNMUL_D); emit_exit(&p); run_prog(e, &p, 1);
+    uint64_t rd; memcpy(&rd, e->fregs[0], 8);
+    CHECK(rd == 0xC000000000000000ull, "fnmul d(1.0,2.0) = -2.0");
+
+    da = 0x3FF0000000000000ull; db = 0xFFF8000000000000ull;   /* 1.0, -qNaN */
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    memset(fb, 0, 16); memcpy(fb, &db, 8);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FNMUL_D); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&rd, e->fregs[0], 8);
+    CHECK(rd == 0x7FF8000000000000ull, "fnmul d(1.0,-qNaN) = +qNaN");
+
+    da = 0x7FF0000000000000ull; db = 0x0000000000000000ull;   /* inf, +0 */
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    memset(fb, 0, 16); memcpy(fb, &db, 8);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FNMUL_D); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&rd, e->fregs[0], 8);
+    CHECK(rd == 0xFFF8000000000000ull && (e->fpsr & 0x01u) != 0,
+          "fnmul d(inf,0) = -默认 NaN 且置 IOC");
+    emu64_free(e);
+}
+
 static void test_scalar_fcvt_fix_w52(void) {
     printf("== test_scalar_fcvt_fix_w52\n");
     /* 波52：libart SignalCatcher::HandleSigQuit → Heap::DumpForSigQuit →
@@ -8486,6 +8588,7 @@ int main(void) {
     test_simd_dup();
     test_simd_ucvtf_scvtf_w51();
     test_scalar_fmaxnm_fminnm_w52();
+    test_scalar_fnmul_w53();
     test_scalar_fcvt_fix_w52();
     test_simd_ldq_stq();
     test_simd_ldst_regoff();

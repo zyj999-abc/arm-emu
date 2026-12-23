@@ -2,9 +2,23 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-24（**波52：越过 libEGL preload abort + system_server 首次长存活**
-> ——①【实测】渲染栈清点：GSI `system.img` 只有 EGL/GLES loader，无 `egl/` 目录、无
-> swiftshader/angle/emulation；本地模拟器 vendor 的 `_emulation/_angle` 依赖 goldfish pipe
+> 最近更新：2026-12-24（**波53：清除 `ISystemSuspend/default` 等待 + libm FNMUL 修复**
+> ——①【实测】等待链：system_server pid183 `Waited one second for android.system.suspend.ISystemSuspend/default`，servicemanager lazy-start、
+> init `ctl.interface_start` 找不到；②【实测】GSI 已含 `/bin/hw/android.system.suspend-service`（AIDL 主路径）+ rc（class early_hal）+
+> VINTF aidl fqname，反汇编 main 证实同时注册 AIDL/HIDL；根因＝我方 w46b rc
+> `persist.init.dont_start_class.early_hal=1` 连坐禁用（trace-open=0）；③【实测】处置＝`armemu_force_w53.rc` late-fs 显式 `start system_suspend`，
+> run-t2 服务注册成功；④【实测】t3 越过等待，system_server 进入
+> `startBootstrapServices`，在 DisplayManagerService→Spline 命中 libm
+> `hypot+480 fnmul d3,d5,d5=0x1E6588A3` SIGILL；⑤修复＝core/arm64.c 标量
+> FNMUL（0x7F20FC00==0x1E208800；乘积位型翻符号，Unicorn oracle 23 例），
+> 单测 test_scalar_fnmul_w53；⑥【实测】t4（12e9/wall 825.9s/err=0）DMS 未再 SIGILL，
+> 新阻塞＝system_server 等待 `SurfaceFlingerAIDL`（SF 缺 HWC 启动必 abort，§31.6），
+> PackageManager 计数=0；⑦回归 check/diff/boottest/android_check/stress/Debian 全
+> RC=0，fpvec 1435/1435，Debian sha 与基线一致。详见 L4B-STATUS §53。
+>
+> 前一轮 2026-12-24（**波52：越过 libEGL preload abort + system_server 首次长存活**
+> ——①【实测】渲染栈清点：GSI `system.img` 只有 EGL/GLES loader，无 `egl/` 目录、
+> 无 swiftshader/angle/emulation；本地模拟器 vendor 的 `_emulation/_angle` 依赖 goldfish pipe
 > （core 未建模）；宿主仅 x86_64 SwiftShader/Mesa ⇒ 无 arm64 Android 软件 EGL/GLES。
 > ②【实测】采用属性规避 `ro.zygote.disable_gl_preload=true`（自建 vendor build.prop；
 > AOSP ZygoteInit 原生开关，policy 允许 vendor_init set zygote_config_prop），kmsg 实证
@@ -1590,3 +1604,29 @@
 - 下一波：dump 并反汇编 PC=0x783fb4fa7c 所在函数（映射 R@0x783fa08000 len 0xbe7f4 /
   RX@+0xc0000 len 0x1087c0，fd 标签不可信），对其调用链做寄存器级 Unicorn 对拍；
   或回溯 String/char[] 对象头三字段的首个错误写入者。修复后按 §49.5 全套回归 + 冲 Preload。
+
+## 波53（2026-12-24）：清除 ISystemSuspend 等待 + libm hypot FNMUL 修复
+
+- 状态：**ISystemSuspend/default 等待已清除**（system_server 越过 waitForService，
+  进入 `startBootstrapServices`）；libm FNMUL 修复后 DMS 不再 SIGILL；
+  **PackageManager 仍未取得**，当前阻塞＝system_server 等待 `SurfaceFlingerAIDL`
+  （headless 停 SF；GSI SF 缺 HWC 启动必 SIGABRT，§31.6/§32.5）。
+- 关键结论：①【实测】等待者＝system_server 主线程，servicemanager lazy-start 因
+  服务未注册失败；②【实测】GSI 本身含 suspend AIDL/HIDL 服务与 VINTF 声明，根因是
+  我方 w46b rc 的 `persist.init.dont_start_class.early_hal=1` 把 `early_hal`
+  class（仅 system_suspend + keystore2）整类禁启（`ARMEMU_TRACE_PROC` trace-open=0）；
+  ③【实测】处置＝w53 rc 在 `on late-fs` 显式 `start system_suspend`（绕 dont_start
+  机制、保留 keystore2 不自启），run-t2 实证服务注册；④【实测】t3（12e9/wall
+  860.3s/err=0）system_server 越过后撞 libm `fnmul` SIGILL；⑤修复＝core/arm64.c
+  标量 FNMUL 解码（`0x7F20FC00==0x1E208800`）与执行（乘积位型翻符号），Unicorn
+  oracle（build/w53/oracle_fnmul.log，23 例）+ 单测 test_scalar_fnmul_w53（8 断言）。
+- 证据：`build/w53/run-{t1,t2,t3}.tee/json`、`build/w53/oracle_fnmul.log`、
+  `build/w53/mkvendor.log`（vendor-w53.img sha256 `8f7d72c0…b764`）、
+  `docs/android/L4B-STATUS.md` §53。
+- 欠账：rc 旁路非真实设备语义；suspend 实际功能未验证；原生库指令缺口持续存在。
+- 证据补充：t4 `build/w53/run-t4.json`（cycles=11,999,885,448 / wall 825.9s /
+  err=0），tee L2918–2931 SurfaceFlingerAIDL lazy-start 循环，`grep -c
+  'PackageManager\|dexopt'`=0。
+- 下一波：评估/实现最小 `SurfaceFlingerAIDL` stub（需 arm64 Android 交叉构建与
+  binder parcel 交互），或提供 dummy HWC/Gralloc HAL 让 SF 存活注册；回归全套
+  已通过，见 `build/w53/rc.txt`。

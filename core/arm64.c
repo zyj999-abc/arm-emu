@@ -3523,6 +3523,8 @@ static uint32_t fp_frint32(int mode, uint32_t b, int ftz, uint32_t *fl) {
 /* ---- 标量 FP 解码 ---- */
 typedef enum {
     FPF_NONE = 0, FPF_FMOVI, FPF_FMOVR, FPF_FADD, FPF_FSUB, FPF_FMUL,
+    FPF_FNMUL,           /* 波53：乘积取负（libm hypot 命中
+                         * fnmul d3,d5,d5=0x1E6588A3 落 EL0 SIGILL）*/
     FPF_FDIV, FPF_FABS, FPF_FNEG, FPF_FSQRT, FPF_FCMPT, FPF_FCCMPT,
     FPF_FCVT_SD, FPF_FCVT_DS, FPF_SCVTF, FPF_UCVTF, FPF_FCVTZS,
     FPF_FCVTZU, FPF_FCVTPS, FPF_FCVTPU, FPF_FCVTMS, FPF_FCVTMU,
@@ -3566,6 +3568,11 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
     if ((w & 0x7F20FC00u) == 0x1E202800u) { d->f = FPF_FADD; return 0; }
     if ((w & 0x7F20FC00u) == 0x1E203800u) { d->f = FPF_FSUB; return 0; }
     if ((w & 0x7F20FC00u) == 0x1E200800u) { d->f = FPF_FMUL; return 0; }
+    /* 波53：FNMUL（标量三操作数，bits15:10=101000；clang 基准：
+     * fnmul d3,d5,d5=0x1E6588A3、fnmul s0,s1,s2=0x1E218820）。与 FMUL
+     * 同掩码仅差 bit15。语义＝乘积位型整体翻转符号位（含 NaN/默认 NaN，
+     * Unicorn 实证 build/w53/oracle_fnmul.log）。 */
+    if ((w & 0x7F20FC00u) == 0x1E208800u) { d->f = FPF_FNMUL; return 0; }
     if ((w & 0x7F20FC00u) == 0x1E201800u) { d->f = FPF_FDIV; return 0; }
     if ((w & 0x7F3FFC00u) == 0x1E204000u) { d->f = FPF_FMOVR; return 0; }
     if ((w & 0x7F3FFC00u) == 0x1E20C000u) { d->f = FPF_FABS;  return 0; }
@@ -3708,15 +3715,17 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(e->fregs[d.rd], &r, 4);
         }
         return 0;
-    case FPF_FADD: case FPF_FSUB: case FPF_FMUL: case FPF_FDIV:
-    case FPF_FSQRT: {
+    case FPF_FADD: case FPF_FSUB: case FPF_FMUL: case FPF_FNMUL:
+    case FPF_FDIV: case FPF_FSQRT: {
         int op = d.f == FPF_FADD ? FPM_ADD : d.f == FPF_FSUB ? FPM_SUB :
-                 d.f == FPF_FMUL ? FPM_MUL : d.f == FPF_FDIV ? FPM_DIV : FPM_SQRT;
+                 d.f == FPF_FMUL ? FPM_MUL : d.f == FPF_FNMUL ? FPM_MUL :
+                 d.f == FPF_FDIV ? FPM_DIV : FPM_SQRT;
         if (wide) {
             uint64_t a = 0, b = 0;
             memcpy(&a, e->fregs[d.rn], 8);
             if (op != FPM_SQRT) memcpy(&b, e->fregs[d.rm], 8);
             r64 = fp_raw64(op, a, b, fp_ftz(e), &fl);
+            if (d.f == FPF_FNMUL) r64 ^= 0x8000000000000000ull;
             memset(e->fregs[d.rd], 0, 16);
             memcpy(e->fregs[d.rd], &r64, 8);
         } else {
@@ -3724,6 +3733,7 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&a, e->fregs[d.rn], 4);
             if (op != FPM_SQRT) memcpy(&b, e->fregs[d.rm], 4);
             r32 = fp_raw32(op, a, b, fp_ftz(e), &fl);
+            if (d.f == FPF_FNMUL) r32 ^= 0x80000000u;
             memset(e->fregs[d.rd], 0, 16);
             memcpy(e->fregs[d.rd], &r32, 4);
         }
