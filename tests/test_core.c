@@ -5382,6 +5382,68 @@ static void test_va_bits_walk(void) {
     emu64_free(e);
 }
 
+/* 波48：mmu_top_level 双向单测——VA_BITS 25（2 级）与 48（4 级）端到端写读。
+ * 旧实现把 VA_BITS<31 一律按 3 级遍历，会读错根表索引；本测试锁死
+ * ARM64_HW_PGTABLE_LEVELS=(va-4)/9 语义。 */
+static void test_mmu_levels_w48(void) {
+    printf("== test_mmu_levels_w48\n");
+    emu64 *e = emu64_new(1u << 23);
+    if (!e) { fprintf(stderr, "emu64_new failed\n"); exit(2); }
+    uint8_t *mem = emu64_mem(e);
+    const uint64_t t0 = 0x60000, t1 = 0x61000, t2 = 0x62000, t3 = 0x63000;
+    const uint64_t page_pa = 0x640000;
+    const uint64_t va48 = (0xFFFFull << 48) | 0x5000ull;   /* TTBR1 规范高址 */
+    const uint64_t va25 = 0x5000ull;                      /* TTBR0 低址 */
+
+    /* --- VA_BITS=25（T0SZ=T1SZ=39）→ 2 级：root=L2@shift21，叶=L3@shift12 --- */
+    e->tcr_el1 = 39 | (39ull << 16) | (2ull << 30);
+    e->ttbr0_el1 = t0;
+    e->sctlr_el1 |= 1;
+    e->el = 1;
+    ((uint64_t *)(void *)mem)[t0 / 8 + 0] = t1 | 3;       /* L2[0] -> L3 */
+    ((uint64_t *)(void *)mem)[t1 / 8 + 5] = page_pa | 3;  /* L3[5] -> 页 */
+    prog p = {0};
+    emit(&p, movz(1, 1, 0x5000, 0));                      /* x1 = 0x5000 */
+    emit(&p, movz(1, 2, 0x5678, 0));
+    emit(&p, movk(1, 2, 0x1234, 1));                      /* x2 = 0x12345678 */
+    emit(&p, str_x(2, 1, 0));                             /* [0x5000] = 模式 */
+    emit_exit(&p);
+    run_prog(e, &p, 1);
+    uint64_t r25 = 0;
+    memcpy(&r25, mem + page_pa, 8);
+    CHECK(r25 == 0x12345678ull, "VA25（2 级）写入落 PA 0x640000");
+    ((uint64_t *)(void *)mem)[t1 / 8 + 5] = 0;           /* 清 valid */
+    uint64_t d[4];
+    CHECK(armemu_dbg_walk_dump(e, va25, d) == -1,
+          "VA25 无效叶描述符遍历失败");
+
+    /* --- VA_BITS=48（T0SZ=T1SZ=16）→ 4 级：L0@39 -> L1@30 -> L2@21 -> L3@12 --- */
+    memset(mem + t0, 0, 0x4000);
+    e->ttbr0_el1 = 0;
+    e->ttbr1_el1 = t0;
+    e->tcr_el1 = 16 | (16ull << 16) | (2ull << 30);
+    ((uint64_t *)(void *)mem)[t0 / 8 + 0] = t1 | 3;
+    ((uint64_t *)(void *)mem)[t1 / 8 + 0] = t2 | 3;
+    ((uint64_t *)(void *)mem)[t2 / 8 + 0] = t3 | 3;
+    ((uint64_t *)(void *)mem)[t3 / 8 + 5] = page_pa | 3;
+    prog q = {0};
+    emit(&q, movz(1, 1, 0x5000, 0));
+    emit(&q, movk(1, 1, 0xFFFF, 3));                     /* x1 = 0xFFFF000000005000 */
+    emit(&q, movz(1, 2, 0x9ABC, 0));
+    emit(&q, movk(1, 2, 0xDEF0, 1));
+    emit(&q, str_x(2, 1, 0));
+    emit_exit(&q);
+    run_prog(e, &q, 1);
+    uint64_t r48 = 0;
+    memcpy(&r48, mem + page_pa, 8);
+    CHECK(r48 == 0xDEF09ABCull, "VA48（4 级）写入落 PA 0x640000");
+    ((uint64_t *)(void *)mem)[t3 / 8 + 5] = 0;
+    CHECK(armemu_dbg_walk_dump(e, va48, d) == -1,
+          "VA48 无效叶描述符遍历失败");
+
+    emu64_free(e);
+}
+
 
 /* 波14：ARM generic timer 比较器 → GIC PPI 电平 + CTL.ISTATUS 只读语义 */
 static void test_arch_timer_ppi_w14(void) {
@@ -7915,6 +7977,7 @@ int main(void) {
     test_w28_selftest_service_ok();
     test_w28_selftest_reboot();
     test_va_bits_walk();
+    test_mmu_levels_w48();
     test_fcvt_round_w15();
     test_fp_lit_w37();
     test_fcvtzs_r_w37();

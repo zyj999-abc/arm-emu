@@ -1613,13 +1613,22 @@ static int mmu_regime_tbi(const emu64 *e, uint64_t va) {
     return (int)((e->tcr_el1 >> 37) & 1);
 }
 
-/* 翻译起始级（自顶向下编号）：4K granule 下 VA_BITS<=39 只需 3 级
- * （ARM64_HW_PGTABLE_LEVELS=(va-4)/9），根表索引用 VA[38:30]（shift 30）；
- * VA_BITS>39 用 4 级（shift 39）。TCR.TxSZ 未设置时保持旧 4 级行为。 */
+/* 翻译起始级（自顶向下编号）：4K granule 下级别数按 Linux 口径
+ * ARM64_HW_PGTABLE_LEVELS(va)=(va-4)/9：VA_BITS 39→3 级（首级 shift 30）、
+ * 48→4 级（shift 39）、30→2 级（shift 21）、16→1 级（shift 12）。
+ * 波48 修复：旧实现只按「VA_BITS<=39 → 3 级，否则 4 级」二选一，对
+ * VA_BITS<31 会多走一级（用永远为 0 的高位索引去解释根表），把硬件
+ * 2 级/1 级页表的叶描述符误当块描述符或下级表，属确定性语义缺陷。
+ * 本内核实测 T0SZ=T1SZ=25（VA_BITS=39）不受影响。TCR.TxSZ 未设置时
+ * 保持旧 4 级行为。 */
 static int mmu_top_level(uint64_t tcr, int use_hi) {
     uint64_t sz = use_hi ? ((tcr >> 16) & 0x3f) : (tcr & 0x3f);
     if (!sz) return 0;
-    return ((64 - sz) <= 39) ? 1 : 0;
+    unsigned va = 64 - (unsigned)sz;
+    int levels = (int)((va - 4) / 9);
+    if (levels < 1) levels = 1;
+    if (levels > 4) levels = 4;
+    return 4 - levels;
 }
 
 /* 完整 stage1 遍历：低/高半规范判定（受 TBI 影响）、EPD、TTBR、逐级描述符。
@@ -2439,6 +2448,7 @@ static uint64_t g_sw_vals[4];
 static uint64_t g_sw_mask = 0xFFFFFFFFull;
 static uint64_t g_sw_va_lo, g_sw_va_hi, g_sw_pc_lo, g_sw_pc_hi;
 static long g_sw_max = 4096, g_sw_n;
+static int g_sw_pt_n, g_sw_pt_regs[8];
 static void sw_cfg(void) {
     static int done;
     if (done) return;
@@ -2472,7 +2482,18 @@ static void sw_cfg(void) {
         g_sw_pc_hi = strtoull(phi, NULL, 0);
         g_sw_pc_on = 1;
     }
-    if (!g_sw_nvals && !g_sw_va_on && !g_sw_pc_on) return;
+    const char *pt = getenv("ARMEMU_STOREW_PT_REGS");
+    if (pt) {
+        const char *q = pt;
+        while (*q && g_sw_pt_n < 8) {
+            char *end;
+            long r = strtol(q, &end, 0);
+            if (end == q) break;
+            g_sw_pt_regs[g_sw_pt_n++] = (int)r;
+            q = (*end == ',') ? end + 1 : end;
+        }
+    }
+    if (!g_sw_nvals && !g_sw_va_on && !g_sw_pc_on && !g_sw_pt_n) return;
     g_sw_on = 1;
     fprintf(stderr, "[storewatch] nvals=%d mask=%llx max=%ld\n", g_sw_nvals,
             (unsigned long long)g_sw_mask, g_sw_max);
@@ -2521,6 +2542,17 @@ static inline void sw_note(emu64 *e, uint64_t va, uint64_t pa, int bytes,
                     (unsigned long long)e->x[28], (unsigned long long)e->x[29],
                     (unsigned long long)e->x[30],
                     (unsigned long long)e->sp[e->el & 3]);
+        }
+        for (int i = 0; i < g_sw_pt_n; i++) {
+            int r = g_sw_pt_regs[i];
+            if (r < 0 || r > 30) continue;
+            struct mmu_walk_info wi;
+            uint64_t pa = 0;
+            if (mmu_walk_full(e, e->x[r], &wi, NULL, NULL, 0) == 0)
+                pa = wi.pa;
+            fprintf(stderr, "[stw-pt] x%d=%llx pa=%llx\n",
+                    r, (unsigned long long)e->x[r],
+                    (unsigned long long)pa);
         }
         return;
     }
@@ -6254,6 +6286,115 @@ static int st_guest_mem(emu64 *e, uint64_t va, void *buf, int n) {
     }
     return n;
 }
+
+/* ---------- 波48：mmap 族 syscall 取证（env 门控，默认关闭） ----------
+ * 背景：§47 实测 ART LinkMethods 把 boot-framework.oat .rodata 地址当 ArtMethod*。
+ * 模拟器不实现 guest syscall——EL0 SVC 全部向量化给真实 guest Linux 内核，
+ * mmap/mprotect/munmap/mremap/... 语义由 guest 内核提供；模拟器只负责 MMU
+ * 翻译与内存后备。为判定关键 VA 的映射来源（哪次 mmap、文件/匿名、长度），
+ * 记录目标 syscall 入口实参与 ERET-to-EL0 时的返回值。
+ * env：ARMEMU_MMAPLOG=1；ARMEMU_MMAPLOG_MAX 行数上限（默认 6000）。 */
+static int g_mm_on;
+static long g_mm_max = 6000, g_mm_n;
+static uint64_t g_mm_lo = 0, g_mm_hi = ~0ull;
+static int g_mm_pend_on;
+static unsigned g_mm_pend_nr;
+static uint64_t g_mm_pend_cyc;
+static char g_mm_pend_path[128];
+static char g_mm_fd_path[64][128];
+static void mm_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    g_mm_on = getenv("ARMEMU_MMAPLOG") != NULL;
+    const char *m = getenv("ARMEMU_MMAPLOG_MAX");
+    if (m) { long v = atol(m); if (v > 0) g_mm_max = v; }
+    const char *lo = getenv("ARMEMU_MMAPLOG_LO");
+    const char *hi = getenv("ARMEMU_MMAPLOG_HI");
+    if (lo) g_mm_lo = strtoull(lo, NULL, 0);
+    if (hi) g_mm_hi = strtoull(hi, NULL, 0);
+    if (g_mm_on)
+        fprintf(stderr, "[mm] mmaplog on, max=%ld win=[%llu,%llu]\n",
+                g_mm_max, (unsigned long long)g_mm_lo,
+                (unsigned long long)g_mm_hi);
+}
+/* asm-generic unistd：arm64 通用号 */
+static const char *mm_name(unsigned nr) {
+    switch (nr) {
+        case 56:  return "openat";
+        case 57:  return "close";
+        case 214: return "brk";
+        case 215: return "munmap";
+        case 216: return "mremap";
+        case 222: return "mmap";
+        case 226: return "mprotect";
+        case 233: return "madvise";
+        case 279: return "memfd_create";
+        case 437: return "openat2";
+        default:  return "?";
+    }
+}
+static int mm_interesting(unsigned nr) {
+    return nr == 56 || nr == 57 || nr == 214 || nr == 215 || nr == 216 ||
+           nr == 222 || nr == 226 || nr == 233 || nr == 279 || nr == 437;
+}
+static void mm_entry(emu64 *e) {
+    if (!g_mm_on) return;
+    if (e->cycles < g_mm_lo || e->cycles > g_mm_hi) return;
+    if (g_mm_n >= g_mm_max) return;
+    unsigned nr = (unsigned)(e->x[8] & 0xffffffffu);
+    if (!mm_interesting(nr)) return;
+    char path[160]; path[0] = 0;
+    if ((nr == 56 || nr == 437) && e->x[1])
+        st_guest_str(e, e->x[1], path, sizeof path);
+    else if (nr == 279 && e->x[0])
+        st_guest_str(e, e->x[0], path, sizeof path);
+    /* mmap 行带 fd→path（打开时的路径表） */
+    char fdpath[128]; fdpath[0] = 0;
+    if (nr == 222 || nr == 216) {
+        unsigned fd = (unsigned)(e->x[4] & 0xffffffffu);
+        if (fd < 64 && g_mm_fd_path[fd][0]) snprintf(fdpath, sizeof fdpath, "%s",
+                                                     g_mm_fd_path[fd]);
+    }
+    fprintf(stderr,
+            "[mm] cyc=%llu tid=%llx nr=%s a0=%llx a1=%llx a2=%llx "
+            "a3=%llx a4=%llx a5=%llx%s%s%s%s\n",
+            (unsigned long long)e->cycles,
+            (unsigned long long)e->tpidr_el0, mm_name(nr),
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+            path[0] ? " path=" : "", path,
+            fdpath[0] ? " fdpath=" : "", fdpath);
+    g_mm_n++;
+    g_mm_pend_on = 1;
+    g_mm_pend_nr = nr;
+    g_mm_pend_cyc = e->cycles;
+    snprintf(g_mm_pend_path, sizeof g_mm_pend_path, "%s", path);
+}
+/* 在 ERET-to-EL0 处回放上一目标 syscall 的 x0 返回值。ERET 前 x0 已是
+ * 内核写入的返回值；仅取一次。openat 成功时登记 fd→path。 */
+static void mm_ret(emu64 *e) {
+    if (!g_mm_pend_on) return;
+    g_mm_pend_on = 0;
+    if (g_mm_n >= g_mm_max) return;
+    if ((g_mm_pend_nr == 56 || g_mm_pend_nr == 437) &&
+        (int64_t)e->x[0] >= 0 && (unsigned)e->x[0] < 64) {
+        unsigned fd = (unsigned)e->x[0];
+        snprintf(g_mm_fd_path[fd], sizeof g_mm_fd_path[fd], "%s",
+                 g_mm_pend_path);
+    } else if (g_mm_pend_nr == 279 && (int64_t)e->x[0] >= 0 &&
+               (unsigned)e->x[0] < 64) {
+        unsigned fd = (unsigned)e->x[0];
+        snprintf(g_mm_fd_path[fd], sizeof g_mm_fd_path[fd], "memfd:%s",
+                 g_mm_pend_path);
+    }
+    fprintf(stderr, "[mm-ret] cyc=%llu entry_cyc=%llu nr=%s ret=%llx\n",
+            (unsigned long long)e->cycles,
+            (unsigned long long)g_mm_pend_cyc, mm_name(g_mm_pend_nr),
+            (unsigned long long)e->x[0]);
+    g_mm_n++;
+}
 static void fprint_san_n(FILE *f, const char *s, int n) {
     for (int i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -6889,6 +7030,8 @@ static int step(emu64 *e) {
             tp_emit(e);
             sig_emit(e);
             if (__builtin_expect(g_st_svc_active, 0)) st_log_svc(e);
+            mm_cfg();               /* 波48：mmap 族取证，默认关闭 */
+            mm_entry(e);
             /* 波31：记录最近一次 app_process* execve（zygote 主进程启动点）。 */
             {
                 unsigned nr0 = (unsigned)(e->x[8] & 0xffffffffu);
@@ -7214,6 +7357,7 @@ static int step(emu64 *e) {
             last_sp0 = e->sp[0];
             n_er0++;
         }
+        if (el_new == 0) mm_ret(e);   /* 波48：回放 mmap 族 syscall 返回值 */
         e->el = el_new;
         e->pc = target;
         return 0;

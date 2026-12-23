@@ -4294,3 +4294,154 @@ bash build/w47/run_reg.sh                     # 回归
      `boot-framework.oat` 做 guest sha256 与宿主比对（本轮 rc 方案未产出，需修 CIL/通道）。
 - **工作量估计**：实验 1 约 0.5 人日；实验 2 约 1–2 人日；若定位到重定位缺写，
   修复+双向单测约 1 人日，另需重跑 ≥15e9 冲 `Preload done`。
+
+---
+
+## 48. 波48：mmap/映射语义审计与 ART boot image 映射定位（本波）
+
+> 日期：2026-12-23。基线 HEAD=df77732（含波47）。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；未 git commit/push。本波改了 `core/`（`mmu_top_level` 层级修正；
+> 新增 env 门控诊断，默认关闭）。开工 loadavg=15.4–17.3（4 核），全程后台长跑，输出限容 `build/w48/`。
+
+### 48.1 结论（先定性）
+
+- **【实测】arm-emu 不含 guest mmap syscall 层**。EL0 SVC 全部向量化给真实 guest Linux
+  内核（android14-6.1）处理（见 §46/§47）；`mmap/mprotect/munmap/mremap/madvise/brk/
+  memfd_create` 的语义由 guest 内核实现，模拟器只提供 MMU stage-1 翻译、物理内存后备
+  与异常注入。`core/`、`tools/` 内出现的 mmap 均属**宿主侧**：JIT codebuf
+  （`mmap RW` + `mprotect RX` 两步，`core/arm64.c:64/88`）、guest RAM 后备
+  （`MAP_PRIVATE|ANONYMOUS|NORESERVE`，零填充，`core/arm64.c:1172`），以及裸机 KAT
+  stub（`tools/guest_stubs.c:111` 的 `syscall(222)`，Android 路径不链接）。因此
+  「mmap 语义支持不足」在 Android 路径上**无对应实现层可修**；本波把审计落到模拟器
+  真正负责的 MMU/内存语义，并用日志逐项对照。
+- **【实测】`0x726da688` 的映射来源已钉死**＝ART 自己请求的文件映射：
+  - `cyc=5620047946 tid=78725df000 nr=mmap a0=0x72621000 a1=0x1e8000 a2=1(READ)
+    a3=0x12(MAP_PRIVATE|MAP_FIXED) a4=5 a5=0 fdpath=/system/framework/arm64/boot-framework.oat`
+    → `[mm-ret] ret=0x72621000`（`build/w48/nohup-w48b.out` L35023/L35024）。
+  - `VA-base=0xb9688`，落在 OAT `.rodata`（段 off 0x1000..0x1e8000，vaddr==off）；
+    内存内容与 `build/w47/sys/boot-framework.oat` 文件偏移 0xb9688 **逐字节一致**（§47 已证，本波复现）。
+  - 页表翻译实测 PA=`0x76431688`（`[ufd-mem] va=726da688 i=0 pa=76431688`），非匿名堆。
+- **【实测】ART 的镜像/OAT 布局自洽，模拟器执行无偏差**：
+  - `boot.art` 文件 mmap→`0x75ae418000`（len 0xcf000，L34203/L34204）；解压镜像 anon
+    reservation `0x70e23000 len 0x2b9000`＝`image_size 0x2b8238` 页对齐，delta=+0xE23000
+    （期望 `image_begin_=0x70000000`）。
+  - `boot-framework.art` 文件 mmap→`0x75ad000000`（len 0x3a7000，L34305/L34306）；解压镜像
+    anon `0x7118e000 len 0xcd3000`＝`image_size 0xcd2f2c` 页对齐，delta=+0xE23000
+    （期望 `image_begin_=0x7036b000`）。
+  - ImageHeader 的 `oat_file_begin_=0x717fe000`＋同一 delta＝**0x72621000**，与实际 OAT mmap
+    基址完全一致；OAT `.text` mmap `0x72809000=len 0x6d61d8`（PH2）亦吻合。
+    ⇒ 模拟器对 `MAP_FIXED` 地址/长度/文件偏移/权限的执行与 guest 内核返回值均正确。
+- **【实测】坏指针位于 guest 堆的 `class->methods_` 数组，且该数组处于混和重定位状态**：
+  - class VA `0x730f1af8`→PA `0x4872aaf8`；methods_ VA `0x735f5420`→PA `0x763d2420`
+    （`[stw-pt]`，L42110-L42112）；崩溃点写出指令 libart+0x27aee0 `str q0,[x5,#0x40]`，源
+    `[x11+0x48]`。
+  - 直读 PA 0x763d2420 起 0x150 字节（`ramread.py` 经 `/proc/<pid>/mem`）：元素含
+    `0x710c03c0`（=boot.art 运行时基址 0x70e23000+0x29D3C0，**已重定位**）、
+    `0x7029d3c0`（=boot.art 期望基址 0x70000000+0x29D3C0，**未重定位**）、
+    `0x71ee33c0`（=fw 期望基址 0x7036b000+0xB783C0，**未重定位**）、
+    `0x726da688`/`0x726da7a8`（OAT `.rodata`）。
+- **【实测】`Preload done` 仍未取得**：w48b（vendor-w46d、`--jit 0`、`--max 8.2e9`）
+  在 guest 02:10、pid 134 Jit thread pool 以 `SEGV_MAPERR far=0xdfaf3e70` 崩溃
+  （`build/w48/long-j0-w48b.tee` L1650；cycles=8,199,890,323 / wall 1080.8s / err=0），
+  与 §47 同点同 far（确定性）。
+- **【推断】根因不在模拟器 mmap/MMU 执行**：映射建立、返回值、文件偏移、权限、页表
+  翻译全部与 ART 请求及 ImageHeader 期望一致；异常是 guest ART 方法表
+  （`class->methods_`）本身的构建/重定位状态混和（部分已重定位、部分仍为期望基址、
+  部分指向 OAT）。下一波需判定该混和是 ART 自身行为还是模拟器写丢失（见 48.5 实验）。
+
+### 48.2 mmap 族语义差异表（分层核对）
+
+| 语义项 | ARM64 Linux 期望 | arm-emu 实际（分层） | 判定 |
+|---|---|---|---|
+| `mmap(addr,len,prot,flags,fd,off)` | guest 内核 | 无模拟器实现层；SVC→内核 | 不适用（模拟器外） |
+| `MAP_FIXED` 替换既有区间 | guest 内核 | 同上；实测 OAT 以 hint=0x72621000 精确落位 | 执行正确 |
+| `MAP_FIXED_NOREPLACE` | guest 内核 | 同上 | 不适用 |
+| `MAP_PRIVATE/SHARED` 写时复制/共享 | guest 内核 | 同上 | 不适用 |
+| `MAP_ANONYMOUS` 清零 | guest 内核写零页；后备内存 host `mmap` 匿名天然零填充 | 无缺陷（实测解压镜像内容自洽） | 通过 |
+| `MAP_NORESERVE/STACK/DENYWRITE/POPULATE` | guest 内核 | 同上（`POPULATE` 由内核预填） | 不适用 |
+| `len/off` 页对齐与截断 | guest 内核 | 同上；实测 len/off 原样传给内核 | 不适用 |
+| 返回值/errno 编码 | guest 内核 | 同上；`[mm-ret]` 实测 x0 即内核返回值 | 不适用 |
+| `mprotect` AP[2:1] | 硬件 PTE.AP | 内核改 PTE；模拟器 `mmu_perm_check` 建模 AP[2:1]（EL0/EL1 域） | 基本建模；AF/XN/UXN/PAN/table-APTable 未建模（风险） |
+| `munmap` | guest 内核 | 同上 | 不适用 |
+| `mremap` | guest 内核 | 同上（日志实测大量 mremap） | 不适用 |
+| `madvise(DONTNEED/WIPEONFORK/FREE)` | guest 内核 | 同上（日志实测 madvise 调用） | 不适用 |
+| `brk` | guest 内核 | 同上 | 不适用 |
+| `memfd_create`/`ashmem` | guest 内核＋字符设备 | 未观测到 ART 使用（本次日志无 memfd_create） | 未核验（Android linker 路径） |
+| 宿主侧 JIT mmap(RW→RX) | POSIX | `mmap`+`mprotect` 两步，代码缓冲 | 正确 |
+| 裸机 KAT stub `syscall(222)` | — | 忽略 addr/flags/fd/off、线性分配（`tools/guest_stubs.c`） | 非 Android 路径；记录为已知偏离 |
+
+### 48.3 本波修复与探针
+
+1. **`mmu_top_level` 层级计算修正**（确定性缺陷）：旧式 `(VA_BITS<=39)?3级:4级` 对
+   `VA_BITS<31` 会多走一级（用恒 0 的高位索引解释根表），可能把硬件 2 级/1 级页表的
+   叶描述符误判为块描述符或下级表。改为 Linux 口径
+   `ARM64_HW_PGTABLE_LEVELS(va)=(va-4)/9`（clamp 1..4）。本内核实测
+   T0SZ=T1SZ=25（VA_BITS=39）行为不变。
+2. **双向单测** `tests/test_core.c::test_mmu_levels_w48`：VA25（T0SZ=39→2 级）与
+   VA48（T1SZ=16→4 级）端到端写读＋无效描述符反向用例，全 PASS。
+3. **诊断探针**（`core/arm64.c`，env 门控、默认关闭）：
+   - `ARMEMU_MMAPLOG`＋`ARMEMU_MMAPLOG_MAX/LO/HI`：EL0 mmap 族入口实参＋ERET 返回值，
+     周期窗过滤，openat 成功登记 fd→path，mmap/mremap 行打印 `fdpath`。
+   - `ARMEMU_STOREW_PT_REGS`：storewatch 命中时对指定寄存器做 VA→PA 翻译并打印
+     （便于宿主侧 `/proc/<pid>/mem` 直读 guest RAM）。
+
+### 48.4 命令与输出（可复现）
+
+```
+# mmap 族窗口取证（w48b：窗 [4.8e9,7.4e9]，fdpath，STOREW_VAL=0x726da688）
+bash build/w48/run_w48b_mmaplog.sh        # nohup-w48b.{out}、long-j0-w48b.{tee,json}
+# 映射区间与目标归属
+python3 build/w48/list_range.py build/w48/nohup-w48b.out 6f000000 74000000 0x726da688
+# 存活期直读 guest RAM（-methods_ 数组 PA 0x763d2420）
+python3 build/w48/ramread.py <pid> 763d2420 150
+# 回归
+bash build/w48/run_reg.sh                # rc.txt + reg-*.log
+```
+
+| 事实 | 日志/行 |
+|---|---|
+| OAT 映射建立 | `build/w48/nohup-w48b.out` L35023 `mmap ... fdpath=...boot-framework.oat`、L35024 `ret=72621000` |
+| art/oat 布局 | 同 L34203/L34204（boot.art→0x75ae418000）、L34305/L34306（fw.art→0x75ad000000）、L35023（oat→0x72621000） |
+| 坏指针源 | 同 L42098 `[stw] pc=75ad67aee0 ... val=726da688`、L42110-L42112 `[stw-pt] x11=735f5420 pa=763d2420` |
+| 混和重定位态 | `build/w48/src_array.txt`（PA 0x763d2420 直读 0x150 字节） |
+| 崩溃复现 | `build/w48/long-j0-w48b.tee` L1650 `far=0xdfaf3e70 ... Jit thread pool` |
+
+### 48.5 下一实验（按优先级）
+
+1. **【本波已做，否定性结论】解压镜像内部指针是否重定位**：存活期直扫 guest RAM 的
+   `'art\n'`（`build/w48/scan_art2.txt`／`scan_art2.hdr.txt`，共 63 命中、多份重复＝
+   旧进程残留页）。解压镜像内嵌 ImageHeader 的 `image_begin_` 仍为**期望基址**
+   （boot.art 0x70000000、fw.art 0x7036b000），但这是正常的——ART 运行时使用
+   libart 堆内的 C++ `ImageHeader` 副本（`RelocateImageReferences` 更新副本），
+   镜像内嵌头不更新。更直接的证据：崩溃现场解压 boot.art 内 `0x710c03c0` 处
+   ArtMethod 字段为 `0x710a7e90`（落实际镜像 0x70e23000..0x710dc000）与
+   `0x722c7040`（落实际 boot.oat），**均已重定位**。⇒ 不存在「重定位写丢失」。
+2. **`methods_` 数组写出者归因**（约 0.5–1 人日）：以 `ARMEMU_STOREW_VAL=0x7029d3c0`
+   （未重定位值）与 `=0x726da688`（OAT 值）分别抓写出者 PC/源 PA，确认 ART 是拷贝自
+   镜像（则属 ART 对二级镜像/方法表的构建逻辑）还是从 OAT/vdex 直接构造；再决定
+   是否需要模拟器侧配合（例如未建模的 AF/UXN 行为差异）。
+3. 若确认 ART 依赖某项模拟器未建模语义（AF/XN/UXN/PAN/DBM），按差异表逐项评估实现。
+4. 修复后重跑 ≥15e9 冲 `Preload done`。
+
+### 48.6 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含新增 `test_mmu_levels_w48`）；asm 53/53；fpvec 1435/1435；enc 53/53；SELFTEST PASS；ANDROID BOOTIMG PASS；memguard/virtio failures=0 | `build/w48/reg-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w48/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS + fb pattern=PASS | `build/w48/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） | `build/w48/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`，与 w33–w47 基线**逐字节一致** | `build/w48/reg-debian.log` |
+| 单元新增 | — | VA25（2 级）/VA48（4 级）写读 + 无效描述符反向：4/4 PASS | `build/w48/test_core_quick.log` |
+
+### 48.7 风险、欠账与下一波
+
+- **【实测】preload 阻塞未消除**：`Preload done` 未取得；本波价值在于把「映射来源」从
+  推断变为实测（ART 自建文件映射），并排除「模拟器 mmap 语义导致布局错乱」这一子假设。
+- **欠账（显式标注）**：① 未改 GSI `system.img`；② 未 git commit/push；
+  ③ 既有环境旁路（headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行）延续；
+  ④ AF/XN/UXN/PAN/DBM/表描述符 APTable 未建模，`tools/guest_stubs.c` mmap stub 语义简化，
+  均记录为风险而非本波修复项；⑤ w48c 轻量跑仅用于存活期内存取证。
+- **下一波建议**：先做 48.5 实验 1（约 0.5 人日）；若判为写丢失则查写路径（1 人日）；
+  否则按实验 2 归因 ART 方法表，必要时从 vdex/oat 侧取证。

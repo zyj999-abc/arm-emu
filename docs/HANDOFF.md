@@ -2,7 +2,18 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-23（**波46：降噪 + 冲 Preload done（未取得）**——①高负载分支
+> 最近更新：2026-12-23（**波48：mmap/映射语义审计 + boot image 映射定位**——①实测 arm-emu
+> **无 guest mmap syscall 层**，EL0 SVC 全部交真实 guest Linux 内核，模拟器只负责 MMU
+> stage-1/内存后备；②实测 `0x726da688`＝ART 自建 **MAP_FIXED 文件映射**
+> `mmap(0x72621000,0x1e8000,R,MAP_PRIVATE|MAP_FIXED,fd=boot-framework.oat,off=0)`→ret
+> 同值，VA-base=0xb9688 落 `.rodata`，内容逐字节=OAT 文件；③ART 布局自洽（解压镜像
+> 0x70e23000/0x7118e000，delta=+0xE23000；期望 oat=0x717fe000+delta=0x72621000 与实际
+> 一致）⇒ 排除「模拟器 mmap 语义致布局错乱」；④坏指针在 guest 堆 `class->methods_`
+> 数组（PA 0x763d2420），直读见**已重定位/未重定位/OAT 混和**指针；⑤修复确定性缺陷
+> `mmu_top_level`（VA_BITS<31 层级选错）+双向单测；⑥`Preload done` 仍未取得
+> （w48b far=0xdfaf3e70 同点同 far）。回归 make check/boottest/android_check/stress
+> RC=0、fpvec 1435/1435、Debian 哈希与基线一致。详见 L4B-STATUS §48。）
+> 前一轮 2026-12-23（**波46：降噪 + 冲 Preload done（未取得）**——①高负载分支
 > （load 23.7→15，长转后台）；②实测 Android 14 init **禁止跨 treble 边界 override**
 > /system 服务（`audioserver/keystore2` uid 仍为原定义 1041/1017），w46 的 property
 > 触发器也未观测到触发；w46b 改用 `persist.init.dont_start_class.early_hal=1`
@@ -1483,3 +1494,35 @@
 - **欠账**：未改 GSI `system.img`；未 git commit/push；既有环境旁路（headless 停 SF、
   tmpfs /data、关 JIT、vendor_init CIL）延续；临时 vendor rc `armemu_force_w47h.rc`
   与 `build/w47/vendor-w47h.img` 为实验残留，未用于正式路径。
+
+## 36. 波48：mmap/映射语义审计与 boot image 映射定位（preload 未越过，2026-12-23）
+
+- **结论（实测）**：`Preload done` 仍未取得；w48b 同点同 far=0xdfaf3e70 崩溃
+  （tee L1650，cycles=8,199,890,323/wall 1080.8s）。
+- **mmap 分层核对（实测）**：arm-emu **无 guest mmap syscall 实现层**——EL0 SVC→真实
+  guest Linux（android14-6.1）；mmap/mprotect/munmap/mremap/madvise/brk/memfd_create
+  由内核实现，模拟器只做 MMU stage-1 翻译、内存后备、异常注入。宿主侧 mmap 仅 JIT
+  codebuf 与 guest RAM 后备；`tools/guest_stubs.c` stub 不在 Android 路径。
+- **映射来源（实测）**：`0x726da688`＝ART 自建文件映射：
+  `cyc=5620047946 mmap(0x72621000,0x1e8000,R,MAP_PRIVATE|MAP_FIXED,fd=boot-framework.oat,off=0)`
+  →ret 0x72621000（nohup-w48b.out L35023/L35024）；VA-base=0xb9688 落 `.rodata`，
+  内容逐字节=OAT 文件；PA=0x76431688。
+- **布局自洽（实测）**：解压镜像 anon 0x70e23000（boot.art）/0x7118e000（fw.art），
+  delta=+0xE23000；ImageHeader 期望 oat=0x717fe000+delta=0x72621000＝实际。
+  ⇒ 排除「模拟器 mmap 语义导致 ART 布局错乱」。
+- **坏指针归因（实测）**：位于 guest 堆 `class->methods_` 数组（class PA 0x4872aaf8、
+  methods_ PA 0x763d2420）；直读含已重定位（0x710c03c0）、未重定位（0x7029d3c0、
+  0x71ee33c0）与 OAT 地址（0x726da688）混和 → 问题在 ART 方法表/重定位状态。
+- **修复（本波）**：`mmu_top_level` 改为 `(va-4)/9` 层级（修 VA_BITS<31 确定性缺陷）；
+  新增 `test_mmu_levels_w48`（VA25 2 级/VA48 4 级双向）；新增 `ARMEMU_MMAPLOG*`
+  与 `ARMEMU_STOREW_PT_REGS` 探针（默认关闭）。
+- **回归（实测）**：`make check` RC=0（failures=0、asm 53/53、fpvec 1435/1435、enc 53/53、
+  memguard/virtio failures=0）、`make boottest` RC=0、`make android_check` RC=0、
+  stress 4/4 PASS、Debian serial_sha256=`1a298914…04f0`（与基线逐字节一致）。
+- **下一阻塞/方案**：存活期 `art\n` 扫描＋崩溃现场 ArtMethod 字段（0x710c03c0→
+  0x710a7e90/0x722c7040）证实解压镜像内部指针**已重定位**、无写丢失；下一步用
+  `ARMEMU_STOREW_VAL=0x7029d3c0`/`0x726da688` 抓 `methods_` 数组写出者归因 ART
+  构建逻辑（0.5–1 人日）；若涉及未建模语义（AF/XN/UXN/PAN/DBM）再评估实现。
+  修复后重跑 ≥15e9 冲 Preload。
+- **欠账**：未改 GSI `system.img`；未 git commit/push；环境旁路延续；AF/XN/UXN/PAN/DBM
+  未建模；`guest_stubs.c` mmap stub 语义简化。
