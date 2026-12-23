@@ -4555,3 +4555,62 @@ bash build/w48/run_reg.sh                # rc.txt + reg-*.log
   ③ 既有环境旁路（headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行）延续。
 - **边界**：本波只修了单结构 LD1/ST1 的地址计算；LD1R/ST1R（replicate）与
   多结构 post-index 变体未在本波扩展验证（现有 fpvec/回归未覆盖到即无回退）。
+
+## 50. 波50：libphonenumber 资源查找链取证——排除 bootclasspath/资产，定位「名字缓冲确定性问题」（本波）
+
+> 日期：2026-12-23。基线 HEAD=60eec7f（含波49）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；未 git commit/push。本波**未改 `core/`**（仅新增诊断工具），
+> 故 §49.5 回归基线不变。开工 loadavg=6.45–9.12，长跑限容在 `build/w50/`。
+
+### 50.1 结论（先定性）
+
+- **【实测】不是 BootClassLoader 缺条目、也不是资产/配置缺失**：VMClassLoader clinit
+  时对 35 个 BOOTCLASSPATH 条目各建一个 `ClassPathURLStreamHandler`（`[zo]`×35 + 逐 jar
+  `ZipFile_open`，cyc≈5.974–5.981e9，与 `gbcpe` 同窗口）；失败前 A 循环（getResource）
+  在**第 8 个 handler（jz=b40000761f9120b0，按序对应 `/system/framework/ext.jar`）**
+  `getEntry` **成功**（返回非零句柄）。
+- **【实测】失败点在 openStream/connect 的名字回查**：`JarURLConnection.connect()`
+  用 `getEntryName()` 二次 `getEntry`；`#652` 以精确名
+  `com/android/i18n/phonenumbers/timezones/data/map_data` 查到 ext.jar 成功，
+  随后 `#654` 同一 jar 的 `getEntry` 传入的名字缓冲为
+  `com/android/i18n/phonenumb\0…\0/phonenumbers/ti_data`（部分写+残留），返回 null
+  → `FileNotFoundException` 被 `ClassLoader.getResourceAsStream` 吞掉 → 返回 null
+  → `ObjectInputStream.<init>(null)` NPE（EL0 far=0，boot.oat AOT `elr=0x724a2864`）。
+- **【实测】该名字缓冲由字节循环（PC=0x783fb4fa7c，单字节 stores）写出**，其源内容
+  本身已含上述残片；同缓冲在失败前被反复重建（byte-loop 与 bionic memcpy 交替）。
+  **bionic memcpy 例程本身经隔离差分验证正确**（384B 真实代码 48 组长度/对齐矩阵
+  mism=0，`build/w50/memcpy_matrix.txt`），故问题在**上游源缓冲/构建逻辑**，而非拷贝指令。
+- **【实测】`Preload done` 仍未取得**：zygote 仍在同一 NPE 处死（guest 02:14.4，
+  本轮 cycles≈7.311e9）；preloadClasses 捕获 `ExceptionInInitializerError`（Error 子类）
+  后 rethrow，zygote 退出。新阻塞＝资源名传递链的确定性数据损坏。
+
+### 50.2 取证命令与关键行
+
+- 探针：`tools/diag_w50.c`（step_hook + mem_hook；PC 环形、UART/log-freeze、
+  指定 PA 读写监视；默认无限容由外层 max 约束，全部默认关闭语义）。
+- 关键日志（均在 `build/w50/`）：
+  - `w50-diag15.err`：`[ge 652] jz=…20b0 arr=…bb40 … handle=0xfe30`（map_data 成功）；
+    `[ge 654] … handle=0`；`zipcnt read=0 next=0 total=0 free=2`（未进入读取/解压）。
+  - `w50-diag15.serial`：`failed initialization … NullPointerException` @02:14.400。
+  - `w50-diag17/19.err`：失败窗口内 memcpy 源/目的 PA、值；源缓冲 PA 0x741dff60 的
+    写入史（byte-loop PC 0x783fb4fa7c 与 bionic memcpy PCs 0x7853ed8bxx）。
+  - `w50-diag22.err`：源缓冲最后重建序列（7308942686–7308943102，byte-loop 写出
+    `com/android/i18n/phonenumb` + NUL×6 + `/phonenumbers/ti_data`）。
+  - `build/w50/memcpy_matrix.txt`：隔离 memcpy 48 例全 correct。
+  - `build/w50/analyze_pcring.py`、`build/w50/scan_handlers.py`：离线符号化/扫描。
+
+### 50.3 根因与修复状态
+
+- **【推断】** 模拟器在「字符串/字节数组构建」上游存在确定性语义缺陷（候选：AOT 字符串
+  操作或源对象字段/偏移读写出错），使名字源缓冲带残片；拷贝与 zip 查询本身正确。
+- **【未核验】** 具体出错指令尚未隔离（需对 PC=0x783fb4fa7c 所在函数做寄存器级
+  Unicorn 对拍或继续回溯其源对象）。本波未交付修复，`core/` 无改动。
+
+### 50.4 风险、欠账与下一波
+
+- 复现确定（多轮同 cyc 窗口、同残片内容）；长跑取证输出累计 ~150MB 于 `build/w50/`。
+- 下一波建议：①dump 0x783fb4fa7c 所属映射/函数（R 段 0x783fa08000 len 0xbe7f4，
+  RX 段 +0xc0000 len 0x1087c0；fd 标签不可信），反汇编并对其 callers 做寄存器级差分；
+  ②或从 「String 对象头+count+value 指针」三字段写入链反向定位首个错误源；
+  ③修复后按 §49.5 全套回归并重跑 `--max 16e9` 冲 `Preload done`。

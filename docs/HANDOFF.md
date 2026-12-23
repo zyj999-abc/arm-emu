@@ -1538,3 +1538,20 @@
   修复后重跑 ≥15e9 冲 Preload。
 - **欠账**：未改 GSI `system.img`；未 git commit/push；环境旁路延续；AF/XN/UXN/PAN/DBM
   未建模；`guest_stubs.c` mmap stub 语义简化。
+
+## 波50（2026-12-23）：libphonenumber 资源查找链取证——排除 bootclasspath/资产，锁定名字缓冲确定性问题
+
+- 状态：**Preload done 未取得**；本波未改 `core/`（仅新增 `tools/diag_w50.c`、
+  `tools/diag_w50_memcpy.c`），§49.5 回归基线不变。复现确定（同残片、同 cyc 窗口）。
+- 关键结论：①VMClassLoader handlers 覆盖全部 35 个 BOOTCLASSPATH jar（含 ext.jar）；
+  ②getResource A 循环在 ext.jar（第 8 个 handler）`getEntry("…/map_data")` 成功；
+  ③失败在 connect() 二次 getEntry：传入名字缓冲出现「部分写+残留」
+  （`com/android/i18n/phonenumb\0…\0/phonenumbers/ti_data`）→ handle=0 →
+  IOException 被吞 → getResourceAsStream=null → NPE → zygote 死（guest 02:14.4，
+  cyc≈7.311e9）。④bionic memcpy 例程隔离差分 48 例全对（`build/w50/memcpy_matrix.txt`），
+  排除拷贝指令；问题在上游名字源缓冲构建。
+- 证据：`build/w50/w50-diag15.err`（ge/zipcnt）、`w50-diag17/19/22.err`（PA 读写史）、
+  `w50-diag*.serial`（NPE）、`build/w50/memcpy_matrix.txt`。
+- 下一波：dump 并反汇编 PC=0x783fb4fa7c 所在函数（映射 R@0x783fa08000 len 0xbe7f4 /
+  RX@+0xc0000 len 0x1087c0，fd 标签不可信），对其调用链做寄存器级 Unicorn 对拍；
+  或回溯 String/char[] 对象头三字段的首个错误写入者。修复后按 §49.5 全套回归 + 冲 Preload。
