@@ -1454,3 +1454,32 @@
   `0x220a0042`（tee L1650/L3550/L5536），无 `Preload done`，keystore2 全程 0。
 - **欠账**：未改 GSI `system.img`；未 git commit/push；`Preload done`/system_server
   方向未到达；headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行均为环境旁路。
+
+## 35. 波47：定位 LinkMethods 野指针（未清除，根因收窄，2026-12-23）
+
+- **结论（实测）**：`Preload done` 仍未取得；preload 仍在 guest ~130s 被 Jit thread pool
+  `LinkMethods` 以 `far=0xdfaf3e70` 打死（w47a/c/f 三次同配置同 far，确定性）。
+- **排除项（实测）**：① 指令译码——18 条现场精确编码 + 360 条随机 LDR/STR/LDP/STP 对拍
+  Unicorn，X0–X30+内存 0 分歧；② SMC/JIT——`--jit 0`，取指直读 `e->mem`，无代码缓存。
+- **新增探针（默认关闭，`core/arm64.c`）**：per-thread 寄存器写历史（键＝TPIDR_EL0，
+  `ARMEMU_VALHIST_*`）、按值/VA/PC 存储监视（`ARMEMU_STOREW_*`）、FAR 命中全寄存器+
+  内存转储（`ARMEMU_UFAULT_DUMP_FAR`）、`ARMEMU_TLB_OFF`。
+- **x9 来源链（实测）**：`x9=[x22]`（libart+0x2846f8，32 位压缩类引用）→ far=0xdfaf3e70；
+  `x22=class->methods_[idx]`，由 LinkMethods 内 NEON 拷贝循环从 `class->methods_` 复制，
+  写出者 libart+0x27aee0 `str q0,[x5,#0x40]`（源 `[x11+0x40]`，x11=`[x8+0x80]`，x8=x0=0x730f1af8）。
+- **决定性证据（实测）**：`0x726da688` 起 0x80 字节与 `/system/framework/arm64/boot-framework.oat`
+  文件偏移 0xb9688 **逐字节一致**（映射基址 0x72621000）；且该 VA 区间全程 **0 次 CPU 写**
+  （ARMEMU_STOREW_VA），`0xdfaf3e70`/`0x726da688` 崩溃前无按值命中——该 ArtMethod
+  从未被链接/重定位写入，ART 读到的是 OAT `.rodata` 原始文件字节。
+- **定性（推断）**：非 ALU/访存指令错，属「镜像/OAT 映射内容与 ART 预期不符」；
+  尚需区分 (a) 镜像/OAT 重定位缺写 vs (b) 页缓存/匿名页复用或页表/DMA 一致性。
+- **回归（实测）**：`make check` RC=0（asm 53/53、fpvec 1435/1435、enc 53/53、SELFTEST/
+  BOOTIMG PASS、memguard/virtio failures=0）、`make boottest` RC=0、`make android_check`
+  RC=0、stress 4/4 PASS、Debian serial_sha256=`1a298914…04f0`（与基线逐字节一致）。
+- **下一阻塞/方案**：① guest `/proc/zygote/maps` 判定 0x726da688 是文件映射还是 anon heap
+  （0.5 人日）；② 若是文件映射，对 `RelocateInPlace<8>`/`OatFile` 重定位路径做差分，
+  核对 ImageHeader ArtMethod 段地址（1–2 人日）；③ 若是 anon，查页缓存复用/零页与
+  virtio DMA 一致性（1–2 人日）。修复后重跑 ≥15e9 冲 `Preload done`。
+- **欠账**：未改 GSI `system.img`；未 git commit/push；既有环境旁路（headless 停 SF、
+  tmpfs /data、关 JIT、vendor_init CIL）延续；临时 vendor rc `armemu_force_w47h.rc`
+  与 `build/w47/vendor-w47h.img` 为实验残留，未用于正式路径。

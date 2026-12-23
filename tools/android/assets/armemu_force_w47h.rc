@@ -1,0 +1,12 @@
+# 波47h 临时取证（自建 vendor，不属 GSI）：早期对 boot-framework.oat 做摘要，
+# 验证 virtio-blk DMA 是否把正确文件字节送进 guest RAM。其余同 w46d 环境。
+
+on early-init
+    setprop dalvik.vm.usejit false
+
+on post-fs
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/sh -c 'sleep 2; sha256sum /system/framework/arm64/boot-framework.oat | /system/bin/log -t W47H_SHA'
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_W47H zygote running\n"

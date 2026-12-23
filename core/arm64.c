@@ -1723,12 +1723,20 @@ static int mmu_walk(emu64 *e, uint64_t va, uint64_t *pa_out) {
 
 /* 波36：带 TLB 的遍历。仅 M=1 时适用；命中直接回填 wi（含 leaf/level，
  * 权限检查与 FSC 语义与全表遍历一致），未命中回落全表遍历并插入缓存。 */
+static int g_tlb_off;      /* 波47：ARMEMU_TLB_OFF=1 禁用翻译缓存（诊断） */
 static int mmu_walk_cached(emu64 *e, uint64_t va, struct mmu_walk_info *wi) {
     if (!(e->sctlr_el1 & 1)) return -1;
-    if (tlb_lookup(e, va, wi) == 0) return 0;
+    if (!g_tlb_off && tlb_lookup(e, va, wi) == 0) return 0;
     int rc = mmu_walk_full(e, va, wi, NULL, NULL, 0);
-    if (rc == 0) tlb_insert(e, va, wi);
+    if (rc == 0 && !g_tlb_off) tlb_insert(e, va, wi);
     return rc;
+}
+static void tlb_diag_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    g_tlb_off = getenv("ARMEMU_TLB_OFF") != NULL;
+    if (g_tlb_off) fprintf(stderr, "[mmu] TLB cache DISABLED (wave47 diag)\n");
 }
 
 /* 遍历失败后的旧恒等/线性回落规则（原 mmu_boot_translate 下半段）。 */
@@ -2029,6 +2037,7 @@ static long g_ur_dump_k = 32;
  * 用于在已知崩溃时刻附近做全事件审计。 */
 static uint64_t g_ur_lo, g_ur_hi;
 static long g_ur_win_max = 200000, g_ur_win_n;
+static int g_ur_walk;      /* 波47：中止记录附带页表描述符快照 */
 static void ur_cfg(void) {
     static int done;
     if (done) return;
@@ -2049,9 +2058,11 @@ static void ur_cfg(void) {
     if (hi) g_ur_hi = strtoull(hi, NULL, 0);
     const char *wm = getenv("ARMEMU_UFAULT_WIN_MAX");
     if (wm) { long vv = atol(wm); if (vv > 0) g_ur_win_max = vv; }
-    fprintf(stderr, "[ufault-ring] cap=%u dump_k=%ld win=%llu..%llu wmax=%ld\n",
+    /* 波47：中止记录附带页表描述符快照（默认关闭；dump 时按条回读） */
+    g_ur_walk = getenv("ARMEMU_UFAULT_WALK") != NULL;
+    fprintf(stderr, "[ufault-ring] cap=%u dump_k=%ld win=%llu..%llu wmax=%ld walk=%d\n",
             g_ur_n, g_ur_dump_k, (unsigned long long)g_ur_lo,
-            (unsigned long long)g_ur_hi, g_ur_win_max);
+            (unsigned long long)g_ur_hi, g_ur_win_max, g_ur_walk);
 }
 static inline void ur_push(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
                            int kind, int fsc) {
@@ -2067,12 +2078,42 @@ static inline void ur_push(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
     g_ur_head = (g_ur_head + 1) % g_ur_n;
     if (g_ur_cnt < g_ur_n) g_ur_cnt++;
 }
+/* 波47：故障 VA 的原始页表描述符快照（区分「翻译/权限/非规范」与具体缺哪一级）。 */
+static int ur_desc_of(emu64 *e, uint64_t va, uint64_t desc[4], int *n,
+                      int *fault, int *lvl) {
+    struct mmu_walk_info wi;
+    for (int i = 0; i < 4; i++) desc[i] = 0;
+    if (mmu_walk_full(e, va, &wi, NULL, NULL, 0) != 0) {
+        *fault = 1; *lvl = wi.level; *n = 0;
+        return -1;
+    }
+    uint64_t table = (wi.use_hi ? e->ttbr1_el1 : e->ttbr0_el1) & 0xFFFFFFFFF000ull;
+    uint64_t t0sz = e->tcr_el1 & 0x3f, t1sz = (e->tcr_el1 >> 16) & 0x3f;
+    int top = (t0sz && t1sz) ? mmu_top_level(e->tcr_el1, wi.use_hi) : 0;
+    uint64_t v = va;
+    if (mmu_regime_tbi(e, va))
+        v = ((va >> 55) & 1) ? (va | 0xFF80000000000000ull)
+                             : (va & 0x00FFFFFFFFFFFFFFull);
+    static const int shifts[4] = {39, 30, 21, 12};
+    int m = 0;
+    for (int l = top; l < 4 && m < 4; l++, m++) {
+        if (pa_read64(e, table + ((v >> shifts[l]) & 0x1FF) * 8, &desc[m]))
+            break;
+        if (!(desc[m] & 1)) break;
+        if (l == 3 || !(desc[m] & 2)) break;
+        table = desc[m] & 0x0000FFFFFFFFF000ull;
+    }
+    *n = m; *fault = 0; *lvl = wi.level;
+    return 0;
+}
+static emu64 *g_ur_e;      /* 最近一次中止现场（供 dump 时回读页表描述符） */
 static void ur_dump(const char *tag) {
     if (!g_ur || !g_ur_cnt) return;
     uint32_t k = (uint32_t)g_ur_dump_k;
     if (k > g_ur_cnt) k = g_ur_cnt;
     uint32_t start = (g_ur_head + g_ur_n - k) % g_ur_n;
     fprintf(stderr, "[ufault-dump] %s cnt=%u k=%u\n", tag, g_ur_cnt, k);
+    long walk_n = 0;
     for (uint32_t i = 0; i < k; i++) {
         const struct armemu_uf_ring_rec *r = &g_ur[(start + i) % g_ur_n];
         fprintf(stderr,
@@ -2087,6 +2128,16 @@ static void ur_dump(const char *tag) {
                 (unsigned long long)r->sp, (unsigned long long)r->x0,
                 (unsigned long long)r->x1, (unsigned long long)r->x2,
                 (unsigned long long)r->x3);
+        if (g_ur_walk && g_ur_e && walk_n < 64 && r->far) {
+            walk_n++;
+            uint64_t desc[4]; int n = 0, fault = 0, lvl = 0;
+            ur_desc_of(g_ur_e, r->far, desc, &n, &fault, &lvl);
+            fprintf(stderr, "[urwalk] far=%llx fault=%d lvl=%d n=%d "
+                    "d0=%llx d1=%llx d2=%llx d3=%llx\n",
+                    (unsigned long long)r->far, fault, lvl, n,
+                    (unsigned long long)desc[0], (unsigned long long)desc[1],
+                    (unsigned long long)desc[2], (unsigned long long)desc[3]);
+        }
     }
 }
 static inline void ur_window_log(emu64 *e, uint64_t va, uint32_t insn,
@@ -2105,19 +2156,223 @@ static inline void ur_window_log(emu64 *e, uint64_t va, uint32_t insn,
             (unsigned long long)e->x[0], (unsigned long long)e->x[1],
             (unsigned long long)e->x[2], (unsigned long long)e->x[3]);
 }
+static void vh_dump(const char *tag);   /* 波47：定义在后，execve 导出复用 */
 /* 在 execve 路径命中目标子串时导出环形现场（内核/调用方需在 EL0 SVC 处调用）。 */
 static void ur_exec_watch(const char *path) {
     ur_cfg();
     if (!g_ur) return;
     const char *pat = getenv("ARMEMU_UFAULT_DUMP_ON");
     if (!pat) pat = "crash_dump";
-    if (path && strstr(path, pat))
+    if (path && strstr(path, pat)) {
         ur_dump(path);
+        vh_dump(path);      /* 波47：崩溃转储前最后一批寄存器写历史 */
+    }
 }
+
+/* ---------- 波47：寄存器写历史（值溯源探针，默认关闭） ----------
+ * 目的：抓 LinkMethods 野指针的「指令级来源链」——对指定寄存器的每次写入
+ * （含 load 目标、运算结果）记录 pc/insn/value，环形保存最近 N 条。
+ * 关键设计：**按线程分环**。崩溃线程在故障后即停止执行，若共用全局环，
+ * 随后内核/其它线程的大量写会迅速冲刷掉故障前最后几条关键写；按 TPIDR_EL1
+ * （current task_struct）分环后，崩溃线程的尾段历史不受他人影响，可在
+ * execve(crash_dump) 时精确导出。
+ * 门控：ARMEMU_VALHIST_REGS="9,10,11"；ARMEMU_VALHIST_RING=N（每线程，
+ *      默认 4096）；可选 ARMEMU_VALHIST_LO/HI 按 cycle 窗口过滤。
+ *      execve 命中 ARMEMU_UFAULT_DUMP_ON 时随中止环一起导出全部线程尾段。 */
+#define ARMEMU_VH_THREADS 96
+struct armemu_vh_rec {
+    uint64_t cyc, pc, val;
+    uint32_t insn;
+    int8_t   reg;
+};
+struct armemu_vh_thr {
+    uint64_t tid;
+    uint32_t head, cnt;
+    struct armemu_vh_rec *ring;
+};
+static struct armemu_vh_thr g_vh_thr[ARMEMU_VH_THREADS];
+static int g_vh_on, g_vh_nthr, g_vh_last = -1;
+static uint8_t g_vh_reg_on[31];
+static uint64_t g_vh_lo, g_vh_hi;
+static uint32_t g_vh_per_thread;
+static long g_vh_dump_k = 512;
+static void vh_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("ARMEMU_VALHIST_REGS");
+    if (!s || !*s) return;
+    long per = 4096;
+    const char *r = getenv("ARMEMU_VALHIST_RING");
+    if (r) { long v = atol(r); if (v > 0 && v <= (1 << 16)) per = v; }
+    const char *k = getenv("ARMEMU_VALHIST_DUMP_K");
+    if (k) { long v = atol(k); if (v > 0 && v <= 4096) g_vh_dump_k = v; }
+    const char *lo = getenv("ARMEMU_VALHIST_LO");
+    const char *hi = getenv("ARMEMU_VALHIST_HI");
+    if (lo) g_vh_lo = strtoull(lo, NULL, 0);
+    if (hi) g_vh_hi = strtoull(hi, NULL, 0);
+    const char *p = s;
+    while (*p) {
+        char *end;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v >= 0 && v <= 30) g_vh_reg_on[v] = 1;
+        p = (*end == ',') ? end + 1 : end;
+    }
+    g_vh_per_thread = (uint32_t)per;
+    g_vh_on = 1;
+    fprintf(stderr, "[valhist] regs='%s' per_thread=%u win=%llu..%llu k=%ld\n",
+            s, g_vh_per_thread, (unsigned long long)g_vh_lo,
+            (unsigned long long)g_vh_hi, g_vh_dump_k);
+}
+static struct armemu_vh_thr *vh_slot(const emu64 *e) {
+    /* ART 用 TPIDR_EL0 作 Thread*（libart 热路径 mrs x?, tpidr_el0），它才是
+     * 真正 per-thread 身份；TPIDR_EL1/TPIDRRO_EL0 实测在本模型里不随线程切换。 */
+    uint64_t tid = e->tpidr_el0 ? e->tpidr_el0 :
+                   (e->tpidrro_el0 ? e->tpidrro_el0 : e->tpidr_el1);
+    if (g_vh_last >= 0 && g_vh_last < g_vh_nthr &&
+        g_vh_thr[g_vh_last].tid == tid && g_vh_thr[g_vh_last].ring)
+        return &g_vh_thr[g_vh_last];
+    for (int i = 0; i < g_vh_nthr; i++)
+        if (g_vh_thr[i].tid == tid && g_vh_thr[i].ring) {
+            g_vh_last = i;
+            return &g_vh_thr[i];
+        }
+    if (g_vh_nthr >= ARMEMU_VH_THREADS) return NULL;
+    int i = g_vh_nthr++;
+    g_vh_thr[i].tid = tid;
+    g_vh_thr[i].head = g_vh_thr[i].cnt = 0;
+    g_vh_thr[i].ring = calloc(g_vh_per_thread, sizeof(struct armemu_vh_rec));
+    if (!g_vh_thr[i].ring) { g_vh_nthr--; return NULL; }
+    g_vh_last = i;
+    return &g_vh_thr[i];
+}
+static inline void vh_push(const emu64 *e, int r, uint64_t v) {
+    if (!g_vh_on) return;
+    if (r < 0 || r > 30 || !g_vh_reg_on[r]) return;
+    if (g_vh_hi && (e->cycles < g_vh_lo || e->cycles > g_vh_hi)) return;
+    struct armemu_vh_thr *t = vh_slot(e);
+    if (!t || !t->ring) return;
+    struct armemu_vh_rec *x = &t->ring[t->head];
+    x->cyc = e->cycles; x->pc = e->pc; x->val = v;
+    x->insn = e->cur_insn; x->reg = (int8_t)r;
+    t->head = (t->head + 1) % g_vh_per_thread;
+    if (t->cnt < g_vh_per_thread) t->cnt++;
+}
+static void vh_dump(const char *tag) {
+    if (!g_vh_on) return;
+    fprintf(stderr, "[valhist-dump] %s threads=%d k=%ld\n", tag, g_vh_nthr,
+            g_vh_dump_k);
+    for (int i = 0; i < g_vh_nthr; i++) {
+        struct armemu_vh_thr *t = &g_vh_thr[i];
+        if (!t->ring || !t->cnt) continue;
+        uint32_t k = (uint32_t)g_vh_dump_k;
+        if (k > t->cnt) k = t->cnt;
+        uint32_t start = (t->head + g_vh_per_thread - k) % g_vh_per_thread;
+        fprintf(stderr, "[vhd-t] tid=%llx cnt=%u k=%u\n",
+                (unsigned long long)t->tid, t->cnt, k);
+        for (uint32_t j = 0; j < k; j++) {
+            const struct armemu_vh_rec *x = &t->ring[(start + j) % g_vh_per_thread];
+            fprintf(stderr,
+                    "[vhd] cyc=%llu pc=%llx insn=%08x reg=%d val=%llx\n",
+                    (unsigned long long)x->cyc, (unsigned long long)x->pc,
+                    x->insn, (int)x->reg, (unsigned long long)x->val);
+        }
+    }
+}
+/* ---------- 波47：按 FAR 值触发「全寄存器 + 相关内存」第一现场转储 ----------
+ * 已知野指针 FAR（如 0xdfaf3e70）时，命中即打印全部寄存器与若干寄存器指向的
+ * 内存（各 0x80 字节），用于判断该值是「被写坏」还是「本来如此但缺解压缩」。
+ * 门控：ARMEMU_UFAULT_DUMP_FAR=0xdfaf3e70[,v2...]；默认关闭。 */
+static uint64_t g_ufd_fars[4];
+static int g_ufd_n;
+static long g_ufd_max = 8, g_ufd_cnt;
+static void ufd_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("ARMEMU_UFAULT_DUMP_FAR");
+    if (!s || !*s) return;
+    const char *mx = getenv("ARMEMU_UFAULT_DUMP_MAX");
+    if (mx) { long v = atol(mx); if (v > 0) g_ufd_max = v; }
+    const char *p = s;
+    while (*p && g_ufd_n < 4) {
+        char *end;
+        unsigned long long v = strtoull(p, &end, 0);
+        if (end == p) break;
+        g_ufd_fars[g_ufd_n++] = v;
+        p = (*end == ',') ? end + 1 : end;
+    }
+    fprintf(stderr, "[ufd] nfar=%d max=%ld\n", g_ufd_n, g_ufd_max);
+}
+static void ufd_mem(emu64 *e, uint64_t va) {
+    for (int i = 0; i < 16; i++) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, va + i * 8, &wi, NULL, NULL, 0) != 0) {
+            fprintf(stderr, "[ufd-mem] va=%llx walk-fail@%d\n",
+                    (unsigned long long)va, i);
+            return;
+        }
+        uint64_t q;
+        if (pa_read64(e, wi.pa, &q)) {
+            fprintf(stderr, "[ufd-mem] va=%llx pa-fail@%d\n",
+                    (unsigned long long)va, i);
+            return;
+        }
+        fprintf(stderr, "[ufd-mem] va=%llx i=%d pa=%llx q=%llx\n",
+                (unsigned long long)(va + i * 8), i,
+                (unsigned long long)wi.pa, (unsigned long long)q);
+    }
+}
+static void ufd_dump(emu64 *e, uint64_t va, uint32_t insn) {
+    if (g_ufd_cnt >= g_ufd_max) return;
+    g_ufd_cnt++;
+    fprintf(stderr,
+            "[ufd] cyc=%llu pc=%llx far=%llx insn=%08x el=%d "
+            "x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx "
+            "x8=%llx x9=%llx x10=%llx x11=%llx x12=%llx x13=%llx x14=%llx "
+            "x15=%llx x16=%llx x17=%llx x18=%llx x19=%llx x20=%llx x21=%llx "
+            "x22=%llx x23=%llx x24=%llx x25=%llx x26=%llx x27=%llx x28=%llx "
+            "x29=%llx x30=%llx sp=%llx\n",
+            (unsigned long long)e->cycles, (unsigned long long)e->pc,
+            (unsigned long long)va, insn, (int)(e->el & 3),
+            (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+            (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+            (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+            (unsigned long long)e->x[6], (unsigned long long)e->x[7],
+            (unsigned long long)e->x[8], (unsigned long long)e->x[9],
+            (unsigned long long)e->x[10], (unsigned long long)e->x[11],
+            (unsigned long long)e->x[12], (unsigned long long)e->x[13],
+            (unsigned long long)e->x[14], (unsigned long long)e->x[15],
+            (unsigned long long)e->x[16], (unsigned long long)e->x[17],
+            (unsigned long long)e->x[18], (unsigned long long)e->x[19],
+            (unsigned long long)e->x[20], (unsigned long long)e->x[21],
+            (unsigned long long)e->x[22], (unsigned long long)e->x[23],
+            (unsigned long long)e->x[24], (unsigned long long)e->x[25],
+            (unsigned long long)e->x[26], (unsigned long long)e->x[27],
+            (unsigned long long)e->x[28], (unsigned long long)e->x[29],
+            (unsigned long long)e->x[30],
+            (unsigned long long)e->sp[e->el & 3]);
+    /* 先看 FAR 附近，再看 x22/x19/x14/x9（LinkMethods 数据链上的基址）。 */
+    ufd_mem(e, va & ~7ull);
+    static const int regs[] = {22, 19, 14, 11, 9};
+    for (size_t i = 0; i < sizeof regs / sizeof regs[0]; i++) {
+        uint64_t a = e->x[regs[i]];
+        if (a >= 0x10000ull && a < 0x0000800000000000ull)
+            ufd_mem(e, a & ~7ull);
+    }
+}
+
 static void ufault_note(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
                        int kind, int fsc) {
     uf_cfg();
+    ufd_cfg();
     if ((e->el & 3) != 0) return;               /* 仅 EL0 用户态 */
+    if (g_ufd_n) {
+        for (int i = 0; i < g_ufd_n; i++)
+            if (va == g_ufd_fars[i]) { ufd_dump(e, va, insn); break; }
+    }
+    g_ur_e = e;                                 /* 波47：供 dump 回读页表描述符 */
     ur_push(e, va, insn, esr, kind, fsc);
     ur_window_log(e, va, insn, esr, kind, fsc);
     if (g_uf_log && g_uf_logg < g_uf_log_max) {
@@ -2172,6 +2427,103 @@ static void ufault_note(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
             (unsigned long long)e->x[1], (unsigned long long)e->x[2],
             (unsigned long long)e->x[3], (unsigned long long)e->x[8],
             (unsigned long long)e->x[29], (unsigned long long)e->x[30]);
+}
+
+/* ---------- 波47：按值监视存储（抓「谁写出了坏指针」的指令） ----------
+ * 与波32 区间 watchpoint 互补：不预设地址区间，只按写入值匹配（可多值、掩码）。
+ * 用途：已知野指针值（如 pid134 稳定复现的 0xdfaf3e30）时，直接抓写出者。
+ * 门控：ARMEMU_STOREW_VAL=0xdfaf3e30[,v2...]；ARMEMU_STOREW_MASK（默认低 32 位）；
+ *      ARMEMU_STOREW_MAX（默认 4096）。默认关闭，热路径仅一次判断。 */
+static int g_sw_on, g_sw_nvals, g_sw_regs, g_sw_va_on, g_sw_pc_on;
+static uint64_t g_sw_vals[4];
+static uint64_t g_sw_mask = 0xFFFFFFFFull;
+static uint64_t g_sw_va_lo, g_sw_va_hi, g_sw_pc_lo, g_sw_pc_hi;
+static long g_sw_max = 4096, g_sw_n;
+static void sw_cfg(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *s = getenv("ARMEMU_STOREW_VAL");
+    if (!s || !*s) return;
+    const char *m = getenv("ARMEMU_STOREW_MASK");
+    if (m) g_sw_mask = strtoull(m, NULL, 0);
+    const char *mx = getenv("ARMEMU_STOREW_MAX");
+    if (mx) { long v = atol(mx); if (v > 0) g_sw_max = v; }
+    g_sw_regs = getenv("ARMEMU_STOREW_REGS") != NULL;
+    const char *p = s;
+    while (*p && g_sw_nvals < 4) {
+        char *end;
+        long long v = strtoll(p, &end, 0);
+        if (end == p) break;
+        g_sw_vals[g_sw_nvals++] = (uint64_t)v;
+        p = (*end == ',') ? end + 1 : end;
+    }
+    const char *vlo = getenv("ARMEMU_STOREW_VA_LO");
+    const char *vhi = getenv("ARMEMU_STOREW_VA_HI");
+    if (vlo && vhi) {
+        g_sw_va_lo = strtoull(vlo, NULL, 0);
+        g_sw_va_hi = strtoull(vhi, NULL, 0);
+        g_sw_va_on = 1;
+    }
+    const char *plo = getenv("ARMEMU_STOREW_PC_LO");
+    const char *phi = getenv("ARMEMU_STOREW_PC_HI");
+    if (plo && phi) {
+        g_sw_pc_lo = strtoull(plo, NULL, 0);
+        g_sw_pc_hi = strtoull(phi, NULL, 0);
+        g_sw_pc_on = 1;
+    }
+    if (!g_sw_nvals && !g_sw_va_on && !g_sw_pc_on) return;
+    g_sw_on = 1;
+    fprintf(stderr, "[storewatch] nvals=%d mask=%llx max=%ld\n", g_sw_nvals,
+            (unsigned long long)g_sw_mask, g_sw_max);
+}
+static inline void sw_note(emu64 *e, uint64_t va, uint64_t pa, int bytes,
+                           uint64_t val) {
+    if (!g_sw_on) return;
+    int hit = 0;
+    if (g_sw_va_on && va >= g_sw_va_lo && va <= g_sw_va_hi) hit = 1;
+    if (!hit && g_sw_pc_on && e->pc >= g_sw_pc_lo && e->pc <= g_sw_pc_hi) hit = 1;
+    for (int i = 0; !hit && i < g_sw_nvals; i++)
+        if ((val & g_sw_mask) == (g_sw_vals[i] & g_sw_mask)) hit = 1;
+    for (int i = 0; i < 1; i++) {
+        if (!hit) break;
+        if (g_sw_n >= g_sw_max) return;
+        g_sw_n++;
+        fprintf(stderr,
+                "[stw] cyc=%llu pc=%llx va=%llx pa=%llx sz=%d val=%llx tid=%llx\n",
+                (unsigned long long)e->cycles, (unsigned long long)e->pc,
+                (unsigned long long)va, (unsigned long long)pa, bytes,
+                (unsigned long long)val,
+                (unsigned long long)(e->tpidrro_el0 ? e->tpidrro_el0
+                                                    : e->tpidr_el1));
+        if (g_sw_regs) {
+            fprintf(stderr,
+                    "[stw-r] x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx "
+                    "x6=%llx x7=%llx x8=%llx x9=%llx x10=%llx x11=%llx "
+                    "x12=%llx x13=%llx x14=%llx x15=%llx x16=%llx x17=%llx "
+                    "x18=%llx x19=%llx x20=%llx x21=%llx x22=%llx x23=%llx "
+                    "x24=%llx x25=%llx x26=%llx x27=%llx x28=%llx x29=%llx "
+                    "x30=%llx sp=%llx\n",
+                    (unsigned long long)e->x[0], (unsigned long long)e->x[1],
+                    (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+                    (unsigned long long)e->x[4], (unsigned long long)e->x[5],
+                    (unsigned long long)e->x[6], (unsigned long long)e->x[7],
+                    (unsigned long long)e->x[8], (unsigned long long)e->x[9],
+                    (unsigned long long)e->x[10], (unsigned long long)e->x[11],
+                    (unsigned long long)e->x[12], (unsigned long long)e->x[13],
+                    (unsigned long long)e->x[14], (unsigned long long)e->x[15],
+                    (unsigned long long)e->x[16], (unsigned long long)e->x[17],
+                    (unsigned long long)e->x[18], (unsigned long long)e->x[19],
+                    (unsigned long long)e->x[20], (unsigned long long)e->x[21],
+                    (unsigned long long)e->x[22], (unsigned long long)e->x[23],
+                    (unsigned long long)e->x[24], (unsigned long long)e->x[25],
+                    (unsigned long long)e->x[26], (unsigned long long)e->x[27],
+                    (unsigned long long)e->x[28], (unsigned long long)e->x[29],
+                    (unsigned long long)e->x[30],
+                    (unsigned long long)e->sp[e->el & 3]);
+        }
+        return;
+    }
 }
 
 /* 数据中止按来源 EL 选 EC：来自 EL0=0x24，同 EL（EL1→EL1）=0x25。 */
@@ -2343,6 +2695,7 @@ static int mem_write(emu64 *e, uint64_t addr, int bytes, uint64_t val) {
     } else {
         addr = mmu_boot_translate(e, addr);
     }
+    sw_note(e, va, addr, bytes, val);   /* 波47：按值抓写出者，默认关闭 */
     /* 波36：写命中页表页（PTE 变更）-> TLB 整体失效；与 JIT pbits 各自独立。 */
     if (pt_test(e, addr)) tlb_flush(e);
     if (e->mem_hook)
@@ -2432,10 +2785,16 @@ wr_done:
 
 /* 通用寄存器读写：Rn/Rd 为 31 时，读返回 0，写丢弃（零寄存器语义） */
 ARMEMU_INLINE uint64_t rd_r(const emu64 *e, int r) { return (r == 31) ? 0 : e->x[r]; }
-ARMEMU_INLINE void rd_w(emu64 *e, int r, uint64_t v) { if (r != 31) e->x[r] = v; }
+ARMEMU_INLINE void rd_w(emu64 *e, int r, uint64_t v) {
+    if (r != 31) e->x[r] = v;
+    vh_push(e, r, v);      /* 波47：值溯源探针，默认关闭 */
+}
 /* 访存基址寄存器：31 = 当前 EL 的 SP（非零寄存器） */
 ARMEMU_INLINE uint64_t base_r(const emu64 *e, int r) { return (r == 31) ? e->sp[e->el & 3] : e->x[r]; }
-ARMEMU_INLINE void base_w(emu64 *e, int r, uint64_t v) { if (r == 31) e->sp[e->el & 3] = v; else e->x[r] = v; }
+ARMEMU_INLINE void base_w(emu64 *e, int r, uint64_t v) {
+    if (r == 31) e->sp[e->el & 3] = v; else e->x[r] = v;
+    vh_push(e, r, v);      /* 波47：值溯源探针，默认关闭 */
+}
 
 ARMEMU_INLINE void set_flags(emu64 *e, uint64_t res, int carry, int overflow, int is64) {
     uint32_t f = 0;
@@ -9421,6 +9780,9 @@ int emu64_run(emu64 *e, uint64_t entry, uint64_t max_insns) {
     tp_cfg();        /* 波33：按 execve 路径追踪服务 syscall */
     sig_cfg();       /* 波33：致命信号/退出码日志 */
     base_cfg();      /* 波33：ELF 装载基址跟踪 */
+    vh_cfg();        /* 波47：寄存器写历史（默认关闭） */
+    sw_cfg();        /* 波47：按值监视存储（默认关闭） */
+    tlb_diag_cfg();  /* 波47：ARMEMU_TLB_OFF 诊断开关 */
     g_st_active = g_st.on;
     g_st_svc_active = g_st.svc;
     /* 波5/6 JIT 切换点：开关在本次时间片内采样一次；默认关闭时仅一次分支。 */

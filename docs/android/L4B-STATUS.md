@@ -4153,3 +4153,144 @@ python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img \
 - **下一波建议**：① 若要修 Jit 崩溃，需指令级值历史（如在故障周期窗内记录 Jit
   tid 的内存写+寄存器环），当前 ufault ring 只给单点；② 若修复，重跑 ≥15e9 冲
   `Preload done`；③ audio HAL stub / KeyMint 仍是结构性缺口。
+
+## 47. 波47：定位并清除 ART `ClassLinker::LinkMethods` 野指针（preload 阻塞）
+
+> 日期：2026-12-23。基线 HEAD=5fdd593（含波46）。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；未 git commit/push。本波**改了 `core/`**（仅新增 env 门控探针，默认关闭）。
+> 开工 loadavg=12.7–15.4（4 核），全程 setsid/nohup 后台长跑，输出限容在 `build/w47/`。
+
+### 47.1 结论（先定性）
+
+- **【实测】`Preload done` 未取得，preload 仍在同一处被打死**：vendor-w46d、
+  `--jit 0`，w47a/c/f 三次独立运行均在 guest ~130s、pid 134 的 Jit thread pool
+  以 **`SEGV_MAPERR far=0xdfaf3e70`** 崩溃（`build/w47/long-j0-w47c.tee` L1650；
+  w47a L1650、w47f L1650），tombstone 栈与 §46 同构（`LinkMethods+39444`
+  ← `LinkClass` ← `DefineClass` ← `FindClass` ← `ComputeClassStatus` ← `VerifyClass`
+  ← `ZygoteVerificationTask::Run`）。**确定性复现**（同配置三次同 far）。
+- **【实测】排除「①某指令译错产生错误指针」**：对 LinkMethods/HasSameNameAndSignature
+  现场逐条编码（`ldr x22,[x12,w8,uxtw#3]`、`ldr w8,[x16,x1,lsl#2]`、`ldrh w9,[x28,#0xc]`、
+  `add x10,x11,x10,lsl#3`、`str x14,[x12,x20,lsl#3]` 等 18 条）与 360 条随机
+  LDR/STR/LDP/STP（imm/unscaled/pre/post、reg-offset UXTX/UXTW/SXTW/SXTX、非对齐）
+  同初始寄存器/内存对拍 Unicorn：**X0–X30 与内存 0 分歧**
+  （`build/w47/probe_ldr_diff.py`、`probe_mem_diff.py`，日志见 47.3）。
+- **【实测】排除「②SMC/JIT 代码缓存不一致」**：崩溃配置 `--jit 0`（无 host JIT），
+  取指每周期直读 `e->mem` 翻译后 PA；IC/DC/TLBI 维护指令不改变内存或 PTE。
+- **【实测】新增探针把 x9 的来源链钉死**（均默认关闭）：
+  - `ARMEMU_VALHIST_REGS/RING/DUMP_K`：**按 TPIDR_EL0 分线程**的寄存器写历史
+    （key 用 TPIDR_EL0 而非 TPIDR_EL1——实测后者不随线程切换；TPIDRRO_EL0 亦不随线程）。
+  - `ARMEMU_STOREW_VAL/MASK/VA_LO/HI/PC_LO/HI/REGS`：按值/VA/PC 区间监视**存储**并打印
+    pc/va/pa/val/tid（可带全寄存器）。
+  - `ARMEMU_UFAULT_DUMP_FAR=...`：EL0 中止 FAR 命中即打印**全部 X0–X30/SP** 与
+    FAR/x22/x19/x14/x11/x9 指向内存各 0x80 字节。
+- **【实测】x9 来源链**（w47c/d 实测）：
+  1. `pc=libart+0x2846dc`（`ldr w8,[x22,#8]`）/`pc=libart+0x284700`（`ldr w9,[x9,#0x40]`）/
+     `pc=libart+0x286c88`（`HasSameNameAndSignature` 内 `ldr w9,[x9,#4]`）；
+     最终 `x9=[x22]`（0x2846f8 `ldr w9,[x22]`）为零扩展 32 位**压缩类引用**。
+  2. `x22` 来自 LinkMethods 栈上方法数组：`ldr x22,[x12,w8,uxtw#3]`
+     （x12=0x759fbfb0a0=sp+0xc0；索引 `ldrh w8,[x22,#0xe]`）。
+  3. 该数组由 LinkMethods 内拷贝循环（libart+0x27aeb8…0x27af64，NEON `ldr/str q0`）
+     从 `class->methods_` 复制；写出 `0x726da688` 的指令为
+     **libart+0x27aee0 `str q0,[x5,#0x40]`**，源 `[x11+0x40]`，`x11=[x8+0x80]`，
+     `x8=x0=0x730f1af8`（w47d `[stw-r]` 实测）。
+- **【实测·决定性】`x22` 指向的内存是 boot-framework.oat 的原始文件内容，且无任何 CPU 写过**：
+  - VA `0x726da688` 起 **0x80 字节与 `/system/framework/arm64/boot-framework.oat`
+    文件偏移 0xb9688 逐字节一致**（该文件 `.rodata` 段；映射基址实测
+    `0x726da688-0xb9688=0x72621000`，页对齐）。提取文件哈希
+    `ba9a905d…c1379`（`build/w47/sys/boot-framework.oat`）。
+  - `ARMEMU_STOREW_VA=0x726da600..0x726da800` 全程 **0 次** 命中（w47f，至崩溃）。
+  - 按值监视 `0x726da688` 崩溃前仅 1 次命中（即上述拷贝写入），`0xdfaf3e30`
+    崩溃前 **0 次** 命中（w47b/c）。即该 ArtMethod 的 `declaring_class_` 与其所在对象
+    **从未被链接/重定位写入**，读到的是映射文件字节。
+  - 【实测】同一页先故障后映射：cyc=7073750407 `pc=0x2846dc`（`ldr w8,[x22,#8]`）
+    以 far=`0x726da690` 注入中止（`[ufd-mem] walk-fail`）；约 10.75k 周期后
+    cyc=7073761157 `pc=0x284700` 读 `0x726da688` 成功（demand page 已由内核按
+    boot-framework.oat 文件页映射）后再解引用 `+0x40` 得 fatal。即该 VA 是
+    **文件映射按需入库**，不是匿名堆残留。
+- **【推断】根因定性**：不是 ALU/访存指令译码（①已排除），也不是 SMC/JIT（②已排除）；
+  属「**镜像/OAT 映射内容与 ART 预期不符**」——ART 把 `boot-framework.oat .rodata`
+  地址当作 `ArtMethod*` 解引用。结合「同一页先故障后按需映射」的证据，基本排除
+  「匿名堆残留/页缓存复用」子情形；剩余主方向为：
+  (a) `class->methods_` 元素本应指向 boot.art 的镜像 `ArtMethod`，实际却指向
+      boot-framework.oat `.rodata`——镜像段布局/重定位或镜像方法指针解析存在偏差；
+  (b) ART 自身的 OAT-only 方法表示被 LinkMethods 误当 `ArtMethod*`（需源码级核对）。
+  **不虚构修复，preload 未推进。**
+- **【实测】最小复现**：未能缩到单类/单指令；可重复序列＝ vendor-w46d + `--jit 0`
+  启动至 guest ~130s 的 preloadClasses（三次同 far/同栈）。
+
+### 47.2 新增/改动资产
+
+| 类型 | 路径 | 说明 |
+|---|---|---|
+| core | `core/arm64.c` | 波47 探针：per-thread 寄存器写历史、按值/VA/PC 存储监视、FAR 命中全寄存器+内存转储、`ARMEMU_TLB_OFF` 诊断开关；全部 env 门控、默认关闭 |
+| 脚本 | `build/w47/run_w47{a,b,c,d,f,g,h}_*.sh`、`run_reg.sh` | 取证/验证/回归 |
+| 诊断 | `build/w47/probe_ldr_diff.py`、`probe_mem_diff.py`、`analyze_w47a.py` | 临时差分/解析脚本（Unicorn 金标） |
+| 提取 | `build/w47/libart.so`、`build/w47/sys/*`（含 boot-framework.art/oat） | 从 GSI capex/ext4 提取，用于反汇编与字节比对 |
+
+### 47.3 命令与输出（可复现）
+
+```
+# 指令级对拍（离线、负载无关）
+python3 build/w47/probe_ldr_diff.py           # 18 条精确编码：bad=0
+python3 build/w47/probe_mem_diff.py 4747 60   # 60 轮：bad=0
+python3 build/w47/probe_mem_diff.py 999 300   # 300 轮：bad=0
+# Android 取证（后台）
+bash build/w47/run_w47a_valhist.sh            # per-thread valhist（初版，tid 键错误→无效）
+bash build/w47/run_w47b_storewatch.sh         # 按值抓写出者（kernel 记录为主）
+bash build/w47/run_w47c_ufd.sh                # FAR 命中全寄存器+内存
+bash build/w47/run_w47d_srcwatch.sh           # [stw-r] 拷贝现场寄存器
+bash build/w47/run_w47f_vawatch.sh            # VA 区间写监视（0 命中）
+bash build/w47/run_reg.sh                     # 回归
+```
+
+| 运行 | cycles / wall / err | 关键结果 | 日志 |
+|---|---|---|---|
+| w47a | ≤9e9 / 后台 / 0 | 复现 far=0xdfaf3e70；valhist key=TPIDR_EL1 不随线程（无效，废弃） | `long-j0-w47a.{tee,json}`、`nohup-w47a.out` |
+| w47b | ≤9e9 / 后台 / 0 | `[stw]` 命中均在故障后（kernel 记录），崩溃前无写出 | `nohup-w47b.out` |
+| w47c | ≤9e9 / 后台 / 0 | `[ufd]` 两条：0x2846dc far=0x726da690、0x284700 far=0xdfaf3e70；x22=0x726da688，内存=boot-framework.oat@0xb9688 | `nohup-w47c.out` L90616/L90652 |
+| w47d | ≤8.5e9 / 后台 / 0 | `[stw-r]`：x0=x8=0x730f1af8、x11=0x735f5420、x5=0x759fbfb0a0 | `nohup-w47d.out` L328 |
+| w47f | ≤8.2e9 / 后台 / 0 | VA 0x726da600..0x726da800 **0 次写**；同 far 崩溃 | `nohup-w47f.out` |
+| 对拍 | — | 378 例 0 分歧 | 见上 |
+
+### 47.4 关键证据行
+
+| 事实 | 日志/行 |
+|---|---|
+| 崩溃复现 | `build/w47/long-j0-w47c.tee` L1650 `Fatal signal 11 ... fault addr 0xdfaf3e70 ... Jit thread pool` |
+| x9 链 | `build/w47/nohup-w47c.out` L90652 `[ufd] pc=75ad684700 ... x22=726da688 x9=dfaf3e30 insn=b9404129`（libart+0x284700=`ldr w9,[x9,#0x40]`） |
+| 内存=OAT 原始字节 | 同上 `[ufd-mem] va=726da688 i=0..15 q=…` 与 `build/w47/sys/boot-framework.oat` 偏移 0xb9688 逐字节一致 |
+| 拷贝写者 | `build/w47/nohup-w47d.out` L327-328 `[stw] pc=75ad67aee0 va=759fbfb0e8 val=726da688` + `[stw-r] x0=730f1af8 x8=730f1af8 x11=735f5420 x5=759fbfb0a0`（libart+0x27aee0 `str q0,[x5,#0x40]`） |
+| 无 CPU 写 | `build/w47/nohup-w47f.out` 中 `[storewatch]` VA 命中 0 条；崩溃后同 far |
+| 反汇编符号 | libart base 实测 `0x75ad400000`（0x75ad684700-0x284700） |
+
+### 47.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0；asm 53/53；fpvec 1435/1435；enc 53/53；SELFTEST PASS；ANDROID BOOTIMG PASS；memguard/virtio failures=0 | `build/w47/reg-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w47/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS + fb pattern=PASS | `build/w47/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） | `build/w47/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914ea67972a1f6d9b6e3990c350c78fb35fcff8be7bcd9e2a21d6eb04f0`，与 w33–w46 基线**逐字节一致** | `build/w47/reg-debian.log` |
+| Unicorn 对拍 | 0 | 18 精确编码 + 360 随机访存：0 分歧 | `build/w47/probe_*.py` 当次输出 |
+
+### 47.6 风险、欠账与下一波
+
+- **【实测】未修复preload 阻塞**：`Preload done` 仍未取得；本波价值在于把根因从
+  「非确定性数据损坏」收窄为「`x22` 指向 boot-framework.oat 原始映射内容、无任何 CPU 写」。
+- **欠账（显式标注）**：① 未改 GSI `system.img`；② 未 git commit/push；
+  ③ linkerconfig builtin abort、audioserver 首崩、headless 停 SF、tmpfs /data、
+  关 JIT、vendor_init CIL 放行均为既有环境旁路，延续 §46；④ 本波新增探针虽默认关闭，
+  但 `rd_w/base_w` 热路径各增一次判断（Debian 逐字节一致、make check 全绿，未见回退）。
+- **下一实验（按优先级）**：
+  1. **guest maps 判定映射性质**：在自建 vendor rc 里 `cat /proc/$(pidof zygote64)/maps`
+     到 console（需补 CIL），确认 `0x726da688` 落在 `/system/framework/arm64/boot-framework.oat`
+     文件映射还是 `[anon:`/`[heap]`。若 anon → 查页缓存/匿名页复用与零页；若文件 → 查镜像重定位。
+  2. **镜像重定位对拍**：`ImageSpace::Loader::RelocateInPlace<8>`（libart+0x22b730，
+     size 0x510c）与 `OatFile` 重定位路径——用 Unicorn 对拍其写序列，或在真实 guest
+      dump boot.art/.oat 的 ImageHeader 段，核对 ArtMethod 段地址是否落在 boot.art。
+  3. **DMA/页缓存一致性**：核对 virtio-blk 描述符 addr/len 与磁盘块映射，必要时对
+     `boot-framework.oat` 做 guest sha256 与宿主比对（本轮 rc 方案未产出，需修 CIL/通道）。
+- **工作量估计**：实验 1 约 0.5 人日；实验 2 约 1–2 人日；若定位到重定位缺写，
+  修复+双向单测约 1 人日，另需重跑 ≥15e9 冲 `Preload done`。
