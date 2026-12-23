@@ -1410,6 +1410,14 @@ size_t emu64_memsize(const emu64 *e) { return e->memsz; }
 
 uint64_t emu64_reg(const emu64 *e, int i) { return (i >= 0 && i < 31) ? e->x[i] : 0; }
 void emu64_set_reg(emu64 *e, int i, uint64_t v) { if (i > 0 && i < 31) e->x[i] = v; }
+/* 波49：V 寄存器访问（差分对拍用）。 */
+void emu64_get_freg(const emu64 *e, int i, uint64_t out[2]) {
+    if (i >= 0 && i < 32) { __builtin_memcpy(out, e->fregs[i], 16); }
+    else { out[0] = out[1] = 0; }
+}
+void emu64_set_freg(emu64 *e, int i, const uint64_t in[2]) {
+    if (i >= 0 && i < 32) __builtin_memcpy(e->fregs[i], in, 16);
+}
 /* 波28 诊断/单测：设置 TLS 基址（stack canary 读取 [tpidr_el0+0x28]）。 */
 void emu64_set_tpidr_el0(emu64 *e, uint64_t v) { e->tpidr_el0 = v; }
 uint64_t emu64_pc(const emu64 *e) { return e->pc; }
@@ -2296,6 +2304,10 @@ static void vh_dump(const char *tag) {
 static uint64_t g_ufd_fars[4];
 static int g_ufd_n;
 static long g_ufd_max = 8, g_ufd_cnt;
+/* 波49：ARMEMU_UFAULT_DUMP_VA="0xVA:字数[,..]"，在 FAR 命中时按 VA 转储
+ * （含叶描述符），用于抓取 class->methods_ 数组/类对象本体。 */
+static uint64_t g_ufd_xva[8];
+static int g_ufd_xnq[8], g_ufd_xn;
 static void ufd_cfg(void) {
     static int done;
     if (done) return;
@@ -2312,7 +2324,51 @@ static void ufd_cfg(void) {
         g_ufd_fars[g_ufd_n++] = v;
         p = (*end == ',') ? end + 1 : end;
     }
-    fprintf(stderr, "[ufd] nfar=%d max=%ld\n", g_ufd_n, g_ufd_max);
+    const char *xv = getenv("ARMEMU_UFAULT_DUMP_VA");
+    if (xv) {
+        const char *q = xv;
+        while (*q && g_ufd_xn < 8) {
+            char *end;
+            unsigned long long a = strtoull(q, &end, 0);
+            int n = 16;
+            if (end == q) break;
+            if (*end == ':') {
+                char *e2;
+                long v = strtol(end + 1, &e2, 0);
+                if (v > 0 && v <= 256) n = (int)v;
+                end = (*e2 == ',') ? e2 + 1 : e2;
+            } else if (*end == ',') {
+                end++;
+            }
+            g_ufd_xva[g_ufd_xn] = a;
+            g_ufd_xnq[g_ufd_xn] = n;
+            g_ufd_xn++;
+            q = end;
+        }
+    }
+    fprintf(stderr, "[ufd] nfar=%d max=%ld nva=%d\n", g_ufd_n, g_ufd_max,
+            g_ufd_xn);
+}
+static void ufd_mem_n(emu64 *e, uint64_t va, int nq) {
+    for (int i = 0; i < nq; i++) {
+        struct mmu_walk_info wi;
+        if (mmu_walk_full(e, va + (uint64_t)i * 8, &wi, NULL, NULL, 0) != 0) {
+            fprintf(stderr, "[ufd-x] va=%llx walk-fail@%d\n",
+                    (unsigned long long)(va + (uint64_t)i * 8), i);
+            return;
+        }
+        uint64_t q;
+        if (pa_read64(e, wi.pa, &q)) {
+            fprintf(stderr, "[ufd-x] va=%llx pa-fail@%d\n",
+                    (unsigned long long)(va + (uint64_t)i * 8), i);
+            return;
+        }
+        fprintf(stderr,
+                "[ufd-x] va=%llx i=%d pa=%llx leaf=%llx q=%llx\n",
+                (unsigned long long)(va + (uint64_t)i * 8), i,
+                (unsigned long long)wi.pa, (unsigned long long)wi.leaf,
+                (unsigned long long)q);
+    }
 }
 static void ufd_mem(emu64 *e, uint64_t va) {
     for (int i = 0; i < 16; i++) {
@@ -2370,6 +2426,8 @@ static void ufd_dump(emu64 *e, uint64_t va, uint32_t insn) {
         if (a >= 0x10000ull && a < 0x0000800000000000ull)
             ufd_mem(e, a & ~7ull);
     }
+    for (int i = 0; i < g_ufd_xn; i++)
+        ufd_mem_n(e, g_ufd_xva[i] & ~7ull, g_ufd_xnq[i]);
 }
 
 static void ufault_note(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
@@ -2443,10 +2501,12 @@ static void ufault_note(emu64 *e, uint64_t va, uint32_t insn, uint64_t esr,
  * 用途：已知野指针值（如 pid134 稳定复现的 0xdfaf3e30）时，直接抓写出者。
  * 门控：ARMEMU_STOREW_VAL=0xdfaf3e30[,v2...]；ARMEMU_STOREW_MASK（默认低 32 位）；
  *      ARMEMU_STOREW_MAX（默认 4096）。默认关闭，热路径仅一次判断。 */
-static int g_sw_on, g_sw_nvals, g_sw_regs, g_sw_va_on, g_sw_pc_on;
+static int g_sw_on, g_sw_nvals, g_sw_regs, g_sw_va_on, g_sw_pc_on, g_sw_pa_on;
+static int g_sw_cyc_on; static uint64_t g_sw_cyc_lo, g_sw_cyc_hi;
 static uint64_t g_sw_vals[4];
 static uint64_t g_sw_mask = 0xFFFFFFFFull;
 static uint64_t g_sw_va_lo, g_sw_va_hi, g_sw_pc_lo, g_sw_pc_hi;
+static uint64_t g_sw_pa_lo, g_sw_pa_hi;
 static long g_sw_max = 4096, g_sw_n;
 static int g_sw_pt_n, g_sw_pt_regs[8];
 static void sw_cfg(void) {
@@ -2454,19 +2514,20 @@ static void sw_cfg(void) {
     if (done) return;
     done = 1;
     const char *s = getenv("ARMEMU_STOREW_VAL");
-    if (!s || !*s) return;
     const char *m = getenv("ARMEMU_STOREW_MASK");
     if (m) g_sw_mask = strtoull(m, NULL, 0);
     const char *mx = getenv("ARMEMU_STOREW_MAX");
     if (mx) { long v = atol(mx); if (v > 0) g_sw_max = v; }
     g_sw_regs = getenv("ARMEMU_STOREW_REGS") != NULL;
-    const char *p = s;
-    while (*p && g_sw_nvals < 4) {
-        char *end;
-        long long v = strtoll(p, &end, 0);
-        if (end == p) break;
-        g_sw_vals[g_sw_nvals++] = (uint64_t)v;
-        p = (*end == ',') ? end + 1 : end;
+    if (s && *s) {
+        const char *p = s;
+        while (*p && g_sw_nvals < 4) {
+            char *end;
+            long long v = strtoll(p, &end, 0);
+            if (end == p) break;
+            g_sw_vals[g_sw_nvals++] = (uint64_t)v;
+            p = (*end == ',') ? end + 1 : end;
+        }
     }
     const char *vlo = getenv("ARMEMU_STOREW_VA_LO");
     const char *vhi = getenv("ARMEMU_STOREW_VA_HI");
@@ -2482,6 +2543,22 @@ static void sw_cfg(void) {
         g_sw_pc_hi = strtoull(phi, NULL, 0);
         g_sw_pc_on = 1;
     }
+    /* 波49：按翻译后 PA 区间监视存储（与 VA 无关，抓「该物理页被谁写」）。 */
+    const char *pal = getenv("ARMEMU_STOREW_PA_LO");
+    const char *pah = getenv("ARMEMU_STOREW_PA_HI");
+    if (pal && pah) {
+        g_sw_pa_lo = strtoull(pal, NULL, 0);
+        g_sw_pa_hi = strtoull(pah, NULL, 0);
+        g_sw_pa_on = 1;
+    }
+    /* 波49：周期窗过滤（长跑限容，只看关心的preload窗口）。 */
+    const char *cl = getenv("ARMEMU_STOREW_CYC_LO");
+    const char *ch = getenv("ARMEMU_STOREW_CYC_HI");
+    if (cl && ch) {
+        g_sw_cyc_lo = strtoull(cl, NULL, 0);
+        g_sw_cyc_hi = strtoull(ch, NULL, 0);
+        g_sw_cyc_on = 1;
+    }
     const char *pt = getenv("ARMEMU_STOREW_PT_REGS");
     if (pt) {
         const char *q = pt;
@@ -2493,7 +2570,8 @@ static void sw_cfg(void) {
             q = (*end == ',') ? end + 1 : end;
         }
     }
-    if (!g_sw_nvals && !g_sw_va_on && !g_sw_pc_on && !g_sw_pt_n) return;
+    if (!g_sw_nvals && !g_sw_va_on && !g_sw_pc_on && !g_sw_pa_on &&
+        !g_sw_pt_n) return;
     g_sw_on = 1;
     fprintf(stderr, "[storewatch] nvals=%d mask=%llx max=%ld\n", g_sw_nvals,
             (unsigned long long)g_sw_mask, g_sw_max);
@@ -2501,8 +2579,11 @@ static void sw_cfg(void) {
 static inline void sw_note(emu64 *e, uint64_t va, uint64_t pa, int bytes,
                            uint64_t val) {
     if (!g_sw_on) return;
+    if (g_sw_cyc_on &&
+        (e->cycles < g_sw_cyc_lo || e->cycles > g_sw_cyc_hi)) return;
     int hit = 0;
     if (g_sw_va_on && va >= g_sw_va_lo && va <= g_sw_va_hi) hit = 1;
+    if (!hit && g_sw_pa_on && pa >= g_sw_pa_lo && pa <= g_sw_pa_hi) hit = 1;
     if (!hit && g_sw_pc_on && e->pc >= g_sw_pc_lo && e->pc <= g_sw_pc_hi) hit = 1;
     for (int i = 0; !hit && i < g_sw_nvals; i++)
         if ((val & g_sw_mask) == (g_sw_vals[i] & g_sw_mask)) hit = 1;
@@ -2511,10 +2592,11 @@ static inline void sw_note(emu64 *e, uint64_t va, uint64_t pa, int bytes,
         if (g_sw_n >= g_sw_max) return;
         g_sw_n++;
         fprintf(stderr,
-                "[stw] cyc=%llu pc=%llx va=%llx pa=%llx sz=%d val=%llx tid=%llx\n",
+                "[stw] cyc=%llu pc=%llx insn=%08x va=%llx pa=%llx sz=%d "
+                "val=%llx tid=%llx\n",
                 (unsigned long long)e->cycles, (unsigned long long)e->pc,
-                (unsigned long long)va, (unsigned long long)pa, bytes,
-                (unsigned long long)val,
+                e->cur_insn, (unsigned long long)va, (unsigned long long)pa,
+                bytes, (unsigned long long)val,
                 (unsigned long long)(e->tpidrro_el0 ? e->tpidrro_el0
                                                     : e->tpidr_el1));
         if (g_sw_regs) {
@@ -4491,10 +4573,13 @@ static int neon_ldst_single_one(emu64 *e, uint32_t insn) {
     }
     uint32_t rt = insn & 31, rn = (insn >> 5) & 31;
     uint64_t base = base_r(e, rn);
-    /* 结构数组：第 idx 个结构含 n 个连续元素，第 s 个进 Vt+s 的 index lane */
+    /* 波49 修复：单结构 LD1/ST1 的 <index> 只选寄存器内的 lane，内存地址是
+     * [Xn]（多寄存器时第 s 个结构在 [Xn+s*esz]），不得把 idx 加到地址上。
+     * 旧实现 addr=base+(idx*n+s)*esz 把 ST1{D}[1] 写到 base+8，恰好落在
+     * IMT 重定位函数 VisitPackedImTables 的下一个槽，造成漏写/重复写混和态。 */
     for (int s = 0; s < n; s++) {
         uint32_t reg = (rt + s) & 31;
-        uint64_t addr = base + ((uint64_t)idx * n + s) * esz;
+        uint64_t addr = base + (uint64_t)s * esz;
         uint64_t v = 0;
         if (L) {
             if (mem_read(e, addr, esz, &v) != 0) return -1;

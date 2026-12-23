@@ -4445,3 +4445,113 @@ bash build/w48/run_reg.sh                # rc.txt + reg-*.log
   均记录为风险而非本波修复项；⑤ w48c 轻量跑仅用于存活期内存取证。
 - **下一波建议**：先做 48.5 实验 1（约 0.5 人日）；若判为写丢失则查写路径（1 人日）；
   否则按实验 2 归因 ART 方法表，必要时从 vdex/oat 侧取证。
+
+---
+
+## 49. 波49：归因并修复单结构 LD1/ST1 lane 地址缺陷，越过 ART `LinkMethods` 野指针（本波）
+
+> 日期：2026-12-23。基线 HEAD=cb2745d（含波48）。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；未 git commit/push。本波改了 `core/`（一处确定性语义缺陷 +
+> env 门控诊断探针）与 `tests/test_core.c`（新增双向单测、更正旧断言）。
+> 开工 loadavg=1.45–2.41（4 核），长跑输出限容在 `build/w49/`。
+
+### 49.1 结论（先定性）
+
+- **【实测】根因＝模拟器缺陷（SIMD 语义），不是资产不匹配、也不是 ART 逻辑错误**：
+  `class->methods_`/IMT 槽位被写坏的指令是 **libart `ImageHeader::VisitPackedImTables<
+  ImageSpace::BootImageLoader::DoRelocateSpaces<PointerSize=8,true>::lambda>`**
+  的 `st1 {v5.d}[1],[x17]` 等编码；模拟器把单结构 `LD1/ST1 <index>` 的 **lane index
+  误加到内存地址**（`addr=base+(idx*n+s)*esz`），而架构语义是 **地址=[Xn]（多寄存器第 s
+  个结构在 +s*esz），index 只选寄存器内 lane**。修复后该重定位写入落点正确。
+- **【实测】修复后越过原 preload 阻塞点**：w49f（vendor-w46d、`--jit 0`、
+  `--max 16e9`）跑满 cycles=15,999,805,187 / wall 1201.3s / err=0，
+  **全程无 `far=0xdfaf3e70`/`0x726da690` 的 `ClassLinker::LinkMethods` SEGV**
+  （仅余既有 linkerconfig SIGABRT / audioserver SIGSEGV）；zygote pid134 推进到
+  guest 02:14 的 **Java 层 `ExceptionInInitializerError`**（libphonenumber
+  `PhoneNumberToTimeZonesMapper` 资源查找得 null），随后仍继续 preload 并 fork
+  system_server（pid186/188 等，guest 02:44 仍在 `Preloading classes...`）。
+  日志：`build/w49/long-j0-w49f.{tee,json}`（serial_sha256=`7af6c5c5…bd4569a`）、
+  tee L3170–L3198、L3253、L3918–L3926。
+- **【实测】`Preload done` 仍未取得**：新阻塞＝libphonenumber 静态初始化资源查找得
+  null（`InputStream` 为 null）；`ext.jar` 实含 `…/timezones/data/map_data`，故属
+  BootClassLoader 资源路径/查找未命中（见 49.6），需下一波定位。
+- **【实测】资产一致性 13/13 全 OK**：全部 `boot*.art` ↔ `boot*.oat` 的
+  `ImageHeader.oat_checksum_` == `OatHeader.adler32_checksum_`、OAT version=`230`
+  ＝libart `kOatVersion`、vdex magic `vdex027` 受支持、art version=`108`＝libart 期望
+  （`build/w49/check_art_oat.py`、`build/w49/asset-check.log`）⇒ **排除资产版本/配对不匹配**。
+
+### 49.2 写出者归因（命令/日志/关键行）
+
+1. 用 `ARMEMU_STOREW_PA_LO/HI=0x763d2400..0x763d2700`（翻译后 PA）抓该页全部写：
+   - cyc≈5.6591e9：内核 `DC ZVA`/清零（VA=内核线性映射 `0xffffff80363d2xxx`）；
+   - cyc≈5.65913e9：liblz4 解压写原始镜像字节（未重定位值 `0x7029d3c0` 等）；
+   - cyc≈5.705328e9：libart 重定位写（`insn=fc3069c5/4d008624/4d008625/fd000a24`，
+     值 `0x710c03c0` 或二次 `0x71ee33c0`）；此后至崩溃 **0 次写**。
+   日志：`build/w49/nohup-w49d.out` L1834 起、`build/w49/nohup-w49e.out` L1834/L1866/L1874/L1890。
+2. PC/符号化：libart `.text`（PT_LOAD off=vaddr=0x200000）运行时映射到 `0x75ad600000`
+   （w48b mmaplog），故 runtime PC = `sym + 0x75ad400000`；实测
+   `pc=0x75ad8ba3ec/404/428/444/480` 对应符号 VA `libart+0x4ba3ec/4ba404/4ba428/
+   4ba444/4ba480`（与 `[stw]` 的 `insn` 编码逐条反查文件偏移一致）。反汇编/符号化为
+   `ImageHeader::VisitPackedImTables<…DoRelocateSpaces<8,true>…>`（`build/w49/dis_imt.txt`）。
+3. 崩溃数组本体＝**解压后的 `boot-framework-adservices.art` 镜像**：VMA `0x730c5000
+   len=0x645000` 与 ImageHeader `image_size=0x644da8` 对齐一致；期望基址 `0x722a2000`、
+   实际 `0x730c5000`、delta=`0xE23000`（与 boot.art/boot-framework.art 同 delta）。
+   class `0x730f1af8` 与数组 `0x735f5420` 均为该镜像内对象（`[ufd-x]` 转储见 nohup-w49b.out L277 起）。
+
+### 49.3 缺陷与修复（core）
+
+- `neon_ldst_single_one()`（`core/arm64.c`）旧：`addr = base + (idx*n + s)*esz`。
+  新：`addr = base + s*esz`（`<index>` 仅选择 `Vt+s` 的 lane，不参与地址）。
+- **双向单测**：`tests/test_core.c::test_w49_st1_lane_addr`（D/S/H/B lane 写读 + 越界负例，
+  14 项全 PASS）；同时更正 `test_simd_ldst_single_w18` 中被旧实现固化的错误断言
+  （H/B/D lane 与 ld2/st3 落点），更正后 `test_core` failures=0。
+- **Unicorn 对拍**：`build/w49/probe_imt_diff.py` 对 IMT 重定位函数用到的 22 条真实编码
+  随机预置 X/V/内存逐条对拍；另有完整 w18 程序（ld1/ld2/st1/st3 混合）core vs Unicorn
+  **逐寄存器/逐内存一致**。当次 240 例非 rc 差异=0（`build/w49/imt_diff.log`）。
+
+### 49.4 资产一致性核对（任务 2）
+
+| 检查 | 结果 |
+|---|---|
+| `ImageHeader.oat_checksum_` == `OatHeader.adler32_checksum_` | 13/13 OK（含 boot.art） |
+| OAT magic/version | `oat\n` / `230`，与 libart `kOatVersion` 一致 |
+| vdex magic/version | `vdex027`，libart 内含支持常量 |
+| art magic/version | `art\n108`，与 libart 期望一致 |
+| image_begin/oat location 与运行时映射 | 各镜像 delta 一致（`0xE23000`），未重定位值均为期望基址 |
+
+⇒ **资产组合自洽，无需更换 boot image/OAT**；问题在模拟器执行语义。
+
+### 49.5 回归（硬性，当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core failures=0（含新单测）；asm 53/53；fpvec 1435/1435；SELFTEST/BOOTIMG PASS；memguard/virtio failures=0 | `build/w49/reg-check.log` |
+| `make diff` | 0 | 53/53 asm；1435/1435 fpvec（interp+JIT vs ref） | `build/w49/reg-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w49/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + BOOTIMG PASS + fb pattern=PASS | `build/w49/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w49/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914…d04f0`，与 w33–w48 基线逐字节一致 | `build/w49/reg-debian.log` |
+| Unicorn 对拍 | 0 | IMT 22 编码 240 例非 rc 差异=0 | `build/w49/imt_diff.log` |
+
+### 49.6 风险、欠账与下一波
+
+- **【实测】原阻塞已消除但未达 `Preload done`**：新阻塞为 Java 层资源查找失败——
+  `com.android.i18n.phonenumbers.PhoneNumberToTimeZonesMapper` 静态初始化
+  `getResourceAsStream` 得 null（`long-j0-w49f.tee` L3150–L3198：
+  `Caused by NullPointerException … InputStream.read`）。
+- **【实测】资源其实存在**：`/system/framework/ext.jar` 内含
+  `com/android/i18n/phonenumbers/timezones/data/map_data`（27167B），DEX 常量亦为
+  `/com/android/i18n/phonenumbers/timezones/data/map_data`；且 guest 在 cyc≈5.49e9
+  已 open/mmap `ext.jar`（w48b mmaplog）。故【推断】是 **BootClassLoader 资源路径/
+  查找未命中**，而非文件缺失；需下一实验定位（见下）。
+- **所需条件（下一波）**：定位 `Class.getResourceAsStream` 对 boot 镜像/OAT 类与
+  ext.jar 资源的解析链（BOOTCLASSPATH/DexPathList/元素顺序），以最小改动让该资源
+  可命中；候选：① guest 内探针打印 `PhoneNumberToTimeZonesMapper.class.getClassLoader()
+  .getResource(...)` 与 `BootClassLoader` 路径列表；② 若确因 OAT 类资源容器缺失，
+  评估在允许的 vendor/init 侧补路径；③ 若必须改 `/system/framework`，超出「不得改
+  system.img」约束，需用户决策。
+- **欠账**：① 本波修正了旧单测的错误断言（已在注释标注）；② 诊断探针均默认关闭；
+  ③ 既有环境旁路（headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行）延续。
+- **边界**：本波只修了单结构 LD1/ST1 的地址计算；LD1R/ST1R（replicate）与
+  多结构 post-index 变体未在本波扩展验证（现有 fpvec/回归未覆盖到即无回退）。

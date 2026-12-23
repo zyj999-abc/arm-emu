@@ -5444,6 +5444,92 @@ static void test_mmu_levels_w48(void) {
     emu64_free(e);
 }
 
+/* 波49：单结构 LD1/ST1 lane 地址语义（修复「index 被加到内存地址」缺陷）。
+ * 背景：libart ImageHeader::VisitPackedImTables 的 IMT 重定位用
+ * `st1 {v5.d}[1],[x17]`（x17=x14+x16+8）；旧实现写到 x17+8，
+ * 漏写目标槽并重复写下一槽，造成「未重定位/单次/二次」混和态。
+ * 正解：<index> 只选寄存器内 lane；内存地址 = [Xn]（多寄存器第 s 个在 +s*esz）。 */
+static void test_w49_st1_lane_addr(void) {
+    printf("== test_w49_st1_lane_addr\n");
+    emu64 *e = emu64_new(1u << 20);
+    if (!e) { fprintf(stderr, "emu64_new failed\n"); exit(2); }
+    uint8_t *mem = emu64_mem(e);
+    const uint64_t ad = 0x8000, ent = 0x1000;
+    const uint32_t svc = 0xD4000001u, exr = 0xD2800300u; /* movz x0,#0x18 */
+    const uint64_t VLO = 0x8877665544332211ull, VHI = 0xFFFFFFFFDDDDCCCCull;
+    uint8_t vb[16];
+    { uint64_t tv[2] = {VLO, VHI}; __builtin_memcpy(vb, tv, 16); }
+#define W49_RUN(w) do { \
+        uint8_t buf[12]; uint32_t _w = (w); \
+        __builtin_memcpy(buf, &_w, 4); __builtin_memcpy(buf + 4, &exr, 4); \
+        __builtin_memcpy(buf + 8, &svc, 4); \
+        CHECK(emu64_load(e, buf, 12, ent) == 0, "load w49 insn"); \
+        emu64_run(e, ent, 1);   /* 只执行本条指令，避免 exit_group 终止 emulation */ \
+    } while (0)
+#define W49_V(r, lo, hi) do { uint64_t vv[2] = {(lo), (hi)}; \
+        emu64_set_freg(e, (r), vv); } while (0)
+#define W49_GETV(r, out) do { uint64_t vv[2]; emu64_get_freg(e, (r), vv); \
+        __builtin_memcpy((out), vv, 16); } while (0)
+
+    emu64_set_reg(e, 17, ad);
+    W49_V(5, VLO, VHI);
+    W49_RUN(0x4d008625u);            /* st1 {v5.d}[1],[x17] */
+    uint64_t q = 0;
+    memcpy(&q, mem + ad, 8);
+    CHECK(q == VHI, "ST1.D[1] 写高 64 位到 [Xn]（旧实现误写 +8）");
+    memcpy(&q, mem + ad + 8, 8);
+    CHECK(q == 0, "ST1.D[1] 不得越界写 [Xn+8]");
+    uint64_t vv[2];
+    emu64_get_freg(e, 5, vv);
+    CHECK(vv[0] == VLO && vv[1] == VHI, "ST1 不改源寄存器");
+
+    /* ld1 {v5.d}[1]：只覆盖高 64 位 */
+    memset(mem + ad, 0, 32);
+    uint64_t pat = 0xAAAAAAAAAAAAAAAAull;
+    memcpy(mem + ad, &pat, 8);
+    W49_V(5, VLO, VHI);
+    W49_RUN(0x4d408625u);            /* ld1 {v5.d}[1],[x17] */
+    emu64_get_freg(e, 5, vv);
+    CHECK(vv[0] == VLO && vv[1] == pat, "LD1.D[1] 从 [Xn] 载入高 64 位");
+
+    /* S lane：st1 {v5.s}[1] 只写 4 字节，值取 lane1（vb[4..7]） */
+    memset(mem + ad, 0, 32);
+    W49_V(5, VLO, VHI);
+    W49_RUN(0x0d009225u);            /* st1 {v5.s}[1],[x17] */
+    uint32_t s32 = 0, sexp = 0;
+    __builtin_memcpy(&sexp, vb + 4, 4);
+    __builtin_memcpy(&s32, mem + ad, 4);
+    CHECK(s32 == sexp, "ST1.S[1] 写 lane1 到 [Xn]");
+    __builtin_memcpy(&s32, mem + ad + 4, 4);
+    CHECK(s32 == 0, "ST1.S[1] 不得写 [Xn+4]");
+
+    /* H / B lane 各一例 */
+    memset(mem + ad, 0, 32);
+    W49_V(5, VLO, VHI);
+    W49_RUN(0x4d004a25u);            /* st1 {v5.h}[5],[x17] */
+    uint16_t h16 = 0, hexp = 0;
+    __builtin_memcpy(&hexp, vb + 10, 2);
+    __builtin_memcpy(&h16, mem + ad, 2);
+    CHECK(h16 == hexp, "ST1.H[5] 写 lane5 到 [Xn]");
+    memset(mem + ad, 0, 32);
+    W49_V(5, VLO, VHI);
+    W49_RUN(0x0d000e25u);            /* st1 {v5.b}[3],[x17] */
+    uint8_t b8 = 0;
+    CHECK(vb[3] != 0, "测试模式 lane3 非零");
+    __builtin_memcpy(&b8, mem + ad, 1);
+    CHECK(b8 == vb[3], "ST1.B[3] 写 lane3 到 [Xn]");
+    memset(mem + ad, 0, 32);
+    mem[ad] = 0x5a;
+    W49_V(5, 0, 0);
+    W49_RUN(0x0d400e25u);            /* ld1 {v5.b}[3],[x17] */
+    emu64_get_freg(e, 5, vv);
+    CHECK(((vv[0] >> 24) & 0xFF) == 0x5a, "LD1.B[3] 载入 lane3");
+#undef W49_RUN
+#undef W49_V
+#undef W49_GETV
+    emu64_free(e);
+}
+
 
 /* 波14：ARM generic timer 比较器 → GIC PPI 电平 + CTL.ISTATUS 只读语义 */
 static void test_arch_timer_ppi_w14(void) {
@@ -5908,8 +5994,9 @@ static void test_simd_logical_w16(void) {
 static void test_simd_ldst_single_w18(void) {
     printf("== test_simd_ldst_single_w18\n");
     /* 波18：LD1/ST1 单结构 lane（init 实测 ld1 {v0.s}[0],[x9]=0x0D408120
-     * 曾落 EL0 undef → SIGILL kill-init）。编码基准由 clang 生成、逐索引
-     * 对拍；结构数组地址 = base + (index*nstruct + s) * esz。 */
+     * 曾落 EL0 undef → SIGILL kill-init）。波49 修正：单结构 <index> 只选
+     * 寄存器内 lane，内存地址 = [Xn]（多寄存器第 s 个结构在 +s*esz）；
+     * 旧测试断言的是把 index 计入地址的错误实现，已按架构语义更正。 */
     emu64 *e = mk();
     for (int i = 0; i < 64; i++) e->mem[0x8000 + i] = (uint8_t)(0xA0 + i);
     for (int r = 0; r < 15; r++) memset(e->fregs[r], 0xEE, 16);
@@ -5937,23 +6024,25 @@ static void test_simd_ldst_single_w18(void) {
     memcpy(&u32, e->fregs[0], 4);
     CHECK(u32 == 0xA3A2A1A0u && e->fregs[0][4] == 0xEE,
           "ld1 {v0.s}[0]：仅目标 lane 加载，其余字节保持");
-    CHECK(e->fregs[1][14] == 0xAE && e->fregs[1][15] == 0xAF &&
-          e->fregs[1][13] == 0xEE, "ld1 {v1.h}[7]：index=7");
-    CHECK(e->fregs[2][5] == 0xA5 && e->fregs[2][4] == 0xEE,
-          "ld1 {v2.b}[5]");
+    CHECK(e->fregs[1][14] == 0xA0 && e->fregs[1][15] == 0xA1 &&
+          e->fregs[1][13] == 0xEE, "ld1 {v1.h}[7]：从 [Xn] 载入 lane7");
+    CHECK(e->fregs[2][5] == 0xA0 && e->fregs[2][4] == 0xEE,
+          "ld1 {v2.b}[5]：从 [Xn] 载入 lane5");
     uint64_t u64 = 0;
     memcpy(&u64, e->fregs[3] + 8, 8);
-    CHECK(u64 == 0xAFAEADACABAAA9A8ull, "ld1 {v3.d}[1]");
+    CHECK(u64 == 0xA7A6A5A4A3A2A1A0ull, "ld1 {v3.d}[1]：从 [Xn] 载入高 64 位");
     memcpy(&u32, e->fregs[4] + 8, 4);
     uint32_t u32b = 0; memcpy(&u32b, e->fregs[5] + 8, 4);
-    CHECK(u32 == 0xB3B2B1B0u && u32b == 0xB7B6B5B4u,
-          "ld2 {v4.s,v5.s}[2]：结构数组 (idx*n+s)*esz 地址");
-    CHECK(e->mem[0x8008] == 0x88 && e->mem[0x8009] == 0x89 &&
-          e->mem[0x800F] == 0x8F, "st1 {v11.d}[1]：覆盖写回低 8B");
-    CHECK(e->mem[0x801E] == 0x11 && e->mem[0x801F] == 0x22 &&
-          e->mem[0x8020] == 0x33 && e->mem[0x8021] == 0x44 &&
-          e->mem[0x8022] == 0x55 && e->mem[0x8023] == 0x66,
-          "st3 {v12.h,v13.h,v14.h}[5]：三个结构顺序写");
+    CHECK(u32 == 0xA3A2A1A0u && u32b == 0xA7A6A5A4u,
+          "ld2 {v4.s,v5.s}[2]：地址 [Xn]+s*esz，写入 lane index（Unicorn 对拍）");
+    CHECK(e->mem[0x8006] == 0x8E && e->mem[0x8007] == 0x8F,
+          "st1 {v11.d}[1]：写高 64 位到 [Xn..Xn+7]（后被 st3 覆盖低 6B）");
+    CHECK(e->mem[0x8000] == 0x11 && e->mem[0x8001] == 0x22 &&
+          e->mem[0x8002] == 0x33 && e->mem[0x8003] == 0x44 &&
+          e->mem[0x8004] == 0x55 && e->mem[0x8005] == 0x66,
+          "st3 {v12.h,v13.h,v14.h}[5]：三结构顺序写到 [Xn]+s*esz（Unicorn 对拍）");
+    CHECK(e->mem[0x8008] == 0xA8 && e->mem[0x800F] == 0xAF,
+          "ld/st 未越界改相邻结构");
     emu64_free(e);
 }
 
@@ -7978,6 +8067,7 @@ int main(void) {
     test_w28_selftest_reboot();
     test_va_bits_walk();
     test_mmu_levels_w48();
+    test_w49_st1_lane_addr();
     test_fcvt_round_w15();
     test_fp_lit_w37();
     test_fcvtzs_r_w37();

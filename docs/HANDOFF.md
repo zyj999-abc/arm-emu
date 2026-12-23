@@ -2,7 +2,19 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-23（**波48：mmap/映射语义审计 + boot image 映射定位**——①实测 arm-emu
+> 最近更新：2026-12-23（**波49：归因并修复单结构 LD1/ST1 lane 地址缺陷，越过 ART
+> `LinkMethods` 野指针**——①【实测】写出者＝libart `ImageHeader::VisitPackedImTables<
+> DoRelocateSpaces<8,true>::lambda>` 的 `st1 {v5.d}[1],[x17]` 等编码（runtime VA=
+> sym+0x75ad400000，实测 `pc=0x75ad8ba3ec` 对应符号 VA `0x4ba3ec`）；②根因＝模拟器把 `<index>`
+> 误加到内存地址（旧 `addr=base+(idx*n+s)*esz`），架构语义地址=[Xn]+s*esz，index 只选
+> lane；③修复后 w49f 不再出现 `far=0xdfaf3e70` 的 LinkMethods SEGV，zygote 推进到
+> guest 02:14 的 Java 层 `ExceptionInInitializerError`（libphonenumber 资源查找得 null，
+> ext.jar 实含 `…/timezones/data/map_data`，疑 BootClassLoader 路径未命中）并 fork
+> system_server；④资产核对 13/13 art↔oat checksum/version 全 OK
+> ⇒排除资产不匹配；⑤回归 make check/boottest/android_check/stress/debian RC=0、
+> fpvec 1435/1435、Debian 哈希与基线一致；⑥`Preload done` 仍未取得，下一阻塞＝
+> BootClassLoader 对 libphonenumber `map_data` 资源查找未命中。详见 L4B-STATUS §49。）
+> 前一轮 2026-12-23（**波48：mmap/映射语义审计 + boot image 映射定位**——①实测 arm-emu
 > **无 guest mmap syscall 层**，EL0 SVC 全部交真实 guest Linux 内核，模拟器只负责 MMU
 > stage-1/内存后备；②实测 `0x726da688`＝ART 自建 **MAP_FIXED 文件映射**
 > `mmap(0x72621000,0x1e8000,R,MAP_PRIVATE|MAP_FIXED,fd=boot-framework.oat,off=0)`→ret
