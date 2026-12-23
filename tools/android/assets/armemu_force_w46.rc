@@ -1,0 +1,108 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波46：清除服务重启噪声并冲 Preload done
+#
+# 目标（本波委托）：给 zygote preload 一个稳定、低噪环境，并尽量取得串口
+# "Preload done"。全部为 headless 实验规避，**非真实设备语义**。
+#
+# 一、降噪（audioserver / keystore2 崩溃-重启循环）
+#   实测（build/w43/long-j0-w43.tee，无 VINTF manifest）：keystore2 SIGSEGV@0
+#   ×66、audioserver SIGSEGV@0 ×17；w45 加 manifest 后 keystore2 转 SIGABRT×8、
+#   audioserver 仍 ×1。根因均为②服务缺失（无 audio HAL / KeyMint HAL），
+#   init 默认 5s 周期重启（init README.md：restart_period 默认 5s）。
+#   手段（init 语言内建，无需改 system.img）：
+#     - override + disabled：vendor rc 后解析，覆盖 /system/etc/init/{audioserver,
+#       keystore2}.rc 的同名 service（README.md：同名 service 后者带 override
+#       生效；disabled=不随 class 自启）；
+#     - oneshot：即使被显式 start（如 zygote onrestart restart audioserver、
+#       vold 等），退出后也不再自动重启。
+#   影响面：headless 环境无音频/密钥存储功能；若后续补 HAL/KeyMint 应删除本段。
+#
+# 二、linkerconfig
+#   实测为 init **builtin**（字符串实测于 system.img：system/core/init/builtins.cpp
+#   的 builtin 表含 update_linker_config），early-init/post-fs-data 各执行一次，
+#   非 service、无法用 override 停；其 SIGABRT（SANITIZER_DEFAULT_VENDOR 未定义）
+#   每跑 ~2 次，不构成重启循环，作为残留噪声单列（见 L4B-STATUS §46）。
+#
+# 三、guest JIT 关闭（见 armemu_build_w46.prop）：规避 Jit thread pool 在
+#   preload 中打死 zygote 的确定性 SEGV_ACCERR（w43 L3951-3967）。
+#
+# 四、取证通道：main+crash 缓冲镜像到串口（去掉了 w38d 的 events 通道，减少
+#   audit 刷屏与 UART 写放大）；zygote 异常重启时 dump 缓冲。
+
+on early-init
+    setprop dalvik.vm.usejit false
+    write /dev/kmsg "ARMEMU_W46 early-init: usejit=false, noise overrides armed\n"
+
+# 覆盖同名 service（vendor rc 在 system rc 之后解析）
+service audioserver /system/bin/audioserver
+    class core
+    disabled
+    oneshot
+    override
+
+service keystore2 /system/bin/keystore2 /data/misc/keystore
+    class early_hal
+    disabled
+    oneshot
+    override
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    write /dev/kmsg "ARMEMU_PROP w46 dalvik.vm.usejit=${dalvik.vm.usejit:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 双保险：若仍被显式拉起（zygote onrestart / vold / storaged 等），立即停掉
+on property:init.svc.audioserver=running
+    write /dev/kmsg "ARMEMU_W46 audioserver running: stop it\n"
+    stop audioserver
+
+on property:init.svc.audioserver=restarting
+    write /dev/kmsg "ARMEMU_W46 audioserver restarting: stop it\n"
+    stop audioserver
+
+on property:init.svc.keystore2=running
+    write /dev/kmsg "ARMEMU_W46 keystore2 running: stop it\n"
+    stop keystore2
+
+on property:init.svc.keystore2=restarting
+    write /dev/kmsg "ARMEMU_W46 keystore2 restarting: stop it\n"
+    stop keystore2
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -d -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

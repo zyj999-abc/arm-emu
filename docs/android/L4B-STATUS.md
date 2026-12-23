@@ -4012,3 +4012,144 @@ python3 tools/boot_android_run.py \
 - **欠账**：未改 GSI `system.img`；未 git commit/push；`core/` 未改动。
   linkerconfig abort、Jit thread pool SEGV_ACCERR（w43 L3955）仍按既有定性
   单列，不在本波范围。
+
+## 46. 波46：清除服务重启噪声并冲 zygote `Preload done`（本波）
+
+> 日期：2026-12-23。基线 HEAD=c608792（工作区改动，未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；未改 `core/`（本波无 ISA/内存修复）。
+> **负载分支**：开工 `/proc/loadavg`=23.70（4 核），按约定走「离线取证+配置为主、长转后台」；
+> 分析期间降至 15–18，长跑仍以 setsid/nohup 后台执行并监控。
+
+### 46.1 结论（先定性）
+
+- **【实测】`Preload done` 本波未取得**。低负载正式续跑 w46e（vendor-w46d，
+  `--max 16e9`）跑满 **cycles=15,999,785,978 / wall 1388.6s / err=0**
+  （`build/w46/long-j0-w46e.json`），仍无 `Preload done`：每次 preload 都被
+  **Jit thread pool** 打死，且三个连续 zygote 周期故障地址各不相同
+  （pid134 MAPERR `0xdfaf3e70`、pid193 ACCERR `0x726da690`、pid232 MAPERR
+  `0x220a0042`）——非确定性野指针，preloadClasses 无法连续跑完。
+  定稿降噪版 w46d（`--max 8e9`，wall 650s）服务噪声已近零（keystore2=0；
+  audioserver 首崩即停，独立 Fatal 4 起）。w46 后台长跑（`--max 40e9`，见 46.4）同样实测：
+  `-Xusejit:false` 生效（zygote option[11]，tee L1646），zygote 越过 w43 的失败点继续
+  `begin preload`（00:02:31.748）与 `Preloading classes...`（00:02:43.629），但仍在
+  **guest kernel ~215s** 被 **Jit thread pool SIGSEGV/SEGV_ACCERR far=0x726da690** 打死
+  （tee L2933；tombstone pc=libart.so `LinkMethodsHelper<8>::LinkMethods`）。
+  即 **关闭 guest ART JIT 不能规避该确定性崩溃**（栈与 w38/w43 完全同构）。
+- **【实测】该崩溃是本波真正阻塞**：它与 preload 并发争用 CPU/内存，且每次 zygote 死亡即
+  从头 preload；不消除则 `--max` 再大也只能反复重跑 preloadClasses。
+- **【实测】w46b（`dont_start_class`+通配触发器）复现同线程崩溃但形态不同**：
+  `SEGV_MAPERR far=0x481509e06`（w46/w43 为 `SEGV_ACCERR far=0x726da690`），
+  tombstone `#00 art::MethodNameAndSignatureComparator::HasSameNameAndSignature(
+  art::ArtMethod*)+176` ← `#01 LinkMethodsHelper<8>::LinkMethods+39524` ← `LinkClass`
+  （tee L2931、L3100-3122）。**大 ring 取证命中故障现场**（`build/w46/nohup-w46b.out`）：
+  `[ufw] cyc=11366506377 pc=6d35486c88 far=481509e06 insn=b9400529 k=0 fsc=5
+  x0=701fade0 x1=6fe4c280a0 x2=1400400 ...`，指令＝`ldr w9,[x9,#4]`（读 ArtMethod
+  access_flags），x9=0x481509e02 为野指针；即 ART 在链接方法时拿到损坏的 ArtMethod*。
+  两次配置两个野值 → **非确定性数据损坏/竞态形态**，根因尚未定性到具体 ISA/访存缺陷。
+- **【实测】降噪部分有效但未达预期**：
+  - audioserver/keystore2 在 w46 vendor 下仍按原定义崩溃-重启（uid 实测 1041/1017，
+    证明原 service 定义未被替换）；原因＝**Android 14 init 禁止跨 treble 边界 override
+    /system 服务**（AOSP `init/service_parser.cpp`：context 不同即报
+    `service 'X' overrides another service across the treble boundary.`）。
+  - 我们加在 vendor rc 的 `on property:init.svc.<svc>=running|restarting -> stop` 触发器
+    在 w46/w46trace/w46b 运行中**均未观测到触发**（仅 `init.svc.zygote=*` 触发器有输出）。
+    **【实测】根因线索**：vendor rc action 在 `vendor_init` 域执行；`plat_property_contexts`
+    只把 surfaceflinger/zygote/statsd/tombstoned 等显式列为 `init_service_status_prop`，
+    audioserver/keystore2/netd 走前缀 `init_service_status_private_prop`，实测
+    `avc: denied { read } ... scontext=vendor_init ... init_service_status_private_prop`
+    （w46b tee L280-282）。另实测 w46b `avc: denied { set } ... default_prop
+    tclass=property_service`（tee L323），即 `setprop dont_start_class` 当时被拒。
+    w46c 加放行后 `setprop` 生效（keystore2 未再自启），仅 `write` 展开
+    `${persist...:-U}` 时的 `{ read }` 仍被拒（w46c tee ~L323），故 w46d 再补
+    `default_prop` 文件读放行。w46c/d 的 VENDOR_CIL 已放行读/写两类访问（见 46.2）。
+  - **【实测】CIL 放行后（vendor-w46c）触发器恢复**：audioserver 出现
+    `running -> stop`（tee L95.66→97.62s），keystore2 在 guest ~99s 前 **0 次启动**
+    （对照 w43 同期已崩溃多次）；证实 AVC 读权限就是此前触发器全不触发的直接原因。
+    附带发现：通配触发器+无条件 stop 会自激（同一 stopped 值反复触发，实测 ~1147 次
+    stop），故 w46d 改为精确状态触发（running/restarting）。
+  - linkerconfig 的 `SANITIZER_DEFAULT_VENDOR is not defined` SIGABRT 属 init **builtin**
+    （`update_linker_config`，字符串实测于 system.img 的 `init` builtin 表），每跑约 2 次、
+    非重启循环，无法用 service override 停；本轮未消除，单列残留（w46c/w46d 实测仍
+    在 ~42s/~66s 各一次）。
+- **【实测】regression 快速项通过**：`make android_check` RC=0、`make boottest` RC=0
+  （未改 `core/`，按约定只跑快速项；全量 make check/diff/stress 未跑，见 46.5）。
+
+### 46.2 新增/改动资产（全部自建，不属 GSI）
+
+| 类型 | 路径 | 说明 |
+|---|---|---|
+| prop | `tools/android/assets/armemu_build_w46.prop` | 分区级 abilist + `dalvik.vm.usejit=false`（规避实验，非真实设备语义） |
+| rc | `tools/android/assets/armemu_force_w46.rc` | w46：override（后被证伪）+ property 触发器 + main/crash console 取证 + 强拉 zygote/SF headless |
+| rc | `tools/android/assets/armemu_force_w46b.rc` | w46b：删 override；early-init 写 `persist.init.dont_start_class.early_hal=1`；audioserver/keystore2 通配触发器+stop |
+| rc | `tools/android/assets/armemu_force_w46d.rc` | 定稿：精确状态触发器（running/restarting→stop，避免通配自激）+ dont_start_class + main/crash console 取证 |
+| 脚本改动 | `tools/android/make_vendor_img.py` | VENDOR_CIL 增 wave46 放行：`vendor_init` 读 `init_service_status_(private_)prop`/`default_prop` 文件、读写 `default_prop` property_service（修复触发器/dont_start_class 的 AVC 拒绝；环境旁路） |
+| 镜像 | `build/w46/vendor-w46.img` | sha256 `a945d306…d3167`；含 w45 VINTF manifest + w46 rc（override 版，实测无效） |
+| 镜像 | `build/w46/vendor-w46b.img` | sha256 `0a698dbf…f1298c`；w46b rc（无 CIL 放行） |
+| 镜像 | `build/w46/vendor-w46c.img` | 同 w46b rc + wave46 CIL 放行（触发器恢复触发的验证版） |
+| 镜像 | `build/w46/vendor-w46d.img` | sha256 `403ce5def186d401a722d3d64d8f92c8bdc7ec42025eb7d83b3fe1c75e2eb6fe`；w46d rc（精确触发器）+ CIL（含 default_prop 读放行） |
+| 跑脚本 | `build/w46/run_w46_preload.sh` / `run_w46_trace.sh` / `run_w46b_trace.sh` / `run_w46c_verify.sh` / `run_w46d_verify.sh` / `run_w46e_preload.sh` | 长跑 → 取证 → 大 ring → 降噪验证 → 定稿验证 → 低负载 16e9 冲 preload |
+
+### 46.3 长跑命令与输出（可复现）
+
+```
+# 长跑（40e9，后台）——build/w46/run_w46_preload.sh
+python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img \
+  --vendor-boot build/android/vendor_boot-blk3.img \
+  --init-boot build/android/init_boot-blk2.img \
+  --disk tools/assets/gsi-system.img --disk2 build/w46/vendor-w46.img \
+  --max 40000000000 --jit 0 \
+  --tee build/w46/long-j0-w46.tee --out build/w46/long-j0-w46.json
+# 取证跑（14e9）——build/w46/run_w46_trace.sh（UFAULT_RING/DUMP_ON=crash_dump）
+# 修正+大 ring（13e9）——build/w46/run_w46b_trace.sh（RING=262144 + WIN 11.0–12.5e9）
+```
+
+- 负载高，三次均在后台运行并抽样监控；未取得 json 终态的按 tee/stderr 路径为准，不宣称。
+- w46 长跑在 guest kernel 280.5s（kernel [280.512139]，tee 尾）处主动中止（zygote 已于
+  215s 崩并重启、第二次 preload 刚起步），未跑满 40e9。
+
+### 46.4 关键证据行（当次日志）
+
+| 事实 | 日志/行 |
+|---|---|
+| usejit 属性生效 | `build/w46/long-j0-w46.tee` L1432 `ARMEMU_PROP w46 dalvik.vm.usejit=false`；L1646 `option[11]=-Xusejit:false` |
+| preload 推进 | 同上 L1911 `begin preload`、L2058 `Preloading classes...` |
+| Jit 崩溃 | 同上 L2933 `Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr 0x726da690 in tid 293 (Jit thread pool)`；L3102 tombstone `pid: 208, tid: 293, name: Jit thread pool` |
+| 故障指令 | libart.so 偏移 `0x2846dc`（tombstone #00）；反汇编＝`ldr w8,[x22,#8]`，x22=0x726da688 |
+| override 失效 | w46 两服务 uid=1041/1017（原定义 user audioserver/keystore），且原 class 自启不受影响；AOSP ServiceParser 源码禁止跨 treble 边界覆盖 |
+| 触发器未动 | w46/w46trace 仅 `ARMEMU_ZYGOTE running/restarting` 出现，audioserver/keystore2/netd/SF 触发器无输出（marker 缺失原因待查） |
+| 取证 ring 被冲刷 | `build/w46/nohup-trace.out` `[ufault-dump] ... crash_dump64 cnt=16384`，条目 tid/pc 均为 crash_dump 自身，未见 far=0x726da*（ring 容量不足） |
+| w46b 命中故障现场 | `build/w46/nohup-w46b.out` `[ufw] cyc=11366506377 pc=6d35486c88 far=481509e06 insn=b9400529 fsc=5`＝`ldr w9,[x9,#4]`，x9=野 ArtMethod*；tombstone #00 `HasSameNameAndSignature+176` |
+| w46d 降噪定稿计数 | `--max 8e9`：cycles=7,999,892,864、wall 650.0s、err=0（`long-j0-w46d.json`）；全程 **keystore2 启动 0 次/崩溃 0 次**；去重后独立 Fatal 事件 **4 起**＝audioserver×1（L1098，running 后即被 stop）+ Jit×1（L1650）+ linkerconfig×2（L311/L460）；tee 另含 3 条 `logcat -d` 重放行（L1739/1774/1775）。对照 w43 16e9：keystore2×66 + audioserver×17 |
+| 触发器恢复证据 | `build/w46/long-j0-w46c.tee`/`w46d.tee`：`ARMEMU_W46D audioserver running -> stop`（kernel 95.807/143.679）；此前 w46/b 同类触发器 0 次 |
+| w46e 正式 ≥15e9 | `--max 16e9`：cycles=15,999,785,978 / wall 1388.6s / err=0；三个 zygote 周期 Jit 崩溃 far 各不相同（tee L1650/L3550/L5536）；无 `Preload done`，keystore2 仍 0 |
+
+### 46.5 回归（快速项；未改 core）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make android_check` | 0 | SELFTEST PASS + ANDROID BOOTIMG PASS + fb pattern=PASS | `build/w46/reg-android-check.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w46/reg-boottest.log` |
+
+未跑：`make check`（含 diff/enc/memguard）、`make diff`、stress、Debian 真核——本波未改
+`core/`，且高负载窗口按约定只做快速项；上一波（§44/§42）全量计数仍有效。
+
+### 46.6 风险、欠账与下一波
+
+- **【实测】Jit 线程野指针根因未定**：多次配置/多个 zygote 周期故障地址各不相同
+  （w46e 内 pid134 `0xdfaf3e70`、pid193 `0x726da690`、pid232 `0x220a0042`；
+  另 w46b `0x481509e06`），均为 `LinkMethodsHelper::LinkMethods`/
+  `HasSameNameAndSignature` 期间解引用损坏 ArtMethod*——**同一配置跨周期也不同**
+  （w46d 与 w46e pid134 同为 `0xdfaf3e70`，但 pid193 转 ACCERR），非确定性数据
+  损坏形态；现有证据不足以断言是模拟器 ISA/访存缺陷还是 ART/并发交互；不虚构修复。
+- **【实测】JIT-off 规避无效**：`-Xusejit:false` 仍崩（w46 L2933、w46b L2931）。
+- **欠账（显式标注）**：① linkerconfig abort 未消除（init builtin，每跑 2–3 次，
+  非重启循环）；② audioserver 仍会先崩 1 次才被 stop（缺 audio HAL，无法避免首次
+  崩溃）；③ headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行均为环境旁路；
+  ④ 未改 `core/`、未改 GSI `system.img`；未 git commit/push。
+- **【实测】回归**：android_check/boottest RC=0；`make_vendor_img.py` 改动后
+  vendor-w46c/d 均构建成功且 `e2fsck -fn` 干净（无 secilc 语法错误，w46c/d 实跑
+  已过 SELinux 编译阶段）。
+- **下一波建议**：① 若要修 Jit 崩溃，需指令级值历史（如在故障周期窗内记录 Jit
+  tid 的内存写+寄存器环），当前 ufault ring 只给单点；② 若修复，重跑 ≥15e9 冲
+  `Preload done`；③ audio HAL stub / KeyMint 仍是结构性缺口。

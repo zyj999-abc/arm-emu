@@ -2,7 +2,22 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-22（**波37：zygote 单次连续常驻 ≥60s 达成**
+> 最近更新：2026-12-23（**波46：降噪 + 冲 Preload done（未取得）**——①高负载分支
+> （load 23.7→15，长转后台）；②实测 Android 14 init **禁止跨 treble 边界 override**
+> /system 服务（`audioserver/keystore2` uid 仍为原定义 1041/1017），w46 的 property
+> 触发器也未观测到触发；w46b 改用 `persist.init.dont_start_class.early_hal=1`
+> 阻断 keystore2 class 自启并加通配触发器诊断；③w46 长跑 `-Xusejit:false` 生效但
+> zygote 仍在 guest ~215s 被 **Jit thread pool SEGV_ACCERR far=0x726da690** 打死
+> （libart `LinkMethodsHelper::LinkMethods` 指令 `ldr w8,[x22,#8]`），与 w38/w43 同构，
+> **`Preload done` 未取得**；④大 ring 取证命中第一现场：Jit 线程 `ldr w9,[x9,#4]`
+> 读野 ArtMethod*（w46 ACCERR 0x726da690 / w46b MAPERR 0x481509e06，同线程不同野值）；
+> ⑤触发器不触发根因＝vendor_init 域 AVC 拒读 private `init.svc.*`/拒写 default_prop，
+> 已加 CIL 放行；w46d 定稿实测 keystore2 全程 0 启动、audioserver 首次崩溃即停、
+> 独立 Fatal 仅 4 起（对照 w43：83）；低负载 w46e `--max 16e9` 跑满
+> cycles=15,999,785,978/wall 1388.6s 仍无 Preload done（每周期 Jit 崩，far 各不同）；
+> ⑥regression 快速项 RC=0。
+> 下一阻塞＝LinkMethods 野指针根因（非确定性，未定到 ISA/访存缺陷）。详见 L4B-STATUS §46。）
+> 前一轮 2026-12-22（**波37：zygote 单次连续常驻 ≥60s 达成**
 > （w37h 68.4s / w37i 66.5s）——①定性 `override` 未见效根因＝init 拒绝
 > 跨 treble 边界的 system↔vendor override；②本轮 netd 非自身 exit(1)，
 > 而是 zygote 死亡后其 rc onrestart 级联 SIGKILL（与波34 分支不同）；
@@ -1395,3 +1410,47 @@
   降噪；KeyMint/Keymaster HAL（数人日）或停 keystore2；低负载 ≥15e9 续跑 preload。
 - **欠账**：未改 `core/`（无需 make check 全量，未跑）、未改 GSI system.img、
   未 git commit/push。
+
+## 34. 波46：清除服务重启噪声 + 冲 `Preload done`（未取得，2026-12-23）
+
+- **负载分支**：开工 loadavg=23.70/4 核 → 分析期 15–18；按约定长转后台
+  （setsid/nohup），离线取证+配置为主。
+- **降噪（实测修正）**：Android 14 init 的 `ServiceParser::EndSection` 对跨 subcontext
+  的 override 直接报错——`"service 'X' overrides another service across the treble
+  boundary."`（vendor rc 无法覆盖 /system 服务）；w46 中 audioserver/keystore2
+  uid 仍为 1041/1017（原定义），原 class 自启不受影响。w46 的
+  `on property:init.svc.<svc>=running -> stop` 触发器两次运行均未观测到触发
+  （仅 zygote 触发器有输出，原因未定位）。w46b 改两路：① early-init
+  `setprop persist.init.dont_start_class.early_hal 1`（init `do_class_start` 首先
+  检查该属性；本 GSI early_hal 仅 keystore2/system_suspend）；② 通配触发器+状态打印。
+- **linkerconfig**：`SANITIZER_DEFAULT_VENDOR is not defined` SIGABRT 属 init
+  **builtin**（`update_linker_config`，字符串实测于 system.img `init` builtin 表），
+  每跑 ~2 次、非重启循环；无法用 service override 停，单列残留。
+- **冲 Preload（实测失败）**：`build/w46/long-j0-w46.tee`（后台 --max 40e9，主动中止于
+  guest 280s）：`-Xusejit:false` 生效（L1432/L1646），zygote `begin preload`
+  （00:02:31.748）→ `Preloading classes...`（00:02:43.629）→ **guest ~215s 被
+  Jit thread pool SEGV/SEGV_ACCERR far=0x726da690 打死**（L2933），tombstone
+  pc=libart `LinkMethodsHelper<8>::LinkMethods`（偏移 0x2846dc=`ldr w8,[x22,#8]`，
+  x22=0x726da688）。**关 JIT 不能规避**，与 w38/w43 同构；这是当前真正阻塞。
+- **取证进展（实测）**：w46trace 复现崩溃但 ufault ring=16384 被 crash_dump 自身故障冲刷；
+  w46b（ring=262144+窗口）**命中第一现场**：`[ufw] cyc=11366506377 pc=… far=481509e06
+  insn=b9400529 fsc=5`＝`ldr w9,[x9,#4]` 读野 ArtMethod*（x9=0x481509e02）；
+  栈 `MethodNameAndSignatureComparator::HasSameNameAndSignature+176` ← `LinkMethods+39524`。
+  w46（ACCERR 0x726da690）与 w46b（MAPERR 0x481509e06）**同线程不同野值**——非确定性
+  数据损坏形态，根因未定到具体 ISA/访存缺陷，不宣称已修复。
+- **触发器根因（实测）**：vendor rc action 在 vendor_init 域执行；`init.svc.<svc>` 中
+  audioserver/keystore2/netd 走 private 前缀，vendor_init 读被 AVC 拒（触发器从不触发）；
+  `persist.init.dont_start_class.*` 属 default_prop，vendor_init 写也被拒。已在
+  `make_vendor_img.py` VENDOR_CIL 放行读/写（vendor-w46c/d）。
+- **降噪定稿（w46d 实测，`--max 8e9`/wall 650s/err=0）**：全程 keystore2 **0 启动**
+  （dont_start_class.early_hal），audioserver 首次崩溃后即被精确触发器 stop；
+  去重后独立 Fatal 仅 4 起（audioserver×1、Jit×1、linkerconfig×2）。对照 w43 16e9：
+  keystore2×66+audioserver×17。残留：linkerconfig builtin abort（每跑 2–3 次）。
+  注意：通配触发器+无条件 stop 会自激（w46c 实测 ~1147 次 stop），必须精确状态触发。
+- **回归**：`make android_check` RC=0（`build/w46/reg-android-check.log`）、
+  `make boottest` RC=0（`build/w46/reg-boottest.log`）；未改 `core/`，其余快速项未跑。
+- **低负载正式跑（w46e）**：vendor-w46d、`--max 16e9` → cycles=15,999,785,978 /
+  wall 1388.6s / err=0；三个 zygote 周期 Jit 崩溃 far=`0xdfaf3e70`/`0x726da690`/
+  `0x220a0042`（tee L1650/L3550/L5536），无 `Preload done`，keystore2 全程 0。
+- **欠账**：未改 GSI `system.img`；未 git commit/push；`Preload done`/system_server
+  方向未到达；headless 停 SF、tmpfs /data、关 JIT、vendor_init CIL 放行均为环境旁路。

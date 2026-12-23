@@ -1,0 +1,21 @@
+# arm-emu 环境 defaults（自建 vendor，不属 GSI）—— 波46 降噪 + 冲 Preload done
+#
+# 波31：本机内核/模拟器不支持 AArch32；分区级 abilist 规避，避免 vendor_init
+#       写全局 ro.* 被 SELinux 拒（详见 armemu_build.prop 注释）。
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+#
+# 波46【规避，非真实设备语义】：关闭 guest ART JIT。
+# 实测依据（build/w43/long-j0-w43.tee L3951-3967 tombstone）：首个 zygote(pid 196)
+# 在 preloadClasses 期间被 "Jit thread pool" tid 287 打死：
+#   SIGSEGV / SEGV_ACCERR / fault addr 0x726da690，
+#   栈 art::jit::ZygoteVerificationTask::Run -> ClassLinker::VerifyClass ->
+#   DefineClass -> LinkClass -> LinkMethods(LinkMethodsHelper)，
+#   x19=0，写入型访问。
+# 该路径由 ART JIT 的 zygote 预验证任务触发； dalvik.vm.usejit=false 使 zygote
+# 不再创建/调度 Jit 线程池（规避该崩溃，让 preload 单次连续推进）。
+# 影响面：guest 内 ART 解释执行（preload 阶段本就未做全量 JIT），系统启动后
+# 应用性能下降；仅用于本 headless 实验环境。若后续修复模拟器该 ACCERR 缺陷，
+# 应移除本行并复跑回归。
+dalvik.vm.usejit=false

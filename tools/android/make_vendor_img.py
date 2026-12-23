@@ -110,6 +110,21 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 ; Allow it so crash_dump can attach and write a tombstone, same as the
 ; surfaceflinger rule above. Forensics bypass, not real-device semantics.
 (allow crash_dump keystore (process (ptrace)))
+; wave46: vendor rc actions run in the vendor_init domain (measured AVC
+; scontext=u:r:vendor_init:s0). (1) init.svc.<svc> status properties: only a few
+; names are listed explicitly in plat_property_contexts (init_service_status_prop);
+; the rest fall under the init_service_status_private_prop prefix, which vendor_init
+; cannot read (AVC measured), and property triggers on them never fired from vendor
+; rc (w46/w46b: only the zygote trigger produced output). Allow reads so headless
+; stop triggers work. Emulator-only bypass, not real-device semantics.
+(allow vendor_init init_service_status_private_prop (file (read getattr map open)))
+(allow vendor_init init_service_status_prop (file (read getattr map open)))
+; (2) vendor rc must set persist.init.dont_start_class.<class> (default_prop) at
+; early-init; measured AVC denied vendor_init set/read on default_prop. Allow both,
+; used to block autostart of HAL-less services (keystore2/system_suspend).
+; Emulator-only bypass, not real-device semantics.
+(allow vendor_init default_prop (property_service (set)))
+(allow vendor_init default_prop (file (read getattr open)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/

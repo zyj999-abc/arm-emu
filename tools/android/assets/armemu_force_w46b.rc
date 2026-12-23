@@ -1,0 +1,75 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波46b：降噪修正版 + Jit 崩溃取证
+#
+# 相对 w46 的修正（w46 实测教训）：
+#   * 删除「override audioserver/keystore2」定义：Android 14 ServiceParser 禁止
+#     跨 treble 边界覆盖 /system 服务——同 subcontext 才允许，vendor rc 直接返回
+#     Error: "service 'X' overrides another service across the treble boundary."
+#     （实测反证：w46 中两服务 uid 仍为原定义的 1041/1017，原 class 自启不受影响）。
+#   * keystore2 改用 class 级开关：init builtin do_class_start 首先检查
+#     persist.init.dont_start_class.<class>；early_hal 类在本 GSI 仅含
+#     keystore2 与 system_suspend（/system/etc/init/*.rc 实测），headless 下
+#     二者均非 zygote/system_server 前置。early-init 写属性即可阻断 class 自启。
+#   * 保留并强化 audioserver/keystore2 的 property 触发器（精确 + 通配诊断），
+#     显式 start 后立即 stop，打断 init restart_period=5s 崩溃循环。
+#   * guest JIT 关闭（build.prop + setprop 双保险）：实测 -Xusejit:false 生效，
+#     但未能规避 libart LinkMethods 的确定性 SEGV_ACCERR（见 L4B-STATUS §46）。
+#   * 取证通道维持 main+crash 镜像到串口。
+
+on early-init
+    setprop dalvik.vm.usejit false
+    setprop persist.init.dont_start_class.early_hal 1
+    write /dev/kmsg "ARMEMU_W46B early-init: usejit=false, dont_start_class.early_hal=${persist.init.dont_start_class.early_hal:-U}\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_PROP z=${ro.zygote:-U} al=[${ro.product.cpu.abilist:-U}] al32=[${ro.vendor.product.cpu.abilist32:-U}] al64=[${ro.vendor.product.cpu.abilist64:-U}] abi=${ro.product.cpu.abi:-U}\n"
+    write /dev/kmsg "ARMEMU_PROP w46b usejit=${dalvik.vm.usejit:-U} dont_early_hal=${persist.init.dont_start_class.early_hal:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 通配诊断 + 精确停止：覆盖任何状态迁移与显式拉起
+on property:init.svc.audioserver=*
+    write /dev/kmsg "ARMEMU_W46B svc audioserver=${init.svc.audioserver:-U}\n"
+    stop audioserver
+
+on property:init.svc.keystore2=*
+    write /dev/kmsg "ARMEMU_W46B svc keystore2=${init.svc.keystore2:-U}\n"
+    stop keystore2
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.netd=running
+    write /dev/kmsg "ARMEMU_NETD running\n"
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b events -d -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"
