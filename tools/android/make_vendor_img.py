@@ -104,6 +104,12 @@ VENDOR_CIL = b"""; armemu wave23 minimal vendor policy (empty vendor domain)
 (allow crash_dump tombstone_data_file (dir (read write search add_name remove_name open getattr)))
 (allow crash_dump tombstone_data_file (file (read write create getattr open)))
 (allow crash_dump surfaceflinger (process (ptrace)))
+; wave45 forensics: keystore2 crashes with SIGSEGV@0 but tombstoned never got a
+; backtrace because crash_dump was AVC-denied ptrace on the keystore domain
+; (build/w43/long-j0-w43.tee: "avc: denied { ptrace } ... tcontext=u:r:keystore:s0").
+; Allow it so crash_dump can attach and write a tombstone, same as the
+; surfaceflinger rule above. Forensics bypass, not real-device semantics.
+(allow crash_dump keystore (process (ptrace)))
 """
 
 # plat_pub_versioned：真实设备此文件由构建系统生成（含 versioned roletype/
@@ -182,11 +188,21 @@ def main() -> int:
         shutil.rmtree(stage)
     os.makedirs(os.path.join(stage, "etc", "selinux"))
 
+    # 波45：最小 device VINTF manifest。GSI 只含 system.img，自建 vendor 必须
+    # 提供该文件，否则 libvintf details::Get 在解析失败时返回 nullptr
+    # （VintfObjectUtils.h），keystore2 get_hidl_instances() 直接解引用该
+    # shared_ptr -> SIGSEGV@0（实测 build/w43/long-j0-w43.tee L499 起）。
+    # 本环境无 vendor HAL，故内容为空 manifest（仅声明 type=device）。
+    manifest_path = os.path.join(HERE, "assets", "vendor_vintf_manifest.xml")
+    with open(manifest_path, "rb") as f:
+        vendor_vintf_manifest = f.read()
+
     files = {
         "etc/selinux/plat_sepolicy_vers.txt": (a.vers + "\n").encode(),
         "etc/selinux/vendor_sepolicy.cil": VENDOR_CIL,
         "etc/selinux/plat_pub_versioned.cil": PLAT_PUB_VERSIONED_CIL,
         "etc/selinux/vendor_file_contexts": VENDOR_FILE_CONTEXTS,
+        "etc/vintf/manifest.xml": vendor_vintf_manifest,
     }
     if a.build_prop:
         files["build.prop"] = open(os.path.join(ROOT, a.build_prop), "rb").read()
@@ -234,6 +250,12 @@ def main() -> int:
         ("/etc/selinux/vendor_sepolicy.cil", "u:object_r:sepolicy_file:s0"),
         ("/etc/selinux/plat_pub_versioned.cil", "u:object_r:sepolicy_file:s0"),
         ("/etc/selinux/plat_sepolicy_vers.txt", "u:object_r:vendor_configs_file:s0"),
+        # 波45：VINTF manifest 及其父目录标 vendor_configs_file。
+        # plat 策略 (allow domain vendor_configs_file (file (read getattr map open)))
+        # 覆盖 keystore/audioserver/servicemanager 等所有 domain；若误标 vendor_file，
+        # 只有 dir search、无 file read，读取会被拒。
+        ("/etc/vintf", "u:object_r:vendor_configs_file:s0"),
+        ("/etc/vintf/manifest.xml", "u:object_r:vendor_configs_file:s0"),
     ]
     if a.build_prop:
         xattrs.append(("/build.prop", "u:object_r:vendor_configs_file:s0"))

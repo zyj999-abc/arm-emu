@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- arm-emu 最小 device VINTF manifest（自建 vendor，不属 GSI）。
+     本环境不提供任何 vendor HAL，故不声明 <hal>。
+     作用：让 libvintf VintfObject::GetDeviceHalManifest() 返回非空
+     shared_ptr（缺失时 details::Get 置 nullptr），从而消除 keystore2
+     get_hidl_instances() 对 null HalManifest 的解引用（波45 SIGSEGV@0）。 -->
+<manifest version="1.0" type="device">
+</manifest>

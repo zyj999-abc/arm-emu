@@ -3861,3 +3861,154 @@ python3 tools/boot_android_run.py \
   `/metadata` 加密链仍是结构欠账（L5-PLAN P3 备注）。
 - 本波改动含 `core/`、`tools/mkdtb.py`（最小必要集成）；未 git commit/push，
   未改 GSI `system.img`，未触碰长跑镜像与运行进程。
+
+## 45. 波45：定位 keystore2/audioserver 周期性 SIGSEGV(fault 0x0)（本波）
+
+> 日期：2026-12-23。基线 HEAD=c3234ed（工作区改动，未 commit/push）。执行者：arm-emu 实现工程师。
+> 口径同前：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；
+> **【未核验】**＝未完成实证。不改 GSI `system.img`，不 git commit/push。
+
+### 45.1 结论（先定性）
+
+- **【实测】audioserver SIGSEGV@0 已符号化，根因＝②服务缺失（无 audio HAL），
+  不是模拟器把指针写成/读成 0。** w43 tombstone（`build/w43/long-j0-w43.tee`
+  L1847–1861）：`signal 11 / SEGV_MAPERR / fault addr 0x0 / Cause: null pointer
+  dereference`，栈仅 3 帧：
+  `#00 pc 0x44498 libaudioflinger.so (android::AudioFlinger::AudioFlinger()+2812)`
+  ← `#01 audioserver main.cfi+236` ← `__libc_init`。
+  反汇编该 PC（从 `tools/assets/gsi-system.img` 提取的 `.so`，BuildId
+  `7ebe5dff…da853` 与 tombstone 一致）：故障指令 `0x44498: ldr x20,[x19]`，
+  tombstone `x19=0`；`x19` 由 `0x44484 ldr x19,[x21]` 载入，而 `[x21]` 的写入点
+  `0x44410 str x8,[x21]` 中 `x8=[sp+0x28]` 正是
+  `0x443b4 bl DevicesFactoryHalInterface::create()` 的 sret 返回槽。
+  源码链（AOSP android-14.0.0_r1 `services/audioflinger/AudioFlinger.cpp`
+  L373–379）：`BatteryNotifier::noteResetAudio()` →
+  `mDevicesFactoryHal = DevicesFactoryHalInterface::create();` →
+  `mDevicesFactoryHal->getHalPids(...)`；`media/libaudiohal/FactoryHal.cpp`
+  `createPreferredImpl()` 在 `hasHalService()` 全失败时 `return nullptr`
+  （L154–186）。现场前一条日志即实测
+  `E FactoryHal: Found no HAL version, main(Device) null null!`（w43 L1686/L1727）。
+  故空指针是 hwservicemanager 中确实不存在 `android.hardware.audio*@*::IDevicesFactory`
+  服务（本环境 `/vendor` 无任何 HAL）的正确返回值，非访存缺陷。镜像侧复核：
+  `/system/bin/hw` 仅 `android.hidl.allocator@1.0-service` 与
+  `android.system.suspend-service`，无 audio/keymint HAL 宿主；`/vendor`（GSI 内）
+  为空目录。可复用的软件实现仅有 `/system/lib64/libpuresoftkeymasterdevice.so`
+  等库，但缺服务宿主与生成代码，不能直接注册。
+- **【实测+源码+反汇编】keystore2 SIGSEGV@0 根因＝②`/vendor/manifest.xml` 缺失。**
+  每次崩溃前 keystore2 只打印 getDeviceHalManifest 三连（Reading/status -2/
+  `Cannot read /vendor/manifest.xml`，w43 L733–735 等）随后立即 SIGSEGV。
+  AOSP `system/libvintf`：`details::Get()` 解析失败时显式 `ptr->object = nullptr`
+  （`VintfObjectUtils.h`），`GetDeviceHalManifest()` 返回 null `shared_ptr`；
+  keystore2 `keystore2/src/vintf/vintf.cpp::get_hidl_instances()` 直接
+  `manifest->getHidlInstances(...)`（无 null 检查）；libvintf
+  `HalManifest::getHidlInstances` 第一条解引用为
+  `0x6c0c4: ldr x13,[x0]`（x0=manifest）→ FAR=0。二进制侧：keystore2 内
+  `GetDeviceHalManifest` PLT 调用点 0x1954e0、sret 取指针 0x1954ec、
+  调 getHidlInstances 0x19551c；入口包装 0x195390 的唯一调用者
+  `0xc84b8` 传参 `adr x0,#0x1cda2`＝字符串 `android.hardware.keymaster`、
+  接口 `IKeymasterDevice`（字符串 @0x5ec0）。tombstone 缺系 SELinux
+  `avc: denied { ptrace } crash_dump→keystore`（w43 大量行）。
+- **【实测】linkerconfig SIGABRT 与上两者不同族**：abort message
+  `Check failed: !"undefined var" SANITIZER_DEFAULT_VENDOR is not defined`
+  （w43 L310 邻近），发生在 `linkerconfig --target /linkerconfig` 的
+  `contents::Var("SANITIZER_DEFAULT_VENDOR")`，属 GSI 构建期变量/配置缺口，
+  与 HAL/VINTF 无关；本轮未处理。
+- **【实测】修复后 keystore2 的 SIGSEGV@0 消除；audioserver 的仍在（不同服务缺口）。**
+  自建 vendor 增补最小 device VINTF manifest（`/vendor/etc/vintf/manifest.xml`，
+  空 `<hal>` 列表）+ 放行 `crash_dump→keystore` ptrace。
+  - 跑 A `build/w45/long-j0-w45.tee`（`--max 6e9`，wall 516.4s，err=0）：
+    **Fatal signal 11 = 0、fault addr 0x0 = 0**；`servicemanager/keystore2/
+    hwservicemanager` 均出现 `getDeviceHalManifest: Successfully processed
+    VINTF information`（×12），`NULL VINTF MANIFEST`=0（w43 大量出现），
+    `avc denied { ptrace } … keystore`=0；keystore2 的 SIGSEGV 被 deeper 的
+    结构缺口取代——转为 SIGABRT ×7：
+    `service.rs:69 Trying to construct mandatory security level TEE` →
+    `globals.rs:335 Cannot connect to Keymint` →
+    `Error::Km(HARDWARE_TYPE_UNAVAILABLE)`（缺 KeyMint HAL，仍属②）；
+    crash_dump 首次成功产出 keystore2 tombstone（ptrace 放行生效）。
+  - 跑 B `build/w45/long-j0-w45b.tee`（`--max 7e9`，越过 audioserver 启动窗口）：
+    audioserver 仍按原路径崩——`00:01:55.871 main: starting` →
+    `00:01:57.033 FactoryHal: Found no HAL version, main(Device) null null!` →
+    `00:01:57.136 Fatal signal 11 (SEGV_MAPERR), fault addr 0x0`（该跑
+    sig11=1/fault0=1，即 audioserver；keystore2 无 SIGSEGV）。与静态结论一致：
+    manifest 不注册 IDevicesFactory 服务，FactoryHal 仍返回 null。
+
+### 45.2 证据链（命令/文件/关键行）
+
+| 环节 | 命令/文件 | 关键事实 |
+|---|---|---|
+| audioserver 栈 | `build/w43/long-j0-w43.tee` L1847–1861 | pc=0x44498 AudioFlinger ctor+2812，null deref，3 帧 |
+| audioserver 前置日志 | 同上 L1686/L1727 | `FactoryHal: Found no HAL version, main(Device/Effect) null null!` |
+| audioserver 指令级 | `build/w45/extracted/libaudioflinger.so`（debugfs 提取，BuildId 一致） | `0x44498 ldr x20,[x19]`；`[sp+0x28]`=create() sret；源码 FactoryHal.cpp `return nullptr` |
+| keystore2 现场日志 | `build/w43/long-j0-w43.tee` L499/L733–735 等 | manifest 解析失败后立即 SIGSEGV@0，周期性 ~2.9–6s |
+| keystore2 源码链 | AOSP android-14.0.0_r1 `VintfObjectUtils.h`/`vintf.cpp` | 失败置 nullptr；`get_hidl_instances` 不解引用检查 |
+| keystore2 二进制链 | `build/w45/extracted/keystore2`、`libvintf.so` | 0x1954e0→GetDeviceHalManifest，0x19551c→getHidlInstances；libvintf 0x6c0c4 首解引用 |
+| 取证阻塞 | w43 各次 | `avc denied ptrace crash_dump→keystore`，tombstoned 无回溯 |
+| 修复验证 A | `build/w45/long-j0-w45.{tee,json}` | cycles=5,999,909,621 / wall 516.44s / err=0；SIGSEGV=0、fault0=0；manifest Successfully processed×12；keystore2 SIGABRT×7 |
+| 修复验证 B | `build/w45/long-j0-w45b.{tee,json}` | audioserver 仍 SIGSEGV@0：L1725 starting → L1750 FactoryHal null → L1751 fatal；tombstone L1847–1865 pc=0x44498，寄存器与 w43 同构；keystore2 无 SIGSEGV |
+
+### 45.3 修复内容与结构性缺口（工作量）
+
+- **已落地（结构性补全，非模拟器缺陷修复）**：
+  ① `tools/android/assets/vendor_vintf_manifest.xml`（最小 device manifest，
+   XML 离线解析 PASS）；
+  ② `tools/android/make_vendor_img.py` 将该文件写入 `/vendor/etc/vintf/manifest.xml`，
+   xattr 烧 `u:object_r:vendor_configs_file:s0`（plat 策略 `(allow domain
+  vendor_configs_file (file (read getattr map open)))` 覆盖所有 domain；若误标
+   `vendor_file` 只有 dir search，会被拒）；
+  ③ 同脚本 `VENDOR_CIL` 增 `(allow crash_dump keystore (process (ptrace)))`，
+  与既有 surfaceflinger 规则同源，仅供取证；
+  ④ 产物 `build/w45/vendor-w45.img`（16 MiB，sha256
+  `6f0a99955c460fa418607cfcc660bc63314064a8f842df81c5d3cdf390d3e340`，
+  `e2fsck -fn` 干净）。
+- **遗留结构性缺口（方案与工作量）**：
+  1. **audio HAL**：`createPreferredImpl` 需
+     `android.hardware.audio[*]/IDevicesFactory` 或 AIDL core 服务；最小可用
+     stub 需实现 `getHalPids/openDevice/setParameters/...` 并注册到
+     hwservicemanager/servicemanager。无 Soong/AIDL 生成器环境下工作量大
+     （建议直接移植 AOSP `audio.default`/`audio.core` 预编译库或改用 HIDL 旧版
+     直通库；估 1–2 人日做最小 stub + SELinux）。在补齐前 audioserver 仍会
+     周期性 SIGSEGV（【推断·高置信】，见 45.5 边界）。
+  2. **KeyMint/Keymaster HAL**：keystore2 `service.rs:69` 强制构造 TEE
+     security level；需软件 KeyMint 实现（`getHardwareInfo/begin/finish` 等），
+     工作量更大（数人日）；补齐前 keystore2 由 SIGSEGV 转为 SIGABRT 风暴。
+  3. **headless 降噪可选**：vendor rc 增加
+     `on property:init.svc.audioserver=running|restarting -> stop audioserver`
+     及 keystore2 同理（类 w37 SF 规避）。仅停服务不实现功能，**本波不默认启用**，
+     列为可选实验。
+  4. **linkerconfig**：`SANITIZER_DEFAULT_VENDOR` 需由 linkerconfig 调用方
+     （init/属性）提供；与本链无关，单独跟进。
+
+### 45.4 回归与验证计数（当次命令与结果）
+
+| 命令 | RC | 关键输出 | 日志/文件 |
+|---|---|---|---|
+| `python3 tools/android/make_vendor_img.py -o build/w45/vendor-w45.img …` | 0 | 16 MiB；manifest 477 B；CIL 4138 B；sha256 `6f0a9995…3e340` | `build/w45/mkvendor.log` |
+| `debugfs stat /etc/vintf/manifest.xml` | 0 | xattr=`u:object_r:vendor_configs_file:s0`，大小 477 | 同上 |
+| `e2fsck -fn build/w45/vendor-w45.img` | 0 | 无 inconsistency/告警 | 命令回显 |
+| manifest XML 解析 | 0 | root=manifest version=1.0 type=device hal_count=0 | 命令回显 |
+| Android 验证跑 A | rc=1 err=0 | cycles=5,999,909,621 / wall 516.44s；**Fatal signal 11=0，fault addr 0x0=0**；manifest `Successfully processed`×12；keystore2 SIGABRT×7（缺 KeyMint TEE） | `build/w45/long-j0-w45.{tee,json}`、`build/w45/nohup.out` |
+| Android 验证跑 B | rc=1 err=0 | cycles=6,999,895,950 / wall 1229.7s；越过 audioserver 窗口：仍 SIGSEGV@0，tombstone pc=0x44498（sig11=1/fault0=2 含 libc+DEBUG 两行）；keystore2 SIGABRT×8、无 SIGSEGV | `build/w45/long-j0-w45b.{tee,json}` |
+| `make check` 等回归 | — | **未运行**：本波未改 `core/`（仅 tools/asset），按任务约定可只跑快速项；无 ISA/内存路径改动 | — |
+
+### 45.5 边界、风险与下一实验
+
+- **【实测】audioserver 修复后仍崩，且 tombstone 同 PC**：`--max 7e9` 跑 B
+  越过其启动窗口，实测 `main: starting`（L1725）→ `FactoryHal: Found no HAL
+  version, main(Device) null null!`（L1750）→ `Fatal signal 11 / fault addr 0.0`
+  （L1751）；随后 crash_dump 落盘 tombstone（L1847–1865）：
+  `#00 pc=0x44498 AudioFlinger::AudioFlinger()+2812`、寄存器与 w43 完全同构
+  （x19=0、x26/27/28=0、x0=0xffde388e、x7=0xacd979ce）。即 manifest 不注册
+  IDevicesFactory 服务，audioserver 崩溃路径不变。
+- **【未核验】preload 是否更接近完成**：本波目标为定位/消除 SIGSEGV 链；
+  keystore2 转 SIGABRT、audioserver 预期仍崩，均未改变 zygote preload
+  进程本身。w43 已实测 zygote 越过 202.5s；本波未重跑至 preload 完成点。
+- **风险**：manifest 为空声明，若后续系统组件按 VINTF 查询 audio/keymint
+  HAL 会得到“不存在”而非崩溃，行为可能变化（预期更温和）；需在后续长跑观察。
+- **下一实验**：① 低负载窗口以 `--max ≥15e9` 复跑 w42/w43 配置，验证 zygote
+  越过 preload；② 若做 audio HAL stub，先以最小 AIDL/HIDL 服务让
+  `FactoryHal` 不再返回 null；③ keystore2 如需存活，评估软件 KeyMint 或
+  明确采用 headless stop 规避。
+- **欠账**：未改 GSI `system.img`；未 git commit/push；`core/` 未改动。
+  linkerconfig abort、Jit thread pool SEGV_ACCERR（w43 L3955）仍按既有定性
+  单列，不在本波范围。

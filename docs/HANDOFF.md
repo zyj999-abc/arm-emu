@@ -1361,3 +1361,37 @@
 - **单测/回归**：`test_w42_felm`+`test_w42_gap` failures=0；回归终表见
   `docs/android/L4B-STATUS.md` §42.5 与 `build/w42/rc.txt`。
 - **欠账**：Unicorn 唯一金标且 FMULX(0×∞) 异常；未改 GSI system.img、未 git commit/push。
+
+## 33. 波45：定位 keystore2/audioserver SIGSEGV(fault 0x0)（keystore2 链已消）（2026-12-23）
+
+- **audioserver（实测+符号化）**：tombstone 栈
+  `#00 pc=0x44498 libaudioflinger.so android::AudioFlinger::AudioFlinger()+2812`
+  ← `audioserver main.cfi+236`；故障指令 `ldr x20,[x19]`（x19=0）。
+  `x19` 来源为 `DevicesFactoryHalInterface::create()` 的 sret；前置日志
+  `FactoryHal: Found no HAL version, main(Device) null null!`；源码链
+  `FactoryHal.cpp::createPreferredImpl` 无服务时 `return nullptr`，
+  AudioFlinger ctor 直接 `mDevicesFactoryHal->getHalPids()`。
+  根因＝②服务缺失（本环境无 audio HAL），**非模拟器访存缺陷**。
+- **keystore2（实测+源码+反汇编）**：每次崩前仅 getDeviceHalManifest 失败三连
+  （`/vendor/manifest.xml` 不存在）；libvintf `details::Get()` 失败置
+  `object=nullptr`，keystore2 `vintf.cpp::get_hidl_instances()` 无检查解引用；
+  libvintf `getHidlInstances` 首条 `0x6c0c4 ldr x13,[x0]` → FAR=0。
+  二进制调用链：0xc84b8（参数 `android.hardware.keymaster`/`IKeymasterDevice`）
+  → 0x195390 → 0x1954e0 GetDeviceHalManifest → 0x19551c getHidlInstances。
+- **linkerconfig SIGABRT**：`SANITIZER_DEFAULT_VENDOR is not defined`，
+  与 HAL/VINTF 不同族，未处理。
+- **修复（已落地）**：`tools/android/assets/vendor_vintf_manifest.xml` +
+  `make_vendor_img.py` 写入 `/vendor/etc/vintf/manifest.xml`（xattr
+  `vendor_configs_file`）+ VENDOR_CIL 放行 `crash_dump→keystore` ptrace。
+  产物 `build/w45/vendor-w45.img` sha256 `6f0a9995…3e340`。
+- **验证（实测）**：`build/w45/long-j0-w45.{tee,json}`，6e9 cycles /
+  wall 516.4s / err=0：**Fatal signal 11=0、fault addr 0x0=0**；
+  manifest `Successfully processed`；crash_dump 首次产出 keystore2 tombstone；
+  keystore2 转为 SIGABRT（缺 KeyMint TEE：`service.rs:69 mandatory security
+  level TEE` → `globals.rs:335 Cannot connect to Keymint`）。
+- **边界**：跑 B `--max 7e9` 实测 audioserver 仍 SIGSEGV@0（FactoryHal null；
+  tombstone pc=0x44498 与 w43 同构）；keystore2 无 SIGSEGV。preload 完成点本波未重跑。
+- **下一阻塞/方案**：audio HAL stub（1–2 人日）或 headless `stop audioserver`
+  降噪；KeyMint/Keymaster HAL（数人日）或停 keystore2；低负载 ≥15e9 续跑 preload。
+- **欠账**：未改 `core/`（无需 make check 全量，未跑）、未改 GSI system.img、
+  未 git commit/push。
