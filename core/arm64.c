@@ -3528,6 +3528,12 @@ typedef enum {
     FPF_FCVTZU, FPF_FCVTPS, FPF_FCVTPU, FPF_FCVTMS, FPF_FCVTMU,
     FPF_FCVTAS, FPF_FCVTAU, FPF_FRINT,
     FPF_FCSEL, FPF_UCVTF_R, FPF_SCVTF_R, FPF_FMAX, FPF_FMIN, FPF_FMA,
+    FPF_FMAXNM, FPF_FMINNM,     /* 波52：标量 NaN-忽略型 max/min（system_server
+                                  * libhwui SkTypeface_FreeType::MakeFromStream
+                                  * 命中 0x1E217800=fminnm s0,s0,s1 落 EL0 SIGILL）*/
+    FPF_FCVTZS_FX, FPF_FCVTZU_FX, /* 波52：定点浮点→整数（libart SignalCatcher
+                                    * DumpPerformanceInfo 命中 0x9E59D800=
+                                    * fcvtzu x0,d0,#10 落 EL0 SIGILL）*/
     FPF_FCVTZS_R, FPF_FCVTZU_R   /* 波37：FCVTZS/ZU 目的为 SIMD&FP 寄存器 */
 } fpf_t;
 
@@ -3617,6 +3623,23 @@ static int fp_scalar_decode(uint32_t w, fpdec *d) {
     }
     if ((w & 0xFF20FC00u) == 0x1E205800u && d->type < 2) {
         d->f = FPF_FMIN; return 0;
+    }
+    /* 波52：FMAXNM/FMINNM（标量 2 源，bits14:12=110/111）。clang 基准：
+     * fmaxnm s0,s0,s1=0x1E216800、fminnm s0,s0,s1=0x1E217800；d 置 bit22。
+     * 与 FMAX/FMIN 同掩码不冲突（0x4800/0x5800/0x6800/0x7800）。 */
+    if ((w & 0xFF20FC00u) == 0x1E206800u && d->type < 2) {
+        d->f = FPF_FMAXNM; return 0;
+    }
+    if ((w & 0xFF20FC00u) == 0x1E207800u && d->type < 2) {
+        d->f = FPF_FMINNM; return 0;
+    }
+    /* 波52：FCVTZS/FCVTZU（标量，定点小数位）。编码 sf 0 0 11110 type 1 1 0 U
+     * scale Rn 1111 1 Rd；scale(bits15:10)=64-fbits。clang 基准：
+     * fcvtzs w0,s0,#10=0x1E18D800、fcvtzu x0,d0,#10=0x9E59D800。
+     * libart SignalCatcher DumpPerformanceInfo 实测命中后者原 SIGILL。 */
+    if ((w & 0x7FBE0000u) == 0x1E180000u && d->type < 2) {
+        d->f = ((w >> 16) & 1) ? FPF_FCVTZU_FX : FPF_FCVTZS_FX;
+        return 0;
     }
     if ((w & 0x7F3FFC00u) == 0x1E380000u) { d->f = FPF_FCVTZS; return 0; }
     if ((w & 0x7F3FFC00u) == 0x1E390000u) { d->f = FPF_FCVTZU; return 0; }
@@ -3821,6 +3844,28 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         memset(e->fregs[d.rd], 0, 16);
         if (wd) memcpy(e->fregs[d.rd], &res, 8);
         else    memcpy(e->fregs[d.rd], &res, 4);
+        return 0;
+    }
+    case FPF_FCVTZS_FX: case FPF_FCVTZU_FX: {
+        /* 波52：定点转换 result = fpcvtz(v * 2^fbits)，scale=64-fbits。
+         * 舍入/饱和/NaN 语义复用 fp_fcvtr（Unicorn oracle 见
+         * build/w52/oracle_fcvtfx.log）。 */
+        int unsign = (d.f == FPF_FCVTZU_FX);
+        double sc = ldexp(1.0, 64 - (int)d.op);
+        int ftz = fp_ftz(e);
+        uint64_t res;
+        if (wide) {
+            uint64_t b; memcpy(&b, e->fregs[d.rn], 8);
+            if (ftz && fp64_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x8000000000000000ull; }
+            res = fp_fcvtr(0, d.sf != 0, unsign, fp_u64_f64(b) * sc, &fl);
+        } else {
+            uint32_t b; memcpy(&b, e->fregs[d.rn], 4);
+            if (ftz && fp32_is_denorm(b)) { fl |= ARMEMU_FPSR_IDC; b &= 0x80000000u; }
+            res = fp_fcvtr(0, d.sf != 0, unsign, (double)fp_u32_f32(b) * sc, &fl);
+        }
+        e->fpsr |= fl;
+        if (d.sf) rd_w(e, d.rd, res);
+        else      rd_w(e, d.rd, res & 0xFFFFFFFFu);
         return 0;
     }
     case FPF_FRINT: {
@@ -4041,8 +4086,10 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
         e->fpsr |= fl;
         return 0;
     }
-    case FPF_FMAX: case FPF_FMIN: {
-        int mx = (d.f == FPF_FMAX);
+    case FPF_FMAX: case FPF_FMIN:
+    case FPF_FMAXNM: case FPF_FMINNM: {
+        int mx = (d.f == FPF_FMAX || d.f == FPF_FMAXNM);
+        int nm = (d.f == FPF_FMAXNM || d.f == FPF_FMINNM);
         int ftz = fp_ftz(e);
         if (wide) {
             uint64_t a = 0, b = 0, r;
@@ -4050,8 +4097,19 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&b, e->fregs[d.rm], 8);
             int an = fp64_is_nan(a), bn = fp64_is_nan(b);
             if (an || bn) {
-                if (fp64_is_snan(a) || fp64_is_snan(b)) fl |= ARMEMU_FPSR_IOC;
-                r = fp64_nan_result(a, b);
+                /* 波52：NM 变体忽略 quiet NaN（返回另一操作数）；sNaN 仍传播
+                 * （quiet 化并置 IOC）。Unicorn 2.1.4 oracle 逐组合实测，
+                 * 见 build/w52/oracle_fminnm.log。 */
+                if (nm) {
+                    if (fp64_is_snan(a)) { fl |= ARMEMU_FPSR_IOC; r = fp64_quiet(a); }
+                    else if (fp64_is_snan(b)) { fl |= ARMEMU_FPSR_IOC; r = fp64_quiet(b); }
+                    else if (an && bn) r = a;         /* 双 quiet NaN：取 Rn */
+                    else if (an) r = b;               /* 单 quiet NaN：取另一操作数 */
+                    else r = a;
+                } else {
+                    if (fp64_is_snan(a) || fp64_is_snan(b)) fl |= ARMEMU_FPSR_IOC;
+                    r = fp64_nan_result(a, b);
+                }
             } else {
                 if (ftz && (fp64_is_denorm(a) || fp64_is_denorm(b))) {
                     fl |= ARMEMU_FPSR_IDC;
@@ -4078,8 +4136,17 @@ static int fp_scalar_one(emu64 *e, uint32_t w) {
             memcpy(&b, e->fregs[d.rm], 4);
             int an = fp32_is_nan(a), bn = fp32_is_nan(b);
             if (an || bn) {
-                if (fp32_is_snan(a) || fp32_is_snan(b)) fl |= ARMEMU_FPSR_IOC;
-                r = fp32_nan_result(a, b);
+                /* 波52：同上（NM 语义，Unicorn oracle 实证）。 */
+                if (nm) {
+                    if (fp32_is_snan(a)) { fl |= ARMEMU_FPSR_IOC; r = fp32_quiet(a); }
+                    else if (fp32_is_snan(b)) { fl |= ARMEMU_FPSR_IOC; r = fp32_quiet(b); }
+                    else if (an && bn) r = a;
+                    else if (an) r = b;
+                    else r = a;
+                } else {
+                    if (fp32_is_snan(a) || fp32_is_snan(b)) fl |= ARMEMU_FPSR_IOC;
+                    r = fp32_nan_result(a, b);
+                }
             } else {
                 if (ftz && (fp32_is_denorm(a) || fp32_is_denorm(b))) {
                     fl |= ARMEMU_FPSR_IDC;

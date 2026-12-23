@@ -2,7 +2,24 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-24（**波51：钉死资源名缓冲构建缺陷 + 冲 Preload done（未取得，新阻塞 EGL）**
+> 最近更新：2026-12-24（**波52：越过 libEGL preload abort + system_server 首次长存活**
+> ——①【实测】渲染栈清点：GSI `system.img` 只有 EGL/GLES loader，无 `egl/` 目录、无
+> swiftshader/angle/emulation；本地模拟器 vendor 的 `_emulation/_angle` 依赖 goldfish pipe
+> （core 未建模）；宿主仅 x86_64 SwiftShader/Mesa ⇒ 无 arm64 Android 软件 EGL/GLES。
+> ②【实测】采用属性规避 `ro.zygote.disable_gl_preload=true`（自建 vendor build.prop；
+> AOSP ZygoteInit 原生开关，policy 允许 vendor_init set zygote_config_prop），kmsg 实证
+> `gl_preload_disable=true`；③【实测】preload 首次完整走完（`Preloading resources`→
+> `preloaded 41/64`→`Preloading shared libraries`→`Warmed up JCA providers`→
+> `Called ZygoteHooks.endPreload`→`end preload`），`couldn't find an OpenGL`=0，
+> system_server pid 191 fork 成功；④【实测】新阻塞两处 SIGILL：libhwui
+> `SkTypeface_FreeType::MakeFromStream+2280` 命中 `fminnm s0,s0,s1`(0x1E217800)、
+> libart `GarbageCollector::DumpPerformanceInfo+360` 命中 `fcvtzu x0,d0,#10`
+> (0x9E59D800)；⑤修复＝core/arm64.c 新增标量 FMAXNM/FMINNM（NaN 语义按 Unicorn oracle）
+> 与定点 FCVTZS/FCVTZU，各带单测；⑥【实测】C 轮跑满 12e9/wall 881s err=0，
+> system_server 全程存活、无新 Fatal，末尾等待 `ISystemSuspend/default`（power HAL
+> 缺失）；PackageManager 证据未取得；⑦回归 check/diff/boottest/android_check/stress/
+> Debian 全 RC=0，fpvec 1435/1435，Debian 哈希与基线一致。详见 L4B-STATUS §52。）
+> 前一轮 2026-12-24（**波51：钉死资源名缓冲构建缺陷 + 冲 Preload done（未取得，新阻塞 EGL）**
 > ——①【实测】0x783fb4fa7c＝libicuuc `ucnv_fromUnicode_UTF8_72` 的 `strb w15,[x10],#1`
 > （UTF-16→UTF-8）；但失败窗口 ICU 源 UChar 已损坏，症状点非根因；②【实测】首错在
 > ART `String::ToCharArray`（libart+0x321288）`stp q0,q1,[x14],#0x20`（PC art+0x321454）

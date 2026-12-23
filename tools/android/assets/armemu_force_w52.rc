@@ -1,0 +1,67 @@
+# arm-emu 环境 rc（仅自建 vendor，不属 GSI）—— 波52：越过 libEGL preload abort
+#
+# 基线＝w46d 定稿（精确状态触发器、dont_start_class、main/crash console 取证、
+# 停 SF/强拉 zygote headless）。本波唯一新增：boot 时把关键属性打进 kmsg，
+# 作为「属性是否实际生效」的一手证据（ZygoteInit 读同一 property service）。
+
+on early-init
+    setprop dalvik.vm.usejit false
+    setprop persist.init.dont_start_class.early_hal 1
+    write /dev/kmsg "ARMEMU_W52 early-init reached\n"
+
+on post-fs
+    write /dev/kmsg "ARMEMU_ENV post-fs: mount tmpfs on /data\n"
+    mount tmpfs tmpfs /data nosuid nodev noexec
+
+on post-fs-data
+    restorecon /dev/cgroup_info
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV post-fs-data: restorecon /dev/cgroup_info done\n"
+    exec_background - root root -- /system/bin/logcat -b main -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b crash -f /dev/console
+
+on boot
+    write /dev/kmsg "ARMEMU_W52 usejit=${dalvik.vm.usejit:-U} gl_preload_disable=${ro.zygote.disable_gl_preload:-U} hw_egl=${ro.hardware.egl:-U}\n"
+    restorecon -R /dev/cgroup_info
+    write /dev/kmsg "ARMEMU_ENV boot: restorecon /dev/cgroup_info retried\n"
+    stop surfaceflinger
+    write /dev/kmsg "ARMEMU_ENV forcing zygote start\n"
+    start netd
+    start statsd
+    start zygote
+
+# 精确触发：仅在 running/restarting 时停一次，打断 init restart_period=5s 循环
+on property:init.svc.audioserver=running
+    write /dev/kmsg "ARMEMU_W46D audioserver running -> stop\n"
+    stop audioserver
+
+on property:init.svc.audioserver=restarting
+    write /dev/kmsg "ARMEMU_W46D audioserver restarting -> stop\n"
+    stop audioserver
+
+on property:init.svc.keystore2=running
+    write /dev/kmsg "ARMEMU_W46D keystore2 running -> stop\n"
+    stop keystore2
+
+on property:init.svc.keystore2=restarting
+    write /dev/kmsg "ARMEMU_W46D keystore2 restarting -> stop\n"
+    stop keystore2
+
+on property:init.svc.surfaceflinger=running
+    write /dev/kmsg "ARMEMU_SF running: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.surfaceflinger=restarting
+    write /dev/kmsg "ARMEMU_SF restarting: stop it\n"
+    stop surfaceflinger
+
+on property:init.svc.zygote=running
+    write /dev/kmsg "ARMEMU_ZYGOTE running\n"
+
+on property:init.svc.zygote=restarting
+    write /dev/kmsg "ARMEMU_ZYGOTE restarting: dump buffers\n"
+    exec_background - root root -- /system/bin/logcat -b crash -d -f /dev/console
+    exec_background - root root -- /system/bin/logcat -b main -d -t 1200 -f /dev/console
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "ARMEMU_ENV sys.boot_completed=1\n"

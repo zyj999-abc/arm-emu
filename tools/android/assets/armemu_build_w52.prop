@@ -1,0 +1,18 @@
+# arm-emu 环境 defaults（自建 vendor，不属 GSI）—— 波52：越过 libEGL abort
+#
+# 继承波46：分区级 abilist + dalvik.vm.usejit=false（规避实验，非真实设备语义）。
+#
+# 波52【属性规避，非真实设备语义】：
+#   AOSP ZygoteInit.maybePreloadGraphicsDriver()（android-14）在
+#   SystemProperties.getBoolean("ro.zygote.disable_gl_preload", false) 为 true 时
+#   直接跳过 nativePreloadGraphicsDriver()，不再触发 libEGL Loader::open。
+#   实测背景：本机/GSI 均无 arm64 Android 软件 EGL/GLES 实现
+#   （libEGL_swiftshader.so / Mesa lavapipe 缺失，详见 L4B-STATUS §52），
+#   故 preload 必然 abort「couldn't find an OpenGL ES implementation」。
+#   影响面：guest 无任何可用 GL 驱动（SurfaceFlinger 已由 w46d rc 停，headless）；
+#   后续 App/系统组件若需 EGL/GLES 将不可用，图形保真度=0。欠账见 §52.5。
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+dalvik.vm.usejit=false
+ro.zygote.disable_gl_preload=true

@@ -4715,3 +4715,139 @@ bash build/w48/run_reg.sh                # rc.txt + reg-*.log
   libEGL 装载路径）或在探针内确认 libEGL 期望的 HAL 名称；均超出本波
   「资源名缓冲」范围，须单独立项。
 - 本波新增 `tools/diag_w51.c` 为诊断工具（默认关闭语义，未改 GSI system.img）。
+
+## 52. 波52：越过 libEGL preload abort（属性规避）+ 两处 ISA 缺口修复（system_server 首次长存活）
+
+> 日期：2026-12-24。基线 HEAD=含波51。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`。本波修改 `core/arm64.c` + `tests/test_core.c`，新增 vendor
+> 资产（build.prop/rc）与两个诊断脚本；开工 loadavg≈5.6–7.9，产物限容 `build/w52/`。
+
+### 52.1 结论（先定性）
+
+- **【实测】可用渲染栈清点**：GSI `system.img` 只有 EGL/GLES **loader**
+  （`libEGL.so`/`libGLESv1_CM.so`/`libGLESv2.so`/`libGLESv3.so`/`libvulkan.so`），
+  **无 `egl/` 子目录、无任何 `libEGL_<impl>.so`（无 swiftshader/angle/emulation）**；
+  本地 Google 模拟器 vendor 有 `_emulation/_angle` 实现但依赖 goldfish pipe
+  （`core/` 未建模）；宿主只有 x86_64 SwiftShader/Mesa（架构不符）。
+  ⇒ 无可直接使用的 arm64 Android 软件 EGL/GLES。
+- **【实测】采用属性规避**：`ro.zygote.disable_gl_preload=true`（自建 vendor
+  build.prop）。AOSP android-14 `ZygoteInit.maybePreloadGraphicsDriver()` 在该属性
+  为 true 时跳过 `nativePreloadGraphicsDriver()`；该字符串亦存在于本 GSI
+  `framework.jar` 的 `classes4.dex`（实测）。SELinux `plat_sepolicy.cil` 已含
+  `(allow vendor_init zygote_config_prop (property_service (set)))`（L15261），
+  vendor build.prop 写入被允许。**属性生效证据**：`run-a.tee` L990
+  `ARMEMU_W52 usejit=false gl_preload_disable=true hw_egl=U`。
+- **【实测】越过 libEGL abort**：`Preloading resources...`(02:18.524) →
+  `preloaded 41/64 resources` → `Preloading shared libraries` →
+  `Warmed up JCA providers` → `Called ZygoteHooks.endPreload()` →
+  `end preload`(02:19.201)；同窗口 `couldn't find an OpenGL` 计数=0
+  （对照波51 diag11 为 1 次 abort+SIGABRT）。**preload 阶段首次完整走完**。
+- **【实测】system_server 首次 fork 并执行，但连遇两处新 SIGILL（非 EGL）**：
+  - A 轮（未改 core）：pid 191 于 02:34.901 SIGILL/ILL_ILLOPC @ libhwui
+    `SkTypeface_FreeType::MakeFromStream+2280`，反汇编命中 **`fminnm s0,s0,s1`
+    =0x1E217800**（本波修复）。
+  - B 轮（修 #1 后）：system_server 存活至 03:12.107，SIGILL @ libart
+    `GarbageCollector::DumpPerformanceInfo+360`（Signal Catcher 线程），
+    反汇编命中 **`fcvtzu x0,d0,#10`=0x9E59D800**（本波修复）。
+- **【实测】C 轮（两处修复后）system_server 全程存活、无新 Fatal**：跑满
+  `--max 12e9`（cycles=11,999,882,080 / wall 881.2s / err=0）。末尾（guest
+  03:41）system_server pid 191 仍在等待 `android.system.suspend.ISystemSuspend/default`
+  （servicemanager lazy-start 循环）——**结构性阻塞＝缺 power HAL**；
+  PackageManager 启动证据未取得（未见其服务日志，未达到/未输出）。
+- **【实测】「Preload done」字面串不存在于本镜像**：framework dex/oat 与
+  libandroid_runtime 均无该字符串；以 `end preload`＋fork system_server 为实际里程碑。
+- **【实测】回归全绿**（最终代码状态）：check/diff/boottest/android_check/
+  stress/Debian 全 RC=0，fpvec 1435/1435、Debian serial_sha256 与基线一致。
+
+### 52.2 可用渲染栈清点（任务 1）
+
+| 来源 | 内容（实测） | 可用性 |
+|---|---|---|
+| GSI `tools/assets/gsi-system.img`（ext4，debugfs 只读） | `/system/lib64/{libEGL,libGLESv1_CM,libGLESv2,libGLESv3,libvulkan}.so`；`/system/lib64/egl` 不存在；全镜像无 `*swiftshader*`/`*_angle.so` | 仅 loader，**无实现** |
+| libEGL loader 字符串 | 搜索路径 `/system/lib64/egl`、`/vendor/lib64/egl`、`/data/local/debug/gles`；属性 `persist.graphics.egl`/`ro.hardware.egl`/`ro.board.platform`；另有 ANGLE（`_angle.so`，需 Vulkan） | 规则确认 |
+| GSI `plat_property_contexts` | `ro.hardware.egl`→`exported_default_prop`；`persist.graphics.egl`→`graphics_config_writable_prop`；`ro.zygote.disable_gl_preload`→`zygote_config_prop` | 可写性判定 |
+| 本地 `build/android/emulator-vendor.img`（Google Android14 emu64a vendor） | `/lib64/egl/libEGL_emulation.so`、`libGLESv2_emulation.so`、`libEGL_angle.so`、`libGLESv2_angle.so` | 依赖 goldfish/主机 GPU 通道；`core/` 无 `goldfish/ranchu/qemu_pipe` 设备模型（实测 grep 无命中）⇒ 不可用 |
+| 宿主 | Chromium `libvk_swiftshader.so`（x86_64）、Mesa `libGLX_mesa/libvulkan`（x86_64） | 架构/ABI 不符 ⇒ 不可用 |
+
+**可行组合（本波结论）**：①属性规避 `ro.zygote.disable_gl_preload=true`（已验证生效）；
+②后续 D1 真正出画须引入 arm64 Android 软件 EGL/GLES（SwiftShader 交叉构建或自研
+最小 EGL/GLES stub）＋ dummy HWC/Gralloc（graphics-perf §6/§10）。
+
+### 52.3 采用配置与生效证据（任务 2）
+
+- 资产：`tools/android/assets/armemu_build_w52.prop`（继承 w46 分区级 abilist +
+  `dalvik.vm.usejit=false`，新增 `ro.zygote.disable_gl_preload=true`）；
+  `tools/android/assets/armemu_force_w52.rc`（w46d 定稿 rc + 属性 kmsg 取证）。
+- 构建：`python3 tools/android/make_vendor_img.py -o build/w52/vendor-w52.img
+  --build-prop ... --init-rc ...`（sha256 `9ca7d2d2…5cfc`；终版 vendor-w52b
+  另补 w37 的 `/lib64/libstatssocket.so` 符号链接，sha256 `1d9f0909…a53d`）。
+- 生效证据：`build/w52/run-a.tee` L990 kmsg `gl_preload_disable=true hw_egl=U`
+  （init 展开的属性即 ZygoteInit 读取值）；`run-{a,b,c}.tee` 均复现。
+- 属性规避的等价性依据：AOSP android-14 `ZygoteInit.java`（官方源码）+
+  本镜像 `framework.jar:classes4.dex` 实测含 `ro.zygote.disable_gl_preload` 与
+  `nativePreloadGraphicsDriver` 字符串。
+
+### 52.4 推进与两处修复（任务 3）
+
+**运行配置（A/B/C/D 同）**：
+`tools/boot_android_run.py --boot build/android/boot-cmdline.img --vendor-boot
+build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img
+--disk tools/assets/gsi-system.img --disk2 build/w52/vendor-w52[ b].img
+--max 12000000000 --jit 0 --tee ...`
+
+| 轮次 | core 状态 | 结果（日志） |
+|---|---|---|
+| A `run-a.tee` | 波51 | preload 完整（L2041–2050）；system_server pid191 SIGILL@libhwui+0x486354（L2319/L2728）→ zygote exit（L2772） |
+| B `run-b.tee` | +FMAXNM/FMINNM | preload 完整；system_server 存活至 03:12.107 SIGILL@libart+0x4cb874（L2917/L3055） |
+| C `run-c.tee/json` | +定点 FCVTZ | cycles=11,999,882,080 / wall 881.2s / err=0；system_server pid191 全程存活；末尾等待 ISystemSuspend（power HAL 缺失） |
+| D `run-d.tee` | 同上＋vendor-w52b | 见 §52.7 附记（终版环境复核） |
+
+**修复 #1（core/arm64.c）**：新增标量 `FMAXNM/FMINNM`（编码 0x1E206800/0x1E207800
+族；clang 基准 `fminnm s0,s0,s1=0x1E217800`）。NaN 语义按 ARM/Unicorn 2.1.4 oracle
+（`build/w52/oracle_fminnm.log`）：quiet NaN 被忽略返回另一操作数；sNaN 仍传播
+（quiet 化 + IOC）；双 quiet NaN 取 Rn。单测 `test_scalar_fmaxnm_fminnm_w52`。
+**修复 #2**：新增标量**定点** `FCVTZS/FCVTZU <Wd/Xd>,<Sn/Dn>,#fbits`
+（结构位 0x1E180000/掩码 0x7FBE0000；scale=64-fbits）。复用 `fp_fcvtr` 的
+向零舍入/饱和/NaN 语义（oracle：`build/w52/oracle_fcvtfx.log`）。单测
+`test_scalar_fcvt_fix_w52`。
+
+### 52.5 回归（任务 4，最终代码状态）
+
+| 命令 | RC | 关键输出 | 日志 |
+|---|---|---|---|
+| `make check` | 0 | test_core `failures=0`（含两个新单测）；asm 53/53；fpvec **1435/1435**；memguard/virtio failures=0 | `build/w52/reg-check.log` |
+| `make diff` | 0 | asm 53/53；fpvec 1435/1435（interp+JIT vs ref） | `build/w52/reg-diff.log` |
+| `make boottest` | 0 | BOOTTEST PASS + PARSE-ONLY PASS | `build/w52/reg-boottest.log` |
+| `make android_check` | 0 | SELFTEST PASS + BOOTIMG PASS + fb pattern=PASS | `build/w52/reg-android-check.log` |
+| `python3 tools/stress.py` | 0 | 4/4 PASS | `build/w52/reg-stress.log` |
+| Debian 真核 `--jit 0 --max 2e9` | 0 | serial_sha256=`1a298914…d04f0`，与 w33–w51 基线逐字节一致 | `build/w52/reg-debian.log` |
+| Unicorn 对拍 | 0 | FMINNM/FMAXNM 17 例、定点 FCVTZ 13 例逐位型一致 | `build/w52/oracle_fminnm.log`、`oracle_fcvtfx.log` |
+
+### 52.6 风险、欠账与下一波
+
+- **【实测】属性规避影响面**：guest 无任何可用 GL 驱动；preload 不再加载
+  EGL/GLES（原生 SurfaceFlinger 已由 w46d rc 停，headless）。后续任何
+  EGL/GLES 使用（SF/App/浏览器/WebView）不可用，**图形保真度=0**；要恢复须
+  引入 arm64 软件 EGL/GLES（D1，graphics-perf §6/§10）。
+- **【实测】修复仅覆盖本次命中指令**：标量 NM max/min 与定点 FCVTZ 已补齐；
+  Skia/ART 后续可能命中新的未解码指令（历史各波均如此），属持续缺口而非回归。
+- **【实测】下一阻塞（C 轮实测）**：system_server 等待
+  `android.system.suspend.ISystemSuspend/default`（power HAL 缺失，servicemanager
+  lazy-start 循环）；PackageManager 进展未取得。
+- **【实测】vendor-w52 首版漏注入 w37 的 `/lib64/libstatssocket.so` 符号链接**，
+  致 statsd 退出（C 轮噪声）；终版 `vendor-w52b.img` 已修复（D 轮复核）。
+- **【未核验】**「Preload done」在本镜像无此字符串；`end preload`＋fork
+  system_server 为实际可达里程碑。
+
+### 52.7 附记：D 轮（终版 vendor-w52b，最终代码状态）
+
+- 命令同 §52.4，`--disk2 build/w52/vendor-w52b.img`（含 w37 statsd 符号链接）。
+- 结果（`build/w52/run-d.json`）：`rc=1`（max 跑满）、**cycles=11,999,886,843 /
+  wall 817.3s / err=0**；serial_sha256=`ac33d63a…328a`。
+- preload 完整（`end preload` 1 次）；system_server pid 183 全程存活、无 Fatal；
+  `CANNOT LINK`/`libstatssocket` 计数=0（vendor-w52 首版遗漏已修复）；末尾
+  （guest 03:40）仍停在等待 `android.system.suspend.ISystemSuspend/default`
+  （power HAL 结构性缺失），与 C 轮一致。
+- 结论不变：**EGL abort 已越过、preload 完成、system_server 长存活**；下一阻塞
+  为 power HAL（ISystemSuspend），非 EGL/GLES。

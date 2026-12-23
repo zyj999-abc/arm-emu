@@ -332,6 +332,8 @@ Linux fbdev：`compatible = "armemu,framebuffer"`，`reg` 含寄存器窗与扫�
 
 **关键不确定项**：SurfaceFlinger 对纯 fbdev 的容忍度（graphics-perf §10 风险 2）。备选：实现极简 DRM/KMS（`/dev/dri/card0` + `modetest` 可通过），成本高 1-2 周，**M9 先 fbdev，失败再切**。
 
+> **波52 实测更新（2026-12-24）**：① GSI `system.img` 只有 EGL/GLES loader，无 `egl/` 目录、无任何 `libEGL_<impl>.so`（无 swiftshader/angle/emulation）；libEGL loader 搜索路径 `/system/lib64/egl`、`/vendor/lib64/egl`。② 本地 Google 模拟器 vendor（`build/android/emulator-vendor.img`）有 `_emulation/_angle`，但依赖 goldfish pipe/主机 GPU 通道，`core/` 未建模。③ 宿主仅 x86_64 SwiftShader/Mesa，架构不符。⇒ **SwiftShader 一行在 D1 前不可直接落地**；headless 阶段改用属性 `ro.zygote.disable_gl_preload=true` 跳过 zygote GL preload（AOSP ZygoteInit 原生开关，已实测生效），真正出画仍须补 arm64 软件 EGL/GLES 或自研最小 stub＋HWC/Gralloc。详见 L4B-STATUS §52。
+
 ---
 
 ## 5. 分阶段实现顺序

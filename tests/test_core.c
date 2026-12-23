@@ -2659,6 +2659,194 @@ static void test_simd_ucvtf_scvtf_w51(void) {
     emu64_free(e);
 }
 
+static void test_scalar_fmaxnm_fminnm_w52(void) {
+    printf("== test_scalar_fmaxnm_fminnm_w52\n");
+    /* 波52：system_server libhwui SkTypeface_FreeType::MakeFromStream
+     * （build/w52/run-a.tee tombstone）命中 fminnm s0,s0,s1=0x1E217800
+     * 原 EL0 SIGILL/ILL_ILLOPC；FMAXNM/FMINNM 标量 2 源此前未解码。
+     * 编码经 clang 生成；语义基准＝Unicorn 2.1.4 oracle
+     * （build/w52/oracle_fminnm.log）：quiet NaN 被忽略返回另一操作数，
+     * sNaN 仍传播（quiet 化并置 IOC），双 quiet NaN 取 Rn。 */
+    emu64 *e = mk();
+    uint64_t fa[2], fb[2];
+    uint32_t av, bv, r;
+    /* rn=1, rm=2, rd=0 */
+    const uint32_t FMINNM_S = 0x1E227820u, FMAXNM_S = 0x1E226820u;
+    const uint32_t FMINNM_D = 0x1E627820u, FMAXNM_D = 0x1E626820u;
+
+    /* 1) 常规值与 ±0 符号 */
+    av = 0x3FC00000u; bv = 0xC0200000u;         /* 1.5, -2.5 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    prog p = {0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0xC0200000u, "fminnm s(1.5,-2.5) = -2.5");
+    p = (prog){0};
+    emit(&p, FMAXNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x3FC00000u, "fmaxnm s(1.5,-2.5) = 1.5");
+
+    av = 0x00000000u; bv = 0x80000000u;         /* +0, -0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    p = (prog){0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x80000000u, "fminnm s(+0,-0) = -0");
+    p = (prog){0};
+    emit(&p, FMAXNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x00000000u, "fmaxnm s(+0,-0) = +0");
+
+    /* 2) quiet NaN 被忽略；双 quiet NaN 取 Rn */
+    av = 0x7FC00000u; bv = 0x3F800000u;         /* qNaN, 1.0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x3F800000u && (e->fpsr & 0x01u) == 0,
+          "fminnm s(qNaN,1.0) = 1.0 且无 IOC");
+
+    av = 0x7FC00000u; bv = 0x7FE00000u;         /* qNaN, qNaN */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    p = (prog){0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x7FC00000u, "fminnm s(qNaN,qNaN) = Rn");
+
+    /* 3) sNaN 传播：quiet 化 + IOC */
+    av = 0x7F800001u; bv = 0x3F800000u;         /* sNaN, 1.0 */
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x7FC00001u && (e->fpsr & 0x01u) != 0,
+          "fminnm s(sNaN,1.0) = quiet(sNaN) 且置 IOC");
+
+    /* 4) denormal（FTZ 关闭时逐值比较） */
+    av = 0x00000001u; bv = 0x00000002u;
+    memset(fa, 0, 16); memcpy(fa, &av, 4);
+    memset(fb, 0, 16); memcpy(fb, &bv, 4);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    p = (prog){0};
+    emit(&p, FMINNM_S); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&r, e->fregs[0], 4);
+    CHECK(r == 0x00000001u, "fminnm s(denorm,denorm) = 较小者");
+
+    /* 5) 双精度：qNaN 忽略 / sNaN 传播 */
+    uint64_t da, db;
+    da = 0x7FF8000000000000ull; db = 0x3FF0000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    memset(fb, 0, 16); memcpy(fb, &db, 8);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FMINNM_D); emit_exit(&p); run_prog(e, &p, 1);
+    uint64_t rd; memcpy(&rd, e->fregs[0], 8);
+    CHECK(rd == 0x3FF0000000000000ull, "fminnm d(qNaN,1.0) = 1.0");
+
+    da = 0x7FF0000000000001ull;                 /* sNaN */
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, 1, fa); emu64_set_freg(e, 2, fb);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FMAXNM_D); emit_exit(&p); run_prog(e, &p, 1);
+    memcpy(&rd, e->fregs[0], 8);
+    CHECK(rd == 0x7FF8000000000001ull && (e->fpsr & 0x01u) != 0,
+          "fmaxnm d(sNaN,1.0) = quiet(sNaN) 且置 IOC");
+    emu64_free(e);
+}
+
+static void test_scalar_fcvt_fix_w52(void) {
+    printf("== test_scalar_fcvt_fix_w52\n");
+    /* 波52：libart SignalCatcher::HandleSigQuit → Heap::DumpForSigQuit →
+     * GarbageCollector::DumpPerformanceInfo 命中 fcvtzu x0,d0,#10=
+     * 0x9E59D800（build/w52/run-b.tee tombstone），原 EL0 SIGILL。
+     * 编码 sf 0 0 11110 type 1 1 0 U scale Rn Rd；scale=64-fbits。
+     * 语义基准＝Unicorn oracle（build/w52/oracle_fcvtfx.log）。 */
+    emu64 *e = mk();
+    uint64_t fa[2];
+    uint64_t rd;
+    const int RN = 2, RD = 1;
+#define FCVTFX(u, sf, dtype, fbits) \
+    (0x1E000000u | ((sf) << 31) | ((dtype) == 'd' ? (1u << 22) : 0u) | \
+     (1u << 20) | (1u << 19) | ((u) << 16) | \
+     (((64 - (fbits)) & 0x3Fu) << 10) | (RN << 5) | RD)
+
+    /* fcvtzs x1, d1, #1：0.5*2=1（精确） */
+    uint64_t da = 0x3FE0000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, RN, fa);
+    e->fpsr = 0;
+    prog p = {0};
+    emit(&p, FCVTFX(0, 1, 'd', 1)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK(rd == 1 && (e->fpsr & 0x11u) == 0, "fcvtzs x(d,0.5,#1)=1 无异常");
+
+    /* 0.75*2=1.5 → 向零截断 1，置 IXC */
+    da = 0x3FE8000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, RN, fa);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FCVTFX(0, 1, 'd', 1)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK(rd == 1 && (e->fpsr & 0x10u) != 0, "fcvtzs x(d,0.75,#1)=1 且 IXC");
+
+    /* fcvtzu x1, d1, #1：-0.75*2=-1.5 → 无效置 0 + IOC */
+    da = 0xBFE8000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, RN, fa);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FCVTFX(1, 1, 'd', 1)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK(rd == 0 && (e->fpsr & 0x01u) != 0, "fcvtzu x(d,-0.75,#1)=0 且 IOC");
+
+    /* fcvtzu w1, s1, #2：1.5*4=6 */
+    uint32_t sa = 0x3FC00000u;
+    memset(fa, 0, 16); memcpy(fa, &sa, 4);
+    emu64_set_freg(e, RN, fa);
+    p = (prog){0};
+    emit(&p, FCVTFX(1, 0, 's', 2)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK((rd & 0xFFFFFFFFu) == 6, "fcvtzu w(s,1.5,#2)=6");
+
+    /* +inf：有符号饱和 INT64_MAX + IOC；-inf 无符号 → 0 + IOC */
+    da = 0x7FF0000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, RN, fa);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FCVTFX(0, 1, 'd', 4)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK(rd == 0x7FFFFFFFFFFFFFFFull && (e->fpsr & 0x01u) != 0,
+          "fcvtzs x(d,+inf,#4)=INT64_MAX 且 IOC");
+
+    da = 0xFFF0000000000000ull;
+    memset(fa, 0, 16); memcpy(fa, &da, 8);
+    emu64_set_freg(e, RN, fa);
+    e->fpsr = 0;
+    p = (prog){0};
+    emit(&p, FCVTFX(1, 1, 'd', 4)); emit_exit(&p); run_prog(e, &p, 1);
+    rd = emu64_reg(e, RD);
+    CHECK(rd == 0 && (e->fpsr & 0x01u) != 0, "fcvtzu x(d,-inf,#4)=0 且 IOC");
+#undef FCVTFX
+    emu64_free(e);
+}
+
 static void test_simd_ldst_post(void) {
     printf("== test_simd_ldst_post\n");
     /* r49：busybox init 停点 ld1 {v4.2d,v5.2d},[sp],#32=0x4CDFAFE4（capstone 对拍）。
@@ -8297,6 +8485,8 @@ int main(void) {
     test_sp_el0_mem();
     test_simd_dup();
     test_simd_ucvtf_scvtf_w51();
+    test_scalar_fmaxnm_fminnm_w52();
+    test_scalar_fcvt_fix_w52();
     test_simd_ldq_stq();
     test_simd_ldst_regoff();
     test_simd_ldur_stur();
