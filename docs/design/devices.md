@@ -334,6 +334,19 @@ Linux fbdev：`compatible = "armemu,framebuffer"`，`reg` 含寄存器窗与扫�
 
 > **波52 实测更新（2026-12-24）**：① GSI `system.img` 只有 EGL/GLES loader，无 `egl/` 目录、无任何 `libEGL_<impl>.so`（无 swiftshader/angle/emulation）；libEGL loader 搜索路径 `/system/lib64/egl`、`/vendor/lib64/egl`。② 本地 Google 模拟器 vendor（`build/android/emulator-vendor.img`）有 `_emulation/_angle`，但依赖 goldfish pipe/主机 GPU 通道，`core/` 未建模。③ 宿主仅 x86_64 SwiftShader/Mesa，架构不符。⇒ **SwiftShader 一行在 D1 前不可直接落地**；headless 阶段改用属性 `ro.zygote.disable_gl_preload=true` 跳过 zygote GL preload（AOSP ZygoteInit 原生开关，已实测生效），真正出画仍须补 arm64 软件 EGL/GLES 或自研最小 stub＋HWC/Gralloc。详见 L4B-STATUS §52。
 
+> **波54 实测更新（2026-12-24）——比 (b) dummy HWC 更便宜的替代路径**：PMS 启动前唯一硬阻塞是
+> system_server 等待 AIDL 服务 `SurfaceFlingerAIDL`（DMS 构造即查询显示），而 DMS 的
+> `PHASE_WAIT_FOR_DEFAULT_DISPLAY` 在拿不到默认显示时会**抛 RuntimeException**。因此可在
+> **用户态实现一个 headless `ISurfaceComposer` shim**：注册服务名 `SurfaceFlingerAIDL`
+> （descriptor `android.ui.ISurfaceComposer`），至少应答
+> `getPhysicalDisplayIds()=[0]`、`getPhysicalDisplayToken`、`getStaticDisplayInfo`、
+> `getDynamicDisplayInfoFromId`、`getDesiredDisplayModeSpecs`（事务码
+> 6/7/12/13/47；`getCompositionPreference`=34、`getOverlaySupport`=62 可先返回错误→Java 侧得 null）。
+> 该路径**不需要**真实 SF/EGL/GLES/HWC/Gralloc，代价≈2–3 人日（raw binder 服务 + parcelable
+> 逆向 + SELinux/启动时序）；仅在需要真实出画时再走 D1 的 HWC/Gralloc/SwiftShader。
+> **限制**：仅注册而不应答显示枚举会把「干净阻塞」升级为 system_server 崩溃，属不可行；
+> 本波未实施。详见 L4B-STATUS §54.2–§54.5。
+
 ---
 
 ## 5. 分阶段实现顺序

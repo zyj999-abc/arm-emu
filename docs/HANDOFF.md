@@ -2,7 +2,20 @@
 
 > 用途：**每次开发迭代先读本文件**，再按「5. 下一步」开工。
 > 每轮结束后必须**更新本文件的进度区（第 4 节）**，保持与实际代码/测试一致。
-> 最近更新：2026-12-24（**波53：清除 `ISystemSuspend/default` 等待 + libm FNMUL 修复**
+> 最近更新：2026-12-24（**波54：`SurfaceFlingerAIDL` 等待定性 + 三路径评估，未取得 PMS**
+> ——①【实测】等待性质＝无限：`libbinder.so` `waitForService`（0x831b0–0x831e4）无超时出口；
+> w54 长跑 `build/w54/run-long.tee` 连续 75.3 s guest / 76 条等待、`PackageManager|dexopt|Start proc`=0，
+> system_server pid186 主线程（tid=186）未被 watchdog 杀死；②【实测】阻断 PMS 的顺序证据＝services.jar
+> `startBootstrapServices` 中 `StartDisplayManager(DMS)`→`WaitForDisplay`→`StartPackageManagerService`，
+> DMS `<init>` 首个 SF 调用 `SurfaceControl.getCompositionColorSpaces()`→`waitForService`；
+> ③【实测】GSI 无 composer HWC/Gralloc/EGL（VINTF 亦无），SF main 反汇编证实先 `SurfaceFlinger::init()`
+> 后注册 `SurfaceFlingerAIDL`（0x3ae0c4 vs 0x3ae224）⇒让 SF 自启到不了注册；④【实测】新风险＝DMS
+> `onBootPhase(PHASE_WAIT_FOR_DEFAULT_DISPLAY)` 超时会抛 RuntimeException，故「仅注册 stub」会把干净阻塞
+> 变成崩溃；⑤路径评估：(a) headless `ISurfaceComposer` shim（事务码 6/7/12/13/47 等，2–3 人日）为推荐方向，
+> (b) dummy HWC 不足以单独成立（仍需 Gralloc+arm64 EGL/GLES，≥D1），(c) 属性旁路不可行；本波未改 core/tests、
+> 未实施 stub。详见 L4B-STATUS §54。
+>
+> 前一轮 2026-12-24（**波53：清除 `ISystemSuspend/default` 等待 + libm FNMUL 修复**
 > ——①【实测】等待链：system_server pid183 `Waited one second for android.system.suspend.ISystemSuspend/default`，servicemanager lazy-start、
 > init `ctl.interface_start` 找不到；②【实测】GSI 已含 `/bin/hw/android.system.suspend-service`（AIDL 主路径）+ rc（class early_hal）+
 > VINTF aidl fqname，反汇编 main 证实同时注册 AIDL/HIDL；根因＝我方 w46b rc

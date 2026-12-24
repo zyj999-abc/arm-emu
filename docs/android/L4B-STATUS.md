@@ -4979,3 +4979,131 @@ build/android/vendor_boot-blk3.img --init-boot build/android/init_boot-blk2.img
 - **【未核验】**：AIDL `ISystemSuspend/default` 注册未在 servicemanager 侧直接
   列名验证（logcat 采样可能丢行）；system_server 已无等待，间接证明其可用。
 
+## 54. 波54：`SurfaceFlingerAIDL` 等待定性 + 三路径评估（未取得 PackageManager）
+
+> 日期：2026-12-24。基线 HEAD=含波53。执行者：arm-emu 实现工程师。
+> 口径：**【实测】**＝当次命令/日志一手证据；**【推断】**＝多源归纳；**【未核验】**＝未完成实证。
+> 不改 GSI `system.img`；本波**未改 `core/`、`tests/`**（无 ISA 缺口），未新增 vendor 资产。
+> 产物限容 `build/w54/`。开工 loadavg≈7.2，长跑期间宿主负载升至 13–49（单核模拟吞吐降至约 0.1–0.3×）。
+
+### 54.1 结论：无限等待，且直接阻断 PackageManager（任务 1）
+
+- **【实测】等待性质＝无限、主线程阻塞、无自恢复**。`build/w53/run-t4.tee` 与
+  w54 长跑 `build/w54/run-long.tee`（命令见 §54.4）中，system_server pid 186、
+  tid 186（main）每秒打印一条
+  `ServiceManagerCppClient: Waited one second for SurfaceFlingerAIDL ...`；
+  w54 长跑连续 **75.3 s guest（02:44.804→04:00.131，76 条）** 无任何后续，
+  期间 `PackageManager|dexopt|Start proc` 计数=0，未见 system_server watchdog 杀进程。
+  【推断】Watchdog 自检挂在主 looper 消息上，主线程被阻塞即无法执行检查 ⇒ 无自恢复。
+- **【实测】静态闭环**：`libbinder.so` `waitForService`（0x82fdc 起）每轮
+  `now+1s` 后重试，循环体内**只有「服务出现 / 收到通知」两个出口，无超时返回**
+  （0x831b0–0x831e4）。⇒ 定性为**无限等待**，非「等一会儿继续」。
+- **【实测】它为什么阻断 PMS**：`services.jar` 字节码反汇编（androguard，
+  `build/w54/sysserver-bytecode.txt` L876–905）显示
+  `startBootstrapServices()` 顺序为：`Installer` → `LightService` →
+  `StartPowerManager` → **`StartDisplayManager`（`DisplayManagerService`）** →
+  **`WaitForDisplay` 阶段** → `StartDomainVerificationService` →
+  **`StartPackageManagerService`（`PackageManagerService.main`）**。即 DMS 先于 PMS，
+  DMS 构造期阻塞即等于 PMS 永不启动。
+- **【实测】阻塞触发点**：DMS `<init>` 依次执行
+  `Spline.createSpline`（hypot，波53 已修）→
+  `SurfaceControl.getCompositionColorSpaces()` →
+  `SurfaceControl.getOverlaySupport()`（`build/w54/dms-bytecode.txt` L434–439）。
+  前者经 `nativeGetCompositionDataspaces`→`SurfaceComposerClient::getCompositionPreference`
+  →`ComposerServiceAIDL::connectLocked`→`waitForService("SurfaceFlingerAIDL")`，
+  是首个阻塞调用（run-t4 与 w54 长跑首条等待均在其后约 1 s）。
+
+### 54.2 清点：GSI 无可启动真实 SF 的图形栈；注册点在 abort 之后（任务 2）
+
+- **【实测】GSI `system.img`**：`/system/bin/hw/` 仅
+  `android.hidl.allocator@1.0-service`、`android.system.suspend-service`；
+  `/system/etc/vintf/manifest/` 无 composer/gralloc/EGL 项；
+  `/system/lib64/` 无 `egl/` 实现库（只有 `libEGL.so`/`libGLESv2.so` loader 与
+  HIDL composer client 桩 `@2.x.so`，非 HAL service）；`emulator-vendor.img` 为全零镜像。
+- **【实测】SF 注册晚于 abort**：反汇编 `surfaceflinger` main（`build/w54/surfaceflinger`，
+  sym 由 `.gnu_debugdata` 提取）：`bl SurfaceFlinger::init()` @0x3ae0c4 先执行，
+  `AServiceManager_addService(...,"SurfaceFlingerAIDL")` @0x3ae224–0x3ae26c 后执行。
+  init 内先撞 allocator（`could not start graphics allocator service`）/HWC
+  （`failed to get hwcomposer service`）/RenderEngine（Vulkan，§31.6/§32.5）⇒ **让 SF 自启
+  永远到不了 AIDL 注册**。
+- **【实测】接口清单**（`libgui.so` BpSurfaceComposer 事务码）：
+  `createDisplayEventConnection=2`、`getPhysicalDisplayIds=6`、
+  `getPhysicalDisplayToken=7`、`getStaticDisplayInfo=12`、
+  `getDynamicDisplayInfoFromId=13`、`getCompositionPreference=34(0x22)`、
+  `getDesiredDisplayModeSpecs=47(0x2f)`、`getOverlaySupport=62(0x3e)`；
+  descriptor `android.ui.ISurfaceComposer`。
+- **【实测】最小可用 stub 的真实调用链**（`build/w54/lda-bytecode.txt`）：
+  DMS.onStart → `LocalDisplayAdapter.registerLocked` →
+  `DisplayControl.getPhysicalDisplayIds()`（**必须返回非空 `[0]`**）→ 对每个 id
+  `tryConnectDisplayLocked`：`getPhysicalDisplayToken` / `getStaticDisplayInfo` /
+  `getDynamicDisplayInfo` / `getDesiredDisplayModeSpecs` → 建 `LocalDisplayDevice`
+  → `LogicalDisplayMapper` 生成默认显示 → WaitForDisplay 通过 → PMS 启动。
+  所需 parcelable 逆序符号（libgui）：`DisplayInfo::writeToParcel` 0x162a98、
+  `StaticDisplayInfo` 0x15f938、`DynamicDisplayInfo` 0x14ab48、`DisplayMode`
+  0x14b0d0、`DisplayModeSpecs` 0x15c02c。
+
+### 54.3 新风险（决定「仅注册 stub」不可行）
+
+- **【实测】**`DisplayManagerService.onBootPhase(PHASE_WAIT_FOR_DEFAULT_DISPLAY)`
+  在 `mSyncRoot.wait(timeout)` 超时后**抛 `RuntimeException`**（构造 `Throwable` 对象并
+  `athrow`，`build/w54/dms-bytecode.txt` L1673–1692）。因此只满足
+  `getService` 注册、却不回答显示枚举的 stub，会把当前「干净阻塞」变成
+  **DMS 启动期 system_server 崩溃**；比现状更糟。真正最小可行版本必须实现
+  §54.2 的显示枚举应答（至少一个 headless 显示）。
+
+### 54.4 取证命令与实验
+
+- **长跑**（后台，w53 vendor 资产原样复现）：
+  `python3 tools/boot_android_run.py --boot build/android/boot-cmdline.img
+  --vendor-boot build/android/vendor_boot-blk3.img --init-boot
+  build/android/init_boot-blk2.img --disk tools/assets/gsi-system.img
+  --disk2 build/w53/vendor-w53.img --max 20000000000 --jit 0
+  --out build/w54/run-long.json --tee build/w54/run-long.tee`
+  结果：`grep -c "Waited one second" run-long.tee` = **76**，首条 02:44.804、
+  末条 04:00.131；`grep -ciE "PackageManager|dexopt|Start proc"` = **0**；
+  无 system_server watchdog/Fatal（仅 linkerconfig/audioserver 历史噪声）。
+  达到 75 s 等待上限后由执行者主动终止以释放宿主 CPU（非自然结束）。
+- **字节码/二进制工具**：`build/w54/dexdump_fix.py`（androguard hiddenapi 枚举兼容补丁）、
+  `build/w54/xref.py`（adrp/add 目标地址 xref）、`build/w54/find_invoke.py`；
+  关键中间产物：`sysserver-bytecode.txt`、`dms-bytecode.txt`、`lda-bytecode.txt`、
+  `dc-bytecode.txt`、`libbinder.so`/`libgui.so`/`libnativedisplay.so`/`surfaceflinger`。
+- **本波未修改任何代码**，故 `make diff`/Debian 真核路径无回退压力；回归按 §54.5 执行。
+
+### 54.5 三路径评估与建议（任务 2/3）
+
+| 路径 | 结论 | 代价/理由 |
+|---|---|---|
+| a) 最小 `SurfaceFlingerAIDL` stub | **唯一不依赖 EGL/GLES/HWC/Gralloc 到达 PMS 的方向**，但必须是「显示枚举版」 | 需自建 arm64 Android 可用的 binder 服务：手写 raw binder（本机无 NDK/Java 工具链、clang 无 bionic 头；Go 可产静态 arm64 ELF 但需自行实现 BC/BR 协议）、逆向 §54.2 的 5 个 parcelable、处理 SELinux/启动时序；估 **2–3 人日**，高负载下每次 boot 迭代 15–30 min |
+| b) dummy HWC composer HAL | **不足以单独成立** | 真实 SF 仍要求 Gralloc allocator（main 早期 fatal）与 arm64 软件 EGL/GLES（宿主无资产、SwiftShader 一行在 D1 前不可落地）；等同 graphics-perf §6/§10，**≥D1（2–6 人日）** |
+| c) 属性/rc 旁路 | **不可行** | DMS 对 `getCompositionColorSpaces`/`getOverlaySupport` 无条件调用，无开关；VINTF/属性缺失时只会 lazy-start 失败并继续无限等待 |
+
+**建议**：下一波优先 (a) 的显示枚举版 stub；若取得 NDK/交叉头文件则改用
+`libbinder_ndk`＋AIDL 生成代码（估 1 人日）。**(b)/(c) 不建议**。
+
+### 54.6 回归（无 core 改动，仍跑全套）
+
+脚本 `build/w54/run_reg_w54.sh`；结果文件 `build/w54/rc.txt` +
+`reg-{check,diff,boottest,android-check,stress,debian}.log`：
+
+| 命令 | rc | 关键结果 |
+|---|---|---|
+| `make check` | 0 | 含 test/test_virtio/diff/enc/dtb/android_check；`ANDROID BOOTIMG PASS` |
+| `make diff` | 0 | **fpvec 1435/1435 passed**（interp+JIT vs ref），无回退 |
+| `make boottest` | 0 | `PARSE-ONLY PASS`（boot image size=32954880 magic=OK） |
+| `make android_check` | 0 | — |
+| `python3 tools/stress.py` | 0 | 4/4 PASS（smc_selfmod/smc_cache_storm/exc_undef_el0/exc_async） |
+| Debian 真核（`boot_run.py --jit 0 --max 2e9`） | 0 | `serial_sha256=1a298914…eb04f0`，**与波53 基线逐字节一致** |
+
+（本波未改 `core/`，故无新增 ISA 风险；上表仅证明未因文档/资产操作引入回退。）
+
+### 54.7 欠账与下一阻塞
+
+- **【实测】未取得 PackageManager**：`PackageManager|dexopt|Start proc` 计数=0，
+  与 §54.1 的顺序分析一致。**不得**声称图形/PMS 已通。
+- **【实测】保真度**：本波无任何「规避」生效——没有伪造 SF、没有改 GSI、没有
+  core 修改；当前仍是 headless 干净阻塞态。
+- **【未核验】**stub 方案中 `getPhysicalDisplayIds` 返回 `[0]` 后，
+  `getStaticDisplayInfo` 等 4 个 parcelable 的实际字节级正确性未验证（本波未实施）；
+  SELinux 域与 init 启动时序亦未验证。
+- 下一阻塞保持不变：**`SurfaceFlingerAIDL` 显示枚举**（PMS 前置）。
+
